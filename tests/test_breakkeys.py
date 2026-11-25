@@ -34,6 +34,8 @@ win.setCentralWidget(target)
 win.show(); win.activateWindow(); target.setFocus()
 for _ in range(20): app.processEvents()
 assert app.activeWindow() is win, app.activeWindow()
+if b._peek_filter is not None:
+    app.removeEventFilter(b._peek_filter)
 b._peek_filter = None
 b._install_peek_filter()
 ended = []
@@ -51,4 +53,19 @@ assert hits == ["Ctrl+M"], hits  # modified shortcuts still work
 QTest.keyClick(target, Qt.Key.Key_Escape)
 assert ended == [1], ended
 b._break_mode = False
+
+# Locked peek (double-tap P): Escape unlocks peek without leaking to Anki/card shortcuts, and P only fires once on focused widget.
+evals = []
+mw.web = types.SimpleNamespace(eval=lambda js: evals.append(js), setPlaybackRequiresGesture=lambda v: None)
+esc_hits = []
+QShortcut(QKeySequence("Escape"), win, activated=lambda: esc_hits.append(1))
+b.on_js_message((False, None), "backdrop:peek_locked:1", None)
+assert b._peek_locked is True
+QTest.keyClick(target, Qt.Key.Key_Escape)
+assert b._peek_locked is False and esc_hits == [] and evals == ["window.backdrop && backdrop.peek(false)"], (b._peek_locked, esc_hits, evals)
+QTest.keyClick(target, Qt.Key.Key_Escape)  # normal Escape still reaches Qt when not peek-locked
+assert esc_hits == [1], esc_hits
+evals.clear()
+QTest.keyClick(target, Qt.Key.Key_P)  # single press+release on non-web focus widget fires peekKey(true) & peekKey(false) once each
+assert evals == ["window.backdrop && backdrop.peekKey(true)", "window.backdrop && backdrop.peekKey(false)"], evals
 print("break keys ok")

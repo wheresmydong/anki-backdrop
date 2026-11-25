@@ -96,6 +96,7 @@ def blocked_msg(url: str) -> str:
     return (f"{_site(url)} doesn't allow being shown inside other apps, and Backdrop couldn't find a video on the "
             "page to play instead. Try the video's own link, or another one.")
 _web_focus = ""  # where the keyboard is inside mw.web: "" (the card), "typing" (a text box), "frame" (a backdrop website)
+_peek_locked = False  # True while double-tap P has peek toggled on; lets Esc exit without leaking to AnkiWebView
 _live_checking = set()  # links whose live status is being looked up
 _live_pool = None  # at most 3 lookups at once
 
@@ -751,6 +752,10 @@ def on_js_message(handled, message, context):
     if message.startswith("backdrop:focus:"):
         global _web_focus
         _web_focus = message.split(":", 2)[2] if message.split(":", 2)[2] in ("typing", "frame") else ""
+        return True, None
+    if message.startswith("backdrop:peek_locked:"):
+        global _peek_locked
+        _peek_locked = message.endswith(":1")
         return True, None
     if message.startswith("backdrop:livecheck:"):
         try:
@@ -1421,9 +1426,10 @@ def save_position() -> None:
 
 
 def on_state_will_change(new_state: str, old_state: str) -> None:
-    global _break_mode, _break_from_review
+    global _break_mode, _break_from_review, _peek_locked
     if old_state in ("review", "overview"):
         save_position()
+        _peek_locked = False
         if getattr(mw, "web", None):
             mw.web.eval("window.backdrop && backdrop.peek(false)")
     if _break_mode:  # leaving the screen ends the break
@@ -1687,7 +1693,7 @@ class BackdropDialog(QDialog):
                 fps_list=live.active_fps(urls) if c["on"] else None,
             )
             self.status_hint.setText(
-                f"Active settings: {note}. Use the right-edge tab while studying for quick controls. Hold P to peek."
+                f"Active settings: {note}. Use the right-edge tab while studying for quick controls. Hold or double-tap P to peek."
             )
             folders = _sanitize_folders(c.get("folders"))
             prev = select_folder if select_folder is not None else self._current_folder_name()
@@ -2418,14 +2424,17 @@ BRIDGE_JS = r"""
   };
   window.addEventListener("keydown", peekKey(true), true);
   window.addEventListener("keyup", peekKey(false), true);
-  // Mouse movement over this website: tell the card page, which tucks its break controls away when the mouse rests.
+  // Mouse or key activity over this website: tell the card page, which tucks break controls and site chrome away when idle.
   let lastMove = 0;
-  window.addEventListener("pointermove", () => {
+  const ping = (throttle) => () => {
     const now = Date.now();
-    if (now - lastMove < 300) return;
+    if (throttle && now - lastMove < 300) return;
     lastMove = now;
     try { window.top.postMessage({ bdBridge: "activity" }, "*"); } catch (_) {}
-  }, { capture: true, passive: true });
+  };
+  window.addEventListener("pointermove", ping(true), { capture: true, passive: true });
+  window.addEventListener("pointerdown", ping(false), { capture: true, passive: true });
+  window.addEventListener("keydown", ping(false), { capture: true, passive: true });
 })();
 """
 
@@ -2477,6 +2486,7 @@ def _install_peek_filter() -> None:
             return False
 
         def eventFilter(self, obj, event):
+            global _peek_locked
             t = event.type()
             if t == QEvent.Type.MouseButtonPress and mw.state in ("review", "overview") and quick_conf()["panel"]:
                 bottom = getattr(mw, "bottomWeb", None)
@@ -2486,14 +2496,18 @@ def _install_peek_filter() -> None:
                 return False
             if t == QEvent.Type.WindowDeactivate and self._peeking:
                 self._peeking = False
-                mw.web.eval("window.backdrop && backdrop.peek(false)")
+                mw.web.eval("window.backdrop && backdrop.peekKey(false)")
                 return False
+            if t not in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+                return False
+            fw = mw.app.focusWidget()
+            if fw is not None and obj is not fw:
+                return False  # process propagated key events once, on the focused widget
             if (t in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress) and _break_mode and mw.state == "review"
                     and not self._is_p(event)):
                 # A break on the card screen: Space, 1–4 and the other card keys (Anki's shortcuts, hence
                 # ShortcutOverride) mustn't act on the hidden card. Esc ends the break; Ctrl/Cmd/Alt shortcuts still work.
                 mods = event.modifiers() & ~(Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.KeypadModifier)
-                fw = mw.app.focusWidget()
                 typing = isinstance(fw, (QLineEdit, QTextEdit, QPlainTextEdit, QComboBox)) or (
                     self._in_widget(fw, mw.web) and _web_focus == "typing")
                 if not mods and mw.app.activeWindow() is mw and not typing:
@@ -2501,9 +2515,20 @@ def _install_peek_filter() -> None:
                         exit_break()
                     event.accept()
                     return True
+            if (t in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress)
+                    and event.key() == Qt.Key.Key_Escape and _peek_locked
+                    and mw.state in ("review", "overview") and quick_conf()["on"] and mw.app.activeWindow() is mw):
+                typing = isinstance(fw, (QLineEdit, QTextEdit, QPlainTextEdit, QComboBox)) or (
+                    self._in_widget(fw, mw.web) and _web_focus == "typing")
+                if not typing:
+                    if t == QEvent.Type.KeyPress and not event.isAutoRepeat():
+                        _peek_locked = False
+                        mw.web.eval("window.backdrop && backdrop.peek(false)")
+                    event.accept()
+                    return True
             if t not in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) or not self._is_p(event):
                 return False
-            in_web = self._in_widget(mw.app.focusWidget(), mw.web)
+            in_web = self._in_widget(fw, mw.web)
             # Focus inside a backdrop website: the key would go to that site, so Python handles P and keeps it from the site.
             swallow = in_web and _web_focus == "frame" and mw.state in ("review", "overview") and quick_conf()["on"]
             if event.isAutoRepeat():
@@ -2511,19 +2536,18 @@ def _install_peek_filter() -> None:
             if t == QEvent.Type.KeyRelease:
                 if self._peeking:
                     self._peeking = False
-                    mw.web.eval("window.backdrop && backdrop.peek(false)")
+                    mw.web.eval("window.backdrop && backdrop.peekKey(false)")
                 return swallow
             if event.modifiers() not in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.KeypadModifier):
                 return False
             if mw.state not in ("review", "overview") or not quick_conf()["on"] or mw.app.activeWindow() is not mw:
                 return False
-            fw = mw.app.focusWidget()
             if isinstance(fw, (QLineEdit, QTextEdit, QPlainTextEdit, QComboBox)):
                 return False
             if in_web and _web_focus != "frame":
                 return False  # the card page itself handles P (and knows when a text box is focused)
             self._peeking = True
-            mw.web.eval("window.backdrop && backdrop.peek(true)")
+            mw.web.eval("window.backdrop && backdrop.peekKey(true)")
             return swallow
 
         @staticmethod

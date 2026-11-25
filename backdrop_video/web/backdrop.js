@@ -66,7 +66,7 @@ window.backdrop = (() => {
     }
     updateBreak(cfg.break_info);
     if (cfg.peek) peekHeld = true;
-    if (peekHeld) peek(true);
+    applyPeek();
     update();
   }
 
@@ -264,6 +264,14 @@ window.backdrop = (() => {
     time = 0;
     duration = 0;
     seeking = false;
+    peekHeld = false;
+    peekLocked = false;
+    lastTapAt = 0;
+    skipNextRelease = false;
+    if (lastReportedLock) {
+      lastReportedLock = false;
+      send("backdrop:peek_locked:0");
+    }
     root.classList.remove("bd-on", "bd-peek", "bd-stock-over", "bd-noglass", "bd-true-trans", "bd-break");
   }
 
@@ -533,7 +541,7 @@ window.backdrop = (() => {
   window.addEventListener("message", (e) => {  // P pressed while a backdrop website had the keyboard
     const m = e.data;
     if (!m || typeof m !== "object" || m.bdBridge !== "peek") return;
-    if (slots.some((x) => x.media && x.media.contentWindow && fromFrame(e.source, x.media.contentWindow))) peek(!!m.on);
+    if (slots.some((x) => x.media && x.media.contentWindow && fromFrame(e.source, x.media.contentWindow))) peekKey(!!m.on);
   });
   window.addEventListener("message", (e) => {
     const m = e.data;
@@ -701,7 +709,7 @@ window.backdrop = (() => {
       const m = /(?:up to\s+)?\d+(?:[–-]\d+)?\s*fps|uncapped\s*fps/i.exec(note);
       qBadge.textContent = m ? m[0] : "";
     }
-    if (hintEl) hintEl.textContent = note ? `Hold P to peek · ${note}` : "Hold P to peek";
+    if (hintEl) hintEl.textContent = note ? `Hold / 2× P to peek · ${note}` : "Hold / 2× P to peek";
   }
 
   // ---- Quick controls -------------------------------------------------------------------------
@@ -831,7 +839,7 @@ window.backdrop = (() => {
           <div class="bd-card bd-folders"></div>
           <div class="bd-card bd-recent"></div>
         </div>
-        <div class="bd-hint">Hold P to peek</div>
+        <div class="bd-hint">Hold / 2× P to peek</div>
       </div>`;
     root.appendChild(panel);
 
@@ -1873,11 +1881,74 @@ window.backdrop = (() => {
     b.textContent = "Play copied link: " + shortLink(link || "");
   }
 
-  let peekHeld = false;  // P is down; kept so a reload or a new card mid-peek stays clear
+  const DOUBLE_TAP_MS = 350;
+  const TAP_HOLD_MS = 300;
+  let peekHeld = false;         // P is currently held down
+  let peekLocked = false;       // toggled on by double-tapping P
+  let lastReportedLock = false; // last lock state synced to Python _PeekFilter
+  let peekDownAt = 0;           // timestamp of current P press
+  let lastTapAt = 0;            // timestamp of previous quick P tap release
+  let skipNextRelease = false;  // unlocked on this P press, ignore its keyup
+
+  function applyPeek() {
+    const allowed = !!(cfg && cfg.on && cfg.picture !== false);
+    if (!allowed) peekLocked = false;
+    const active = allowed && (peekHeld || peekLocked);
+    root.classList.toggle("bd-peek", active);
+    const lockedNow = peekLocked && active;
+    if (lockedNow !== lastReportedLock) {
+      lastReportedLock = lockedNow;
+      send("backdrop:peek_locked:" + (lockedNow ? "1" : "0"));
+    }
+  }
+
   function peek(on) {
     peekHeld = !!on;
-    if (!cfg || !cfg.on || cfg.picture === false) on = false;
-    root.classList.toggle("bd-peek", !!on);
+    if (!on) {
+      peekLocked = false;
+      lastTapAt = 0;
+      skipNextRelease = false;
+    }
+    applyPeek();
+  }
+
+  function peekKey(down) {
+    const now = Date.now();
+    if (down) {
+      if (!cfg || !cfg.on || cfg.picture === false || root.classList.contains("bd-break")) return;
+      if (peekLocked) {
+        peekLocked = false;
+        peekHeld = false;
+        lastTapAt = 0;
+        skipNextRelease = true;
+        applyPeek();
+        return;
+      }
+      if (lastTapAt && now - lastTapAt <= DOUBLE_TAP_MS) {
+        peekLocked = true;
+        peekHeld = true;
+        lastTapAt = 0;
+        skipNextRelease = false;
+        applyPeek();
+        return;
+      }
+      peekHeld = true;
+      peekDownAt = now;
+      skipNextRelease = false;
+      applyPeek();
+      return;
+    }
+    if (skipNextRelease) {
+      skipNextRelease = false;
+      return;
+    }
+    if (peekHeld && !peekLocked && now - peekDownAt <= TAP_HOLD_MS) {
+      lastTapAt = now;
+    } else if (!peekLocked) {
+      lastTapAt = 0;
+    }
+    peekHeld = false;
+    applyPeek();
   }
 
   // Python handles Hold-P even when another website's frame has the keyboard (its keys never reach this page),
@@ -1898,23 +1969,32 @@ window.backdrop = (() => {
     }
   }
 
-  // Hold P to see the video clearly; capture phase prevents card scripts swallowing it, ignored while typing.
+  // Hold P (or double-tap P to toggle) to clear the card and see the video; ignored while typing.
   const isEditable = (el) => el && el.closest && el.closest("input, textarea, select, [contenteditable]");
   const typing = (e) => isEditable(e.target) || isEditable(document.activeElement);
   const isP = (e) => e.code === "KeyP" || e.key === "p" || e.key === "P";
   document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && peekLocked && !typing(e)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      peek(false);
+      return;
+    }
     if (!isP(e) || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || typing(e)) return;
-    peek(true);
+    if (!e.repeat) peekKey(true);
   }, true);
-  document.addEventListener("keyup", (e) => { if (isP(e)) peek(false); }, true);
+  document.addEventListener("keyup", (e) => { if (isP(e)) peekKey(false); }, true);
   document.addEventListener("pointerdown", (e) => {
     if (!cfg || !cfg.panel || !panel || panel.contains(e.target)) return;
     closePanel();
     set({ panel: false });
   }, true);
-  // Focus moving into a frame on this page also blurs the window; only a real switch away ends the peek.
+  // Focus moving into a frame on this page also blurs the window; only a real switch away ends a held peek.
   window.addEventListener("blur", () => setTimeout(() => {
-    if (!document.hasFocus()) peek(false);
+    if (!document.hasFocus() && peekHeld) {
+      peekHeld = false;
+      applyPeek();
+    }
     reportFocus();
   }, 0));
   document.addEventListener("focusin", reportFocus, true);
@@ -1974,14 +2054,16 @@ window.backdrop = (() => {
     syncChrome();
   }
 
-  // Websites' own title, buttons and pause screens: hidden in the break grid (2+ streams), shown when one is focused
-  // or there's only one (the bridge script in __init__.py does it inside the website, for any site).
+  // Websites' own title, buttons and pause screens: hidden in the break grid (2+ streams) or once the mouse rests
+  // in Break mode, and restored on mouse/key activity or when leaving Break (via the bridge in __init__.py).
   const chromeShown = new Map();
   function syncChrome() {
-    const grid = root.classList.contains("bd-break") && slots.length > 1;
+    const inBreak = root.classList.contains("bd-break");
+    const grid = inBreak && slots.length > 1;
+    const idle = inBreak && root.classList.contains("bd-idle");
     for (const s of slots) {
       if ((s.kind !== "page" && s.kind !== "youtube") || !s.media || !s.media.contentWindow) continue;
-      const show = !(grid && zoomed !== s.url);
+      const show = !((grid && zoomed !== s.url) || idle);
       if (show && (!chromeShown.has(s.media) || chromeShown.get(s.media) === true)) continue;  // already showing
       chromeShown.set(s.media, show);
       try { s.media.contentWindow.postMessage({ bdBridge: "chrome", show }, "*"); } catch (_) {}
@@ -2084,13 +2166,20 @@ window.backdrop = (() => {
   function wake() {
     if (!root.classList.contains("bd-break")) return;
     const now = Date.now();
-    if (now - lastWake < 150 && !root.classList.contains("bd-idle")) return;  // mouse moves fire very often
+    const wasIdle = root.classList.contains("bd-idle");
+    if (now - lastWake < 150 && !wasIdle) return;  // mouse moves fire very often
     lastWake = now;
-    root.classList.remove("bd-idle");
+    if (wasIdle) {
+      root.classList.remove("bd-idle");
+      syncChrome();
+    }
     clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
       if (overPill) return;
-      if (root.classList.contains("bd-break")) root.classList.add("bd-idle");
+      if (root.classList.contains("bd-break")) {
+        root.classList.add("bd-idle");
+        syncChrome();
+      }
     }, IDLE_MS);
   }
   for (const ev of ["pointermove", "pointerdown", "wheel", "keydown"]) document.addEventListener(ev, wake, { capture: true, passive: true });
@@ -2105,7 +2194,7 @@ window.backdrop = (() => {
     const active = !!(info && info.active && cfg && cfg.on);
     const was = root.classList.contains("bd-break");
     root.classList.toggle("bd-break", active);
-    if (active && !was) { lastWake = 0; overPill = false; wake(); }
+    if (active && !was) { lastWake = 0; overPill = false; peek(false); wake(); }
     if (!active) { clearTimeout(idleTimer); root.classList.remove("bd-idle"); }
     breakTiles(active);
     if (!breakPill) return;
@@ -2155,5 +2244,5 @@ window.backdrop = (() => {
     new MutationObserver(schedulePlate).observe(root, { attributes: true, attributeFilter: ["data-rf-theme"] });
   }
 
-  return { start, style, setVolume, duck, offer, peek, liveStatus, closePanel, updateBreak, togglePanel: () => panel && panel.querySelector(".bd-tab").click() };
+  return { start, style, setVolume, duck, offer, peek, peekKey, liveStatus, closePanel, updateBreak, togglePanel: () => panel && panel.querySelector(".bd-tab").click() };
 })();

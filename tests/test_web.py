@@ -146,15 +146,17 @@ lite_res = run_html(
       const shiftPeek = document.documentElement.classList.contains("bd-peek");
       document.dispatchEvent(new KeyboardEvent("keydown", {key: "p", bubbles: true}));
       const peeking = document.documentElement.classList.contains("bd-peek");
-      const peekOp = getComputedStyle(document.body).opacity;  // the whole page fades, backdrop stays
+      const peekOp = getComputedStyle(document.body).opacity;  // the whole page clears, backdrop stays
+      const peekPtr = getComputedStyle(document.body).pointerEvents;
       document.dispatchEvent(new KeyboardEvent("keyup", {key: "p", bubbles: true}));
-      return {filter, bg, shiftPeek, cmds, peeking, peekOp, stillPeeking: document.documentElement.classList.contains("bd-peek")};
+      const unpeekOp = getComputedStyle(document.body).opacity;
+      return {filter, bg, shiftPeek, cmds, peeking, peekOp, peekPtr, unpeekOp, stillPeeking: document.documentElement.classList.contains("bd-peek")};
     })()""",
 )
 assert lite_res["filter"] == "none", lite_res
 assert "255, 255, 255" in lite_res["bg"], lite_res
 assert not lite_res["shiftPeek"] and lite_res["cmds"] == [], lite_res
-assert lite_res["peeking"] and not lite_res["stillPeeking"] and abs(float(lite_res["peekOp"]) - 0.12) < 0.02, lite_res
+assert lite_res["peeking"] and not lite_res["stillPeeking"] and lite_res["peekOp"] == "0" and lite_res["peekPtr"] == "none" and lite_res["unpeekOp"] == "1", lite_res
 
 # 4. Sidebar quality pills + seek bar visibility (hidden on live streams, shown for seekable videos).
 panel_res = run_html(
@@ -278,16 +280,23 @@ multi_res = run_html(
         const r = el.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)];
       });
       backdrop.start({on:true, plate:true, lite:false, picture:true, panel:true,
-        url:"u1", urls:["u1","u2","u3","u4"], muted:[], streams:[s("u1"), s("u2"), s("u3"), s("u4")], strength:50, volume:60, quality:"2160", paused:true, title:"", recent:[]});
+        url:"u1", urls:["u1","u2","u3","u4"], muted:[], streams:[s("u1"), s("u2"), s("u3"), s("u4")], strength:100, volume:60, quality:"2160", paused:true, title:"", recent:[]});
       const g4 = Array.from(document.querySelectorAll("#bd-layer .bd-slot")).map((el) => {
         const r = el.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)];
       });
       const slotRows = document.querySelectorAll("#bd-panel .bd-slot-row").length;
       const has4kPill = !!document.querySelector("#bd-panel .bd-pill[data-quality='2160'].bd-active");
+      const qaBefore = getComputedStyle(document.getElementById("qa"), "::before");
+      const glassBeforePeek = qaBefore.backdropFilter || qaBefore.webkitBackdropFilter || "";
       backdrop.peek(true);
       const peekOn = document.documentElement.classList.contains("bd-peek");
+      const peekGlass = getComputedStyle(document.getElementById("qa"), "::before").backdropFilter || getComputedStyle(document.getElementById("qa"), "::before").webkitBackdropFilter || "none";
+      const peekBodyOp = getComputedStyle(document.body).opacity;
       backdrop.peek(false);
       const peekOff = !document.documentElement.classList.contains("bd-peek");
+      const glassAfterPeek = getComputedStyle(document.getElementById("qa"), "::before").backdropFilter || getComputedStyle(document.getElementById("qa"), "::before").webkitBackdropFilter || "";
+      backdrop.start({on:true, plate:true, lite:false, picture:true, panel:true,
+        url:"u1", urls:["u1","u2","u3","u4"], muted:[], streams:[s("u1"), s("u2"), s("u3"), s("u4")], strength:50, volume:60, quality:"2160", paused:true, title:"", recent:[]});
       const cardSlider = document.querySelector("#bd-panel input[data-key='plate_opacity']");
       cardSlider.value = "25";
       cardSlider.dispatchEvent(new Event("input", {bubbles: true}));
@@ -314,7 +323,7 @@ multi_res = run_html(
       const breakText = document.querySelector("#bd-break-pill .bd-break-text").textContent;
       const hintText = document.querySelector("#bd-panel .bd-hint").textContent;
       const hasBrowseBtn = !!document.querySelector("#bd-panel [data-act='browse']");
-      return {reused, g2, v1Muted, v2Muted, g3, g4, slotRows, has4kPill, peekOn, peekOff, plateAlpha25, noglassAt50, noglassAt98, panelClosed, panelReopened, panelAutoMinimized, singleSlotRows, singleHasRemove, hasRecentDelete, breakClass, breakBodyOp, breakText, hintText, hasBrowseBtn};
+      return {reused, g2, v1Muted, v2Muted, g3, g4, slotRows, has4kPill, glassBeforePeek, peekOn, peekGlass, peekBodyOp, peekOff, glassAfterPeek, plateAlpha25, noglassAt50, noglassAt98, panelClosed, panelReopened, panelAutoMinimized, singleSlotRows, singleHasRemove, hasRecentDelete, breakClass, breakBodyOp, breakText, hintText, hasBrowseBtn};
     })()""",
 )
 assert multi_res["reused"] is True, multi_res
@@ -323,6 +332,7 @@ assert multi_res["v1Muted"] is False and multi_res["v2Muted"] is True, multi_res
 assert multi_res["g3"] == [[640, 400], [640, 400], [1280, 400]], multi_res
 assert multi_res["g4"] == [[640, 400], [640, 400], [640, 400], [640, 400]], multi_res
 assert multi_res["slotRows"] == 4 and multi_res["has4kPill"] is True, multi_res
+assert "blur(" in multi_res["glassBeforePeek"] and multi_res["peekGlass"] == "none" and multi_res["peekBodyOp"] == "0" and "blur(" in multi_res["glassAfterPeek"], multi_res
 assert multi_res["peekOn"] and multi_res["peekOff"] and multi_res["plateAlpha25"] == "0.25", multi_res
 assert multi_res["noglassAt50"] is True and multi_res["noglassAt98"] is True, multi_res
 assert multi_res["panelClosed"] and multi_res["panelReopened"] and multi_res["panelAutoMinimized"], multi_res
@@ -951,5 +961,106 @@ back = _rt_exec("""(() => { const d = document.getElementById("bd-fake-site").co
   document.getElementById("bd-fake-site").remove(); return r; })()""")
 assert solo == ["v", "v"], solo  # only the video shows, filling the frame
 assert back == ["title", True, True, "300px"], back  # the site as it was
+
+# Double-tap P toggles peek on (clearing the study card zone completely); single tap P, double-tap P, or Esc exits
+# without letting Esc bubble to AnkiWebView (so double-tap P works immediately again without clicking).
+dt_res = _rt_exec("""(() => {
+  const lockMsgs = [];
+  const prevPycmd = window.pycmd;
+  window.pycmd = (m) => {
+    if (typeof m === "string" && m.startsWith("backdrop:peek_locked:")) lockMsgs.push(m);
+    if (prevPycmd) prevPycmd(m);
+  };
+  let pageEscapes = 0;
+  const onDocEsc = (e) => { if (e.key === "Escape") pageEscapes++; };
+  document.addEventListener("keydown", onDocEsc);
+  const tap = () => {
+    document.dispatchEvent(new KeyboardEvent("keydown", {key: "p", code: "KeyP", bubbles: true}));
+    document.dispatchEvent(new KeyboardEvent("keyup", {key: "p", code: "KeyP", bubbles: true}));
+  };
+  document.body.style.transition = "none";
+  backdrop.peek(false);
+  tap();
+  const afterOneTap = document.documentElement.classList.contains("bd-peek");
+  tap();
+  const lockedOn = document.documentElement.classList.contains("bd-peek");
+  const lockedBodyOp = getComputedStyle(document.body).opacity;
+  const lockedPtr = getComputedStyle(document.body).pointerEvents;
+  // Re-calling start() (e.g., settings update or card swap) keeps locked peek active.
+  backdrop.start(window._cfg);
+  const keptOnStart = document.documentElement.classList.contains("bd-peek");
+  // Single tap P unlocks immediately; a 2nd tap right after does not re-lock.
+  tap();
+  const afterUnlockTap = document.documentElement.classList.contains("bd-peek");
+  tap();
+  const afterSecondExitTap = document.documentElement.classList.contains("bd-peek");
+  // Lock again via peekKey (Python _PeekFilter path), exit with Escape (swallowed before bubbling), then re-lock immediately.
+  backdrop.peek(false);
+  backdrop.peekKey(true); backdrop.peekKey(false);
+  backdrop.peekKey(true); backdrop.peekKey(false);
+  const lockedViaFilter = document.documentElement.classList.contains("bd-peek");
+  document.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", code: "Escape", bubbles: true}));
+  const afterEsc = document.documentElement.classList.contains("bd-peek");
+  tap(); tap();
+  const relockedAfterEsc = document.documentElement.classList.contains("bd-peek");
+  backdrop.peek(false);
+  // Double-tapping P during Break mode does not lock peek on after leaving Break mode.
+  backdrop.updateBreak({active: true, elapsed: 1, minutes: 0, left: 0});
+  tap(); tap();
+  backdrop.updateBreak({active: false});
+  const afterBreakPeek = document.documentElement.classList.contains("bd-peek");
+  document.removeEventListener("keydown", onDocEsc);
+  window.pycmd = prevPycmd;
+  return {afterOneTap, lockedOn, lockedBodyOp, lockedPtr, keptOnStart, afterUnlockTap, afterSecondExitTap,
+    lockedViaFilter, afterEsc, relockedAfterEsc, pageEscapes, afterBreakPeek, lockMsgs};
+})()""")
+assert dt_res == {
+    "afterOneTap": False,
+    "lockedOn": True,
+    "lockedBodyOp": "0",
+    "lockedPtr": "none",
+    "keptOnStart": True,
+    "afterUnlockTap": False,
+    "afterSecondExitTap": False,
+    "lockedViaFilter": True,
+    "afterEsc": False,
+    "relockedAfterEsc": True,
+    "pageEscapes": 0,
+    "afterBreakPeek": False,
+    "lockMsgs": [
+        "backdrop:peek_locked:1",
+        "backdrop:peek_locked:0",
+        "backdrop:peek_locked:1",
+        "backdrop:peek_locked:0",
+        "backdrop:peek_locked:1",
+        "backdrop:peek_locked:0",
+    ],
+}, dt_res
+
+# In Break mode with a single website/YouTube stream, going idle (1.5s) retracts YouTube/site chrome via bdBridge,
+# and waking with the mouse restores it immediately alongside the break bar.
+_rt_exec("""(() => {
+  const yt = {url: "https://youtu.be/idlecheck1", kind: "youtube", src: "about:blank", start: 0, live: false, title: "YT"};
+  backdrop.start(Object.assign({}, window._cfg, {on: true, paused: false, held: [], muted: [], volume: 50,
+    streams: [yt], urls: [yt.url], url: yt.url, break_info: {active: false}}));
+  const fr = document.querySelector("#bd-layer iframe");
+  window._chromeMsgs = [];
+  fr.contentWindow.postMessage = (m) => { if (m && m.bdBridge === "chrome") window._chromeMsgs.push(m.show); };
+  backdrop.updateBreak({active: true, elapsed: 5, minutes: 5, left: 295});
+  return 1;
+})()""")
+loop_yt = QEventLoop(); QTimer.singleShot(1800, loop_yt.quit); loop_yt.exec()
+yt_idle = _rt_exec("""(() => {
+  const idleAfter = document.documentElement.classList.contains("bd-idle");
+  const msgsAfterIdle = window._chromeMsgs.slice();
+  document.dispatchEvent(new PointerEvent("pointermove", {bubbles: true, clientX: 9, clientY: 9}));
+  const idleOnWake = document.documentElement.classList.contains("bd-idle");
+  const msgsAfterWake = window._chromeMsgs.slice();
+  backdrop.updateBreak({active: false});
+  return {idleAfter, msgsAfterIdle, idleOnWake, msgsAfterWake};
+})()""")
+assert yt_idle["idleAfter"] is True and yt_idle["idleOnWake"] is False, yt_idle
+assert yt_idle["msgsAfterIdle"] and all(m is False for m in yt_idle["msgsAfterIdle"]), yt_idle
+assert yt_idle["msgsAfterWake"] == yt_idle["msgsAfterIdle"] + [True], yt_idle
 
 print("web ok")

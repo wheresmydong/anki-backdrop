@@ -215,7 +215,19 @@
 :root.bd-noglass .white-box,
 :root.bd-noglass .congrats-card,
 :root.bd-noglass .onigiri-ankimon-team-widget,
-:root.bd-noglass.bd-stock-over body > center {
+:root.bd-noglass.bd-stock-over body > center,
+:root.bd-peek #qa::before,
+:root.bd-peek .stats-container,
+:root.bd-peek .white-box,
+:root.bd-peek .congrats-card,
+:root.bd-peek .onigiri-ankimon-team-widget,
+:root.bd-peek.bd-stock-over body > center,
+:root.bd-break #qa::before,
+:root.bd-break .stats-container,
+:root.bd-break .white-box,
+:root.bd-break .congrats-card,
+:root.bd-break .onigiri-ankimon-team-widget,
+:root.bd-break.bd-stock-over body > center {
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
 }
@@ -227,6 +239,9 @@
   transform: scale(1);
 }
 
+/* Peek and break clear the whole page body: the backdrop and its controls sit outside it, so any card or overview
+   layout (Onigiri's included) disappears cleanly, not just the ones listed by name. */
+:root.bd-peek body,
 :root.bd-break body {
   opacity: 0 !important;
   pointer-events: none !important;
@@ -269,13 +284,6 @@
 #bd-break-pill.bd-rest-done .bd-back {
   background: #f59e0b;
   color: #111827;
-}
-
-/* Peek fades the whole page body: the backdrop and its controls sit outside it, so any card or overview layout
-   (Onigiri's included) fades, not just the ones listed by name. */
-:root.bd-peek body {
-  opacity: 0.12;
-  transition: opacity 0.2s;
 }
 
 /* Picture hidden, sound kept: hidden and blur bypassed so GPU skips offscreen passes while playback goes on. */
