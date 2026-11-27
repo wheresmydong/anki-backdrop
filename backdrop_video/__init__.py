@@ -29,7 +29,7 @@ MAX_STREAMS = 4
 MAX_FOLDERS = 30
 MAX_FOLDER_ITEMS = 50
 DEFAULTS = {"url": "", "urls": [], "muted": [], "on": False, "strength": 30, "plate_opacity": 70,
-            "true_transparency": False, "volume": 50, "time": 0, "paused": False, "picture": True,
+            "true_transparency": False, "side_by_side": False, "side_width": 38, "volume": 50, "time": 0, "paused": False, "picture": True,
             "panel": False, "quality": "auto", "multi_fps": "auto", "suppress_ytdlp_prompt": False,
             "title": "", "recent": [], "folders": [], "album_pos": {}, "held": [], "volumes": {}, "quick_links": [], "break_minutes": 0, "stay_signed_in": False,
             "convert_links": []}  # YouTube links that play only on YouTube: next time they go straight to the converter
@@ -42,7 +42,7 @@ FPS_HELP = {  # hover text for each choice (same words as the sidebar)
     "auto": "Picks 30–60 fps for you, based on your computer and how many videos are playing",
     "15": "Lowest that still looks like smooth motion. Saves the most CPU and battery; the blur hides the difference",
     "24": "Film rate. Most movies and many online videos are 24, so nothing is dropped",
-    "30": "The usual rate for web videos and most live streams (Twitch, cam sites)",
+    "30": "The usual rate for web videos and most live streams (Twitch, YouTube Live)",
     "45": "A middle step for 60 fps streams on slower computers",
     "0": "The stream's own frame rate, no limit (60 fps streams stay 60). Uses the most CPU",
 }
@@ -623,7 +623,7 @@ def exit_break() -> None:
 def state(plate: bool) -> dict:
     c = conf()
     urls = active_urls(c)
-    s = {k: c[k] for k in ("url", "strength", "plate_opacity", "true_transparency", "volume", "paused", "picture", "panel", "quality", "title", "recent")}
+    s = {k: c[k] for k in ("url", "strength", "plate_opacity", "true_transparency", "side_by_side", "side_width", "volume", "paused", "picture", "panel", "quality", "title", "recent")}
     s["folders"] = _sanitize_folders(c.get("folders"))
     s["urls"] = urls
     s["muted"] = [u for u in (c.get("muted") or []) if isinstance(u, str) and u in urls]
@@ -1350,13 +1350,16 @@ def apply(changes: dict) -> None:
             unsave_item.get("folder", ""), unsave_item.get("url", "")
         ) or folder_changed
     flags = {k: v for k, v in changes.items()
-             if k in ("on", "paused", "picture", "panel", "true_transparency") and isinstance(v, bool)}
+             if k in ("on", "paused", "picture", "panel", "true_transparency", "side_by_side") and isinstance(v, bool)}
     if flags.get("on"):
         flags["paused"] = False
     numbers = {k: max(0, min(100, int(v))) for k, v in changes.items()
                if k in ("strength", "plate_opacity", "volume") and isinstance(v, (int, float))
                and not isinstance(v, bool) and math.isfinite(v)}
     extra = {}
+    sw = changes.get("side_width")
+    if isinstance(sw, (int, float)) and not isinstance(sw, bool) and math.isfinite(sw):
+        extra["side_width"] = max(22, min(65, int(sw)))
     if isinstance(changes.get("muted"), list):
         active = set(active_urls())
         extra["muted"] = [u for u in changes["muted"] if isinstance(u, str) and u in active][:MAX_STREAMS]
@@ -1385,12 +1388,15 @@ def apply(changes: dict) -> None:
         active = set(active_urls())
         extra["held"] = [u for u in changes["held"] if isinstance(u, str) and u in active][:MAX_STREAMS]
     save(**flags, **numbers, **extra)
-    if _dialog is not None and "true_transparency" in flags:
-        _dialog.true_transparency.blockSignals(True)
-        _dialog.true_transparency.setChecked(flags["true_transparency"])
-        _dialog.true_transparency.blockSignals(False)
+    if _dialog is not None:
+        for key in ("true_transparency", "side_by_side"):
+            if key in flags:
+                cb = getattr(_dialog, key)
+                cb.blockSignals(True)
+                cb.setChecked(flags[key])
+                cb.blockSignals(False)
     target_new = url or added_url
-    if target_new or played_multi or removed_url or forgot_recent or folder_changed or "on" in flags or "urls" in extra:
+    if target_new or played_multi or removed_url or forgot_recent or folder_changed or "on" in flags or "side_by_side" in flags or "urls" in extra:
         refresh(ask_live=bool(target_new or played_multi), only_url=None if played_multi else (target_new or None))
     quality = changes.get("quality")
     if isinstance(quality, str) and quality in VALID_QUALITIES:
@@ -1566,6 +1572,10 @@ class BackdropDialog(QDialog):
         self.true_transparency.setChecked(bool(c.get("true_transparency")))
         self.true_transparency.setToolTip("Also fade study card blur and border as you slide Study card down.")
         self.true_transparency.toggled.connect(lambda v: self.live(true_transparency=bool(v)))
+        self.side_by_side = QCheckBox("Side by side (split view)")
+        self.side_by_side.setChecked(bool(c.get("side_by_side")))
+        self.side_by_side.setToolTip("Show videos in a resizable pane beside your cards instead of behind them (great for vertical/TikTok/interactive apps).")
+        self.side_by_side.toggled.connect(lambda v: self.live(side_by_side=bool(v)))
         self.volume = self.slider(c["volume"], lambda v: self.live(volume=v))
         self.volume.setAccessibleName("Volume")
         self.quality = QComboBox()
@@ -1585,9 +1595,9 @@ class BackdropDialog(QDialog):
         has_helper = os.path.exists(live.helper_path(ADDON_DIR))
         self.helper_btn = QPushButton("yt-dlp Installed ✓ (Update)" if has_helper else "Download yt-dlp Helper (~3 MB)")
         self.helper_btn.setAutoDefault(False)
-        self.helper_btn.setToolTip("Free helper for Twitch, Kick, YouTube Live, webcams, and videos that only play on their own site")
+        self.helper_btn.setToolTip("Free helper for Twitch, Kick, YouTube Live, and videos that only play on their own site")
         self.helper_btn.clicked.connect(self.download_helper)
-        helper_note = QLabel("Plays Twitch, Kick, YouTube Live, webcams, and videos that won't show inside Anki. Regular YouTube videos work without it.")
+        helper_note = QLabel("Plays Twitch, Kick, YouTube Live, and videos that won't show inside Anki. Regular YouTube videos work without it.")
         helper_note.setWordWrap(True)
         helper_note.setStyleSheet("color: gray; font-size: 11px;")
 
@@ -1595,6 +1605,7 @@ class BackdropDialog(QDialog):
         form.addRow("Backdrop", self.labelled(self.strength, "Faint", "Clear"))
         form.addRow("Study card", self.labelled(self.plate_opacity, "Clear", "Solid"))
         form.addRow("", self.true_transparency)
+        form.addRow("", self.side_by_side)
         form.addRow("Volume", self.volume)
         form.addRow("Stream quality", self.quality)
         form.addRow("Frame rate", self.fps)
@@ -1672,10 +1683,13 @@ class BackdropDialog(QDialog):
                     widget.blockSignals(True)
                     widget.setValue(val)
                     widget.blockSignals(False)
-            if self.true_transparency.isChecked() != bool(c.get("true_transparency")):
-                self.true_transparency.blockSignals(True)
-                self.true_transparency.setChecked(bool(c.get("true_transparency")))
-                self.true_transparency.blockSignals(False)
+            for attr in ("true_transparency", "side_by_side"):
+                cb = getattr(self, attr)
+                want = bool(c.get(attr))
+                if cb.isChecked() != want:
+                    cb.blockSignals(True)
+                    cb.setChecked(want)
+                    cb.blockSignals(False)
             q_idx = self.quality.findData(c["quality"])
             if q_idx >= 0 and self.quality.currentIndex() != q_idx:
                 self.quality.blockSignals(True)

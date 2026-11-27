@@ -64,12 +64,15 @@ live.address = lambda link: "http://127.0.0.1:1/t/0.webm"
 st = ns["state"](True)
 assert st["kind"] == "video" and st["live"] and st["src"].endswith(".webm"), st
 assert live.convert_cmd("v", "a")[-1] == "--audio-file=a"
+cmd0 = live.convert_cmd("v", None)
+assert "--no-ocopy-metadata" in cmd0 and "--ofopts=live=1,cluster_time_limit=1000,fflags=+flush_packets,max_interleave_delta=500000" in cmd0, cmd0
 hdr_cmd = live.convert_cmd("v", None, {"User-Agent": "UA", "Referer": "https://r.example/", "Cookie": "a=1", "Bad": "x\ny"})
 assert "--user-agent=UA" in hdr_cmd and "--referrer=https://r.example/" in hdr_cmd
 assert "--http-header-fields-append=Cookie: a=1" in hdr_cmd and not any("Bad" in c for c in hdr_cmd)
 # Mac mpv has VP8 + Opus; Windows mpv (anki_audio 0.2.3) only AV1 + FFmpeg's own Vorbis.
 mac = live.pick_codecs("  --ovc=libvpx           libvpx VP8\n  --ovc=libvpx-vp9  libvpx VP9\n", "  --oac=libopus  libopus\n")
-assert "--ovc=libvpx" in mac and "--oac=libopus" in mac, mac
+assert "--ovc=libvpx" in mac and "--oac=libopus" in mac and "--oacopts=frame_duration=20" in mac, mac
+assert any("lag-in-frames=0" in c and "error-resilient=1" in c for c in mac), mac
 win = live.pick_codecs("  --ovc=libaom-av1  libaom AV1\n  --ovc=libx264 x\n", "  --oac=vorbis  Vorbis\n")
 assert "--ovc=libaom-av1" in win and "--oacopts=strict=-2" in win, win
 assert "--vf=scale=-2:720" in live.pick_codecs("  --ovc=libvpx           x\n", "", "720")
@@ -339,12 +342,12 @@ assert live.classify({"live_status": "was_live"}) == ""  # a recording of a fini
 assert live.classify({"live_status": "is_upcoming"}) == "offline"
 assert live.classify({"live_status": "not_live", "duration": 300}) == ""
 assert live.classify(Exception("ERROR: [twitch:stream] lofi: The channel is not currently live")) == "offline"
-assert live.classify(Exception("ERROR: Room is currently offline")) == "offline"
+assert live.classify(Exception("ERROR: Stream is currently offline")) == "offline"
 assert live.classify(Exception("HTTP Error 404: Not Found")) == ""
 live._status["https://www.twitch.tv/lofi_channel"] = ("live", _t.time())
-live._status["https://example.com/cam"] = ("offline", _t.time() - live.LIVE_TTL - 5)  # stale
+live._status["https://example.com/live"] = ("offline", _t.time() - live.LIVE_TTL - 5)  # stale
 assert live.cached_status("https://www.twitch.tv/lofi_channel") == "live"
-assert live.cached_status("https://example.com/cam") is None
+assert live.cached_status("https://example.com/live") is None
 store.setdefault("recent", []).insert(0, {"url": "https://www.twitch.tv/lofi_channel", "title": "Lofi", "time": 0})
 assert ns["state"](True)["live_status"].get("https://www.twitch.tv/lofi_channel") == "live", ns["state"](True)["live_status"]
 # A converted normal video (not live) restarts at the saved time, so it can be skipped/scrubbed like YouTube.
@@ -374,7 +377,7 @@ assert "https://evil.example/" not in ns["_saved_links"](store)
 assert ns["_fps_choice"]({"multi_fps": "auto"}) == "auto" and ns["_fps_choice"]({"multi_fps": 24}) == "24"
 assert ns["_fps_choice"]({"multi_fps": 60}) == "0" and ns["_fps_choice"]({"multi_fps": 50}) == "45" and ns["_fps_choice"]({"multi_fps": "x"}) == "auto"
 assert live.adaptive_fps(1, "", multi_fps="15") == 15 and live.adaptive_fps(1, "", multi_fps="0") == 0
-assert live._vf_scale(720, 24) == "--vf=lavfi=[fps=fps=24,scale=-2:'min(ih,720)']", live._vf_scale(720, 24)
+assert live._vf_scale(720, 24) == "--vf=lavfi=[fps=fps=24:round=near:eof_action=pass,scale=-2:'min(ih,720)']", live._vf_scale(720, 24)
 assert live.effective_note("720", 1, multi_fps=24) == "720p, up to 24 fps", live.effective_note("720", 1, multi_fps=24)
 assert live.effective_note("720", 1, multi_fps=0) == "720p, uncapped fps"
 assert live.effective_note("720", 1) == "720p"
@@ -420,6 +423,106 @@ if sys.version_info >= (3, 10):  # find() needs the Python Anki ships
     assert live.album("https://alb.example/a") == {"index": 0, "count": 3}, live.album("https://alb.example/a")
     assert [it[0][-5:] for it in live._album["https://alb.example/a"]["items"]] == ["a.mp4", "b.mp4", "c.mp4"]
     live.forget("https://alb.example/a")
+    del sys.modules["yt_dlp"]
+
+    # YouTube playlist fallback: flat playlist extraction + lazy per-track extraction, starting at v=, skipping private/broken tracks.
+    assert live._yt_playlist_info("https://www.youtube.com/playlist?list=PLabc") == ("PLabc", "")
+    assert live._yt_playlist_info("https://www.youtube.com/watch?v=vid2&list=PLabc") == ("PLabc", "vid2")
+    assert live._yt_playlist_info("https://music.youtube.com/watch?v=vid1&list=PLm1") == ("PLm1", "vid1")
+    assert live._yt_playlist_info("https://youtu.be/dQw4w9WgXcQ?list=PLs1") == ("PLs1", "dQw4w9WgXcQ")
+    assert live._yt_playlist_info("https://www.youtube.com/watch?v=vid1") == ("", "")
+    assert live._yt_playlist_info("https://example.com/watch?v=1&list=2") == ("", "")
+
+    yt_calls = []
+    class _FakeYTPlistYDL:
+        def __init__(self, opts): self.opts = opts
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def extract_info(self, link, download=False):
+            yt_calls.append((link, self.opts.get("noplaylist"), self.opts.get("extract_flat"), self.opts.get("playlistend")))
+            if self.opts.get("extract_flat") == "in_playlist" and not self.opts.get("noplaylist"):
+                if "empty" in link:
+                    return {"title": "Empty", "entries": []}
+                return {
+                    "_type": "playlist",
+                    "title": "Study Mix",
+                    "entries": [
+                        {"id": "priv1", "title": "[Private video]", "url": "https://www.youtube.com/watch?v=priv1"},
+                        {"id": "vid1", "title": "Track 1", "url": "https://www.youtube.com/watch?v=vid1"},
+                        {"id": "vid1", "title": "Track 1 dup", "url": "https://www.youtube.com/watch?v=vid1&t=5"},
+                        {"id": "vid2", "title": "Track 2"},
+                        {"id": "dead3", "title": "Track 3 (geo)", "url": "https://www.youtube.com/watch?v=dead3"},
+                        {"id": "vid4", "title": "Track 4", "url": "https://www.youtube.com/watch?v=vid4"},
+                    ],
+                }
+            if link == "https://vimeo.com/showcase/study":
+                return {
+                    "_type": "playlist",
+                    "title": "Other Site Showcase",
+                    "entries": [
+                        {"_type": "url", "id": "v10", "ie_key": "Vimeo", "url": "https://vimeo.com/10"},
+                        {"_type": "url", "id": "v10", "ie_key": "Vimeo", "url": "https://vimeo.com/10"},
+                        {"_type": "url", "id": "v20", "ie_key": "Vimeo", "url": "https://vimeo.com/20"},
+                    ],
+                }
+            if link.startswith("https://vimeo.com/"):
+                vid = link.rsplit("/", 1)[-1]
+                return {"url": f"https://cdn.example/vimeo-{vid}.webm", "duration": 90, "title": f"Vimeo {vid}"}
+            if "dead3" in link:
+                raise RuntimeError("Video unavailable")
+            vid = link.split("v=", 1)[1].split("&", 1)[0]
+            return {"url": f"https://cdn.example/{vid}.webm", "duration": 120, "title": f"Title {vid}"}
+
+    sys.modules["yt_dlp"] = types.SimpleNamespace(YoutubeDL=_FakeYTPlistYDL)
+    pl_link = "https://www.youtube.com/watch?v=vid2&list=PLstudy123"
+    live._album_pos.pop(pl_link, None)
+    pl_title = live.find(".", pl_link)
+    assert pl_title == "Study Mix", pl_title
+    # Only the requested starting video (vid2 -> index 1 after filtering [Private video] & duplicate vid1) was extracted eagerly.
+    assert yt_calls == [
+        (pl_link, False, "in_playlist", 200),
+        ("https://www.youtube.com/watch?v=vid2", True, None, None),
+    ], yt_calls
+    assert live.album(pl_link) == {"index": 1, "count": 4}, live.album(pl_link)
+    assert live._streams[live._links[pl_link]][0] == "https://cdn.example/vid2.webm"
+    # Stepping forward from vid2 hits dead3 (unavailable) -> automatically skips to vid4 (index 3).
+    assert live.album_step(pl_link, 1) is True
+    assert live.album(pl_link) == {"index": 3, "count": 4}, live.album(pl_link)
+    assert live._streams[live._links[pl_link]][0] == "https://cdn.example/vid4.webm"
+    # Stepping forward from the last track (vid4) wraps cleanly back to Track 1 (vid1 -> index 0).
+    assert live.album_step(pl_link, 1) is True
+    assert live.album(pl_link) == {"index": 0, "count": 4}, live.album(pl_link)
+    assert live._streams[live._links[pl_link]][0] == "https://cdn.example/vid1.webm"
+    live.forget(pl_link)
+    # YouTube auto-generated RD Mix caps at 30 instead of inflating with radio repeats.
+    yt_calls.clear()
+    rd_link = "https://www.youtube.com/watch?v=vid1&list=RDEMmix123"
+    live._album_pos.pop(rd_link, None)
+    assert live.find(".", rd_link) == "Study Mix"
+    assert yt_calls[0] == (rd_link, False, "in_playlist", 30), yt_calls
+    live.forget(rd_link)
+    # Non-YouTube websites returning flat playlists (Vimeo, Bilibili, SoundCloud, etc.) also resolve lazily across all tracks.
+    yt_calls.clear()
+    other_pl = "https://vimeo.com/showcase/study"
+    live._album_pos.pop(other_pl, None)
+    assert live.find(".", other_pl) == "Other Site Showcase"
+    assert live.album(other_pl) == {"index": 0, "count": 2}, live.album(other_pl)
+    assert live.album_step(other_pl, 1) is True
+    assert live._streams[live._links[other_pl]][0] == "https://cdn.example/vimeo-20.webm"
+    live.forget(other_pl)
+    # Unknown-fps variable-rate stream in Auto mode passes native timestamps (max_fps=0), whereas explicit FPS user choice caps it.
+    live._play_item("vfr_live", ("https://stream.example/live.m3u8", None, {}, None, 0), "480", 45, is_live=True, explicit_fps=False)
+    assert live._streams[live._links["vfr_live"]][4] == 0, live._streams[live._links["vfr_live"]]
+    live._play_item("vfr_live", ("https://stream.example/live.m3u8", None, {}, None, 0), "480", 24, is_live=True, explicit_fps=True)
+    assert live._streams[live._links["vfr_live"]][4] == 24, live._streams[live._links["vfr_live"]]
+    live.forget("vfr_live")
+    # Empty/broken playlist falls back cleanly to single-video noplaylist=True lookup.
+    yt_calls.clear()
+    empty_link = "https://www.youtube.com/watch?v=vid1&list=PLempty"
+    assert live.find(".", empty_link) == "Title vid1"
+    assert live.album(empty_link) == {}
+    assert yt_calls[-1] == (empty_link, True, None, 200) or yt_calls[-1] == (empty_link, True, None, None), yt_calls
+    live.forget(empty_link)
     del sys.modules["yt_dlp"]
 assert live._video_key("https://V.example.com/a.mp4?token=1") == live._video_key("https://v.example.com/a.mp4?token=2")
 assert live._video_key("https://v.example.com/watch?id=1") != live._video_key("https://v.example.com/watch?id=2")
@@ -495,11 +598,11 @@ assert ns["state"](True)["volumes"] == {}
 ns["apply"]({"volumes": {"youtu.be/aaaaaaaaaa3": 20}})
 assert store["volumes"] == {"youtu.be/aaaaaaaaaa3": 20}, store["volumes"]
 # Rename a saved link: the folder, Recent and Now Playing all show the new name.
-store.update(folders=[{"name": "Cams", "items": [{"url": "youtu.be/aaaaaaaaaa3", "title": "old"}]}],
+store.update(folders=[{"name": "Streams", "items": [{"url": "youtu.be/aaaaaaaaaa3", "title": "old"}]}],
              recent=[{"url": "youtu.be/aaaaaaaaaa3", "title": "old"}])
-ns["apply"]({"rename_item": {"folder": "cams", "url": "youtu.be/aaaaaaaaaa3", "title": "  My   stream "}})
+ns["apply"]({"rename_item": {"folder": "streams", "url": "youtu.be/aaaaaaaaaa3", "title": "  My   stream "}})
 assert store["folders"][0]["items"][0]["title"] == "My stream" and store["recent"][0]["title"] == "My stream" and store["title"] == "My stream"
-assert ns["rename_saved"]("Cams", "youtu.be/missing", "x") is False and ns["rename_saved"]("Cams", "youtu.be/aaaaaaaaaa3", "  ") is False
+assert ns["rename_saved"]("Streams", "youtu.be/missing", "x") is False and ns["rename_saved"]("Streams", "youtu.be/aaaaaaaaaa3", "  ") is False
 # Your own quick links: only web addresses with a name, at most 6.
 # A YouTube video whose owner allows it only on YouTube goes to the converter instead of giving up,
 # once per 10 minutes, and only for a link that is playing (card scripts can send this message too).
@@ -532,17 +635,17 @@ ns["mw"].taskman = types.SimpleNamespace(run_in_background=lambda task, done: ru
 fake = types.SimpleNamespace(result=lambda: True)
 conv.clear(); tips.clear()
 ns["go_live"] = lambda url, quiet=False: conv.append(url)
-site = "https://cams.example.com/room1"
+site = "https://streams.example.com/ch1"
 store.update(urls=[site], url=site)
 ns["check_frame"](site); ns["check_frame"](site)
 assert len(runs) == 1  # asked once per link
 runs[0][1](fake)
 assert conv == [site] and site in ns["_blocked"]  # refused: the helper is used (or offered) instead of a blank page
-site2 = "https://cams.example.com/room2"
+site2 = "https://streams.example.com/ch2"
 store.update(urls=[site2], url=site2)
 ns["_not_live"].add(site2)  # the helper already looked and found no video
 ns["check_frame"](site2); runs[-1][1](fake)
-assert len(conv) == 1 and tips and "cams.example.com doesn't allow" in tips[-1], tips
+assert len(conv) == 1 and tips and "streams.example.com doesn't allow" in tips[-1], tips
 ns["go_live"] = orig_gl
 # A YouTube link that needed the converter goes straight to it next time (no ~2 s failed embed first).
 yt = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
@@ -564,4 +667,72 @@ store["quick_links"] = [{"label": "Mine", "url": "https://example.com/x"}, {"lab
                         {"label": "", "url": "https://example.com/y"}] + [{"label": f"L{i}", "url": f"https://e{i}.com"} for i in range(9)]
 q = ns["quick_links"]()
 assert q[0] == {"label": "Mine", "url": "https://example.com/x"} and len(q) == 6 and all(x["url"].startswith("https://") for x in q)
+ns["apply"]({"side_by_side": True, "side_width": 99})
+assert store["side_by_side"] is True and store["side_width"] == 65, store
+ns["apply"]({"side_by_side": False, "side_width": 5})
+assert store["side_by_side"] is False and store["side_width"] == 22, store
+st_side = ns["state"](True)
+assert st_side["side_by_side"] is False and st_side["side_width"] == 22, st_side
+# Split HLS streams combine into a single local master .m3u8 so video and audio stay in lockstep.
+assert live._is_hls("https://edge.example/chunk_0.m3u8")
+assert live._is_hls("https://edge.example/chunk_0.m3u8?session=abc#frag")
+assert live._is_hls("https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/1/file/index.m3u8")
+assert live._is_hls("https://manifest.googlevideo.com/api/manifest/hls_variant/id/1")
+assert not live._is_hls("https://cdn.example/video.mp4") and not live._is_hls("https://cdn.example/video.webm")
+assert not live._is_hls(None) and not live._is_hls("")
+master_txt = live._hls_master("https://edge.example/v.m3u8\r\n", 'https://edge.example/a.m3u8?q="1"\n').decode("utf-8")
+assert master_txt.startswith("#EXTM3U\n#EXT-X-VERSION:6\n")
+assert '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="audio",DEFAULT=YES,AUTOSELECT=YES,URI="https://edge.example/a.m3u8?q=%221%22"\n' in master_txt
+assert '#EXT-X-STREAM-INF:BANDWIDTH=1000000,AUDIO="aud"\nhttps://edge.example/v.m3u8\n' in master_txt
+
+import threading as _th, urllib.error as _ue, urllib.request as _ur
+hls_v = "https://edge.example/video_480p.m3u8?token=s1"
+hls_a = "https://edge.example/audio_128k.m3u8?token=s1"
+mp4_v = "https://cdn.example/video.mp4?itag=135"
+mp4_a = "https://cdn.example/audio.m4a?itag=140"
+live._streams["hlssid"] = (hls_v, hls_a, {}, "auto", 0)
+live._streams["mp4sid"] = (mp4_v, mp4_a, {}, "auto", 0)
+_orig_popen = live.subprocess.Popen
+_orig_codecs = live.codecs
+_srv = live.ThreadingHTTPServer(("127.0.0.1", 0), live._Handler)
+_th.Thread(target=_srv.serve_forever, daemon=True).start()
+try:
+    live.codecs = lambda q="auto", max_fps=0: ["--ovc=libvpx"]
+    _port = _srv.server_port
+    _base = f"http://127.0.0.1:{_port}/{live._token}"
+    with _ur.urlopen(f"{_base}/hlssid.m3u8", timeout=5) as _resp:
+        assert _resp.status == 200
+        assert _resp.headers.get("Content-Type") == "application/vnd.apple.mpegurl"
+        assert _resp.read() == live._hls_master(hls_v, hls_a)
+    for _bad_url in (f"http://127.0.0.1:{_port}/badtoken/hlssid.m3u8", f"{_base}/mp4sid.m3u8"):
+        try:
+            _ur.urlopen(_bad_url, timeout=5)
+            raise AssertionError(f"Expected 404 for {_bad_url}")
+        except _ue.HTTPError as _e:
+            assert _e.code == 404, (_bad_url, _e.code)
+    _spawned = []
+    class _DummyProc:
+        def __init__(self, args):
+            _spawned.append(list(args))
+            self.stdout = io.BytesIO(b"")
+        def poll(self): return 0
+        def kill(self): pass
+        def wait(self, timeout=None): return 0
+    live.subprocess.Popen = lambda args, **kw: _DummyProc(args)
+    with _ur.urlopen(f"{_base}/hlssid.webm", timeout=5) as _wresp:
+        assert _wresp.status == 200
+        _wresp.read()
+    with _ur.urlopen(f"{_base}/mp4sid.webm", timeout=5) as _wresp2:
+        assert _wresp2.status == 200
+        _wresp2.read()
+    assert len(_spawned) == 2
+    assert f"{_base}/hlssid.m3u8" in _spawned[0] and not any(c.startswith("--audio-file=") for c in _spawned[0]), _spawned[0]
+    assert mp4_v in _spawned[1] and f"--audio-file={mp4_a}" in _spawned[1], _spawned[1]
+finally:
+    live.codecs = _orig_codecs
+    live.subprocess.Popen = _orig_popen
+    live._streams.pop("hlssid", None)
+    live._streams.pop("mp4sid", None)
+    _srv.shutdown()
+    _srv.server_close()
 print("ok")

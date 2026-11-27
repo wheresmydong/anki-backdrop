@@ -2,7 +2,7 @@
 // and adds a hideable quick-controls panel on the right edge.
 window.backdrop = (() => {
   const root = document.documentElement;
-  let cfg = null, layer = null, slots = [], time = 0, duration = 0, seeking = false, timer = null, fpsTimer = null, panel = null, breakPill = null;
+  let cfg = null, layer = null, slots = [], time = 0, duration = 0, seeking = false, timer = null, fpsTimer = null, panel = null, breakPill = null, splitHandle = null;
   let openFolder = null, selectMode = false, savingItem = null, addingFolder = false, confirmDeleteFolder = null, activeTab = null;
   let renaming = null;  // {folder, url} of the saved link being renamed in the panel
   let replacing = null;  // {url, title}: 4 streams playing, picking which one this link replaces
@@ -51,10 +51,13 @@ window.backdrop = (() => {
     root.classList.toggle("bd-lite", !!cfg.lite);
     root.classList.toggle("bd-nopic", cfg.picture === false);
     root.classList.toggle("bd-panel-open", !!cfg.panel);
+    const sideW = Math.max(22, Math.min(65, Math.round(typeof cfg.side_width === "number" ? cfg.side_width : 38)));
+    root.style.setProperty("--bd-side-w", sideW + "vw");
     buildPanel();
     const list = normalizeStreams(cfg);
     if (cfg.on && list.length) {
       root.classList.add("bd-on");
+      root.classList.toggle("bd-side", !!cfg.side_by_side);
       root.style.setProperty("--bd-canvas", night() ? "#2c2c2c" : "#f5f5f5");
       syncSlots(list, !wasOn);
       style(cfg.strength);
@@ -155,9 +158,15 @@ window.backdrop = (() => {
       // (A normal video whose connection dropped part-way picks up where it was.)
       if (slot.live) media.addEventListener("ended", () => {
         if (!slot.vod) return send("backdrop:error:stream:" + slot.url);
-        const dropped = slot.duration && slot.time < slot.duration - 10;
-        if (slot.album && !dropped) return albumStep(slot, 1);  // an album plays its next video (after the last: the first)
-        seekSlotTo(slot, dropped ? slot.time : 0);
+        const dropped = !!(slot.duration && slot.time > 5 && slot.time < slot.duration - 15
+          && Math.abs(slot.time - (slot.lastDropTime ?? -999)) > 15);
+        if (dropped) {
+          slot.lastDropTime = slot.time;
+          return seekSlotTo(slot, slot.time);
+        }
+        slot.lastDropTime = undefined;
+        if (slot.album) return albumStep(slot, 1);  // an album plays its next video (after the last: the first)
+        seekSlotTo(slot, 0);
       });
     } else {
       media = document.createElement("iframe");
@@ -272,7 +281,7 @@ window.backdrop = (() => {
       lastReportedLock = false;
       send("backdrop:peek_locked:0");
     }
-    root.classList.remove("bd-on", "bd-peek", "bd-stock-over", "bd-noglass", "bd-true-trans", "bd-break");
+    root.classList.remove("bd-on", "bd-peek", "bd-stock-over", "bd-noglass", "bd-true-trans", "bd-break", "bd-side", "bd-resizing");
   }
 
   // The card's or overview container's own background colour becomes the frosted plate, so text stays readable.
@@ -761,6 +770,35 @@ window.backdrop = (() => {
       });
       root.appendChild(breakPill);
     }
+    if (!splitHandle) {
+      splitHandle = document.createElement("div");
+      splitHandle.id = "bd-split-handle";
+      splitHandle.title = "Drag to resize split pane";
+      splitHandle.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0 || !root.classList.contains("bd-side")) return;
+        e.preventDefault();
+        try { splitHandle.setPointerCapture(e.pointerId); } catch (_) {}
+        root.classList.add("bd-resizing");
+        let curW = Math.max(22, Math.min(65, Math.round(typeof cfg?.side_width === "number" ? cfg.side_width : 38)));
+        const move = (ev) => {
+          const vw = Math.max(320, window.innerWidth || 1280);
+          curW = Math.max(22, Math.min(65, Math.round(((vw - ev.clientX) / vw) * 100)));
+          if (cfg) cfg.side_width = curW;
+          root.style.setProperty("--bd-side-w", curW + "vw");
+        };
+        const up = () => {
+          splitHandle.removeEventListener("pointermove", move);
+          splitHandle.removeEventListener("pointerup", up);
+          splitHandle.removeEventListener("pointercancel", up);
+          root.classList.remove("bd-resizing");
+          set({ side_width: curW });
+        };
+        splitHandle.addEventListener("pointermove", move);
+        splitHandle.addEventListener("pointerup", up);
+        splitHandle.addEventListener("pointercancel", up);
+      });
+      root.appendChild(splitHandle);
+    }
     if (panel) return;
     panel = document.createElement("div");
     panel.id = "bd-panel";
@@ -796,11 +834,17 @@ window.backdrop = (() => {
           </div>
           <div class="bd-card">
             <div class="bd-card-head"><span class="bd-label">Display &amp; Sound</span></div>
-            <label class="bd-slider"><span class="bd-slider-head"><span>Backdrop</span><span class="bd-val" data-val="strength"></span></span><input type="range" min="0" max="100" data-key="strength"></label>
-            <label class="bd-slider"><span class="bd-slider-head"><span>Study card</span><span class="bd-val" data-val="plate_opacity"></span></span><input type="range" min="0" max="100" data-key="plate_opacity"></label>
-            <label class="bd-check" title="Also fade card blur and border as you slide Study card down">
-              <input type="checkbox" data-key="true_transparency"><span>True transparency</span>
-            </label>
+            <div class="bd-pills bd-mode-pills" role="group" aria-label="View layout">
+              <button type="button" class="bd-mode-pill" data-layout="backdrop" title="Blurred video behind your cards">Backdrop</button>
+              <button type="button" class="bd-mode-pill" data-layout="side" title="Split screen: cards on the left, interactive pane on the right (great for vertical/TikTok/apps)">Side by side</button>
+            </div>
+            <div class="bd-backdrop-only">
+              <label class="bd-slider"><span class="bd-slider-head"><span>Backdrop</span><span class="bd-val" data-val="strength"></span></span><input type="range" min="0" max="100" data-key="strength"></label>
+              <label class="bd-slider"><span class="bd-slider-head"><span>Study card</span><span class="bd-val" data-val="plate_opacity"></span></span><input type="range" min="0" max="100" data-key="plate_opacity"></label>
+              <label class="bd-check" title="Also fade card blur and border as you slide Study card down">
+                <input type="checkbox" data-key="true_transparency"><span>True transparency</span>
+              </label>
+            </div>
             <label class="bd-slider"><span class="bd-slider-head"><span>Volume</span><span class="bd-val" data-val="volume"></span></span><input type="range" min="0" max="100" data-key="volume"></label>
           </div>
           <div class="bd-card bd-quality" title="Applies to live streams (Twitch, YouTube Live, etc.). Regular YouTube videos adjust automatically.">
@@ -819,7 +863,7 @@ window.backdrop = (() => {
               <button type="button" class="bd-pill" data-fps="auto" title="Picks 30–60 fps for you, based on your computer and how many videos are playing">Auto</button>
               <button type="button" class="bd-pill" data-fps="15" title="Lowest that still looks like smooth motion. Saves the most CPU and battery; the blur hides the difference">15</button>
               <button type="button" class="bd-pill" data-fps="24" title="Film rate. Most movies and many online videos are 24, so nothing is dropped">24</button>
-              <button type="button" class="bd-pill" data-fps="30" title="The usual rate for web videos and most live streams (Twitch, cam sites)">30</button>
+              <button type="button" class="bd-pill" data-fps="30" title="The usual rate for web videos and most live streams (Twitch, YouTube Live)">30</button>
               <button type="button" class="bd-pill" data-fps="45" title="A middle step for 60 fps streams on slower computers">45</button>
               <button type="button" class="bd-pill" data-fps="0" title="The stream's own frame rate, no limit (60 fps streams stay 60). Uses the most CPU">Source</button>
             </div>
@@ -847,7 +891,7 @@ window.backdrop = (() => {
     // Buttons never take keyboard focus, so Space and the answer keys keep working on the card.
     panel.addEventListener("mousedown", (e) => { if (!e.target.closest("input[type=text], input[type=range]")) e.preventDefault(); });
     panel.addEventListener("click", (e) => {
-      const el = e.target.closest("[data-act], [data-url], [data-quality], [data-fps]");
+      const el = e.target.closest("[data-act], [data-url], [data-quality], [data-fps], [data-layout]");
       if (!el) return;
       const act = el.dataset.act;
       if (act === "switch-tab") {
@@ -1027,6 +1071,14 @@ window.backdrop = (() => {
         return;
       }
       if (el.dataset.url) return set({ url: el.dataset.url });
+      if (el.dataset.layout) {
+        const side = el.dataset.layout === "side";
+        cfg.side_by_side = side;
+        root.classList.toggle("bd-side", !!(side && cfg.on && slots.length));
+        readPlate();
+        update();
+        return set({ side_by_side: side });
+      }
       if (el.dataset.fps) {
         cfg.fps = el.dataset.fps;
         set({ fps: cfg.fps });
@@ -1484,10 +1536,14 @@ window.backdrop = (() => {
     const tt = panel.querySelector("input[data-key=true_transparency]");
     if (tt) tt.checked = !!cfg.true_transparency;
     updateSeek();
+    const isSide = !!(cfg && cfg.side_by_side);
+    for (const el of panel.querySelectorAll(".bd-backdrop-only")) el.hidden = isSide;
     const q = cfg.quality || "auto";
     const f = cfg.fps || "auto";
-    for (const pill of panel.querySelectorAll(".bd-pill")) {
-      const active = pill.dataset.fps ? pill.dataset.fps === f : pill.dataset.quality === q;
+    for (const pill of panel.querySelectorAll(".bd-pill, .bd-mode-pill")) {
+      const active = pill.dataset.layout
+        ? pill.dataset.layout === (isSide ? "side" : "backdrop")
+        : (pill.dataset.fps ? pill.dataset.fps === f : pill.dataset.quality === q);
       pill.classList.toggle("bd-active", active);
       pill.setAttribute("aria-pressed", active ? "true" : "false");
     }
@@ -1956,7 +2012,7 @@ window.backdrop = (() => {
   let focusKind = null;  // null: not reported yet, so a reloaded page always tells Python once
   function reportFocus() {
     let a = document.activeElement;
-    if (a && a.tagName === "IFRAME" && a.closest("#bd-layer")) {
+    if (a && a.tagName === "IFRAME" && a.closest("#bd-layer") && !root.classList.contains("bd-side") && !root.classList.contains("bd-break")) {
       // A backdrop website grabbed the keyboard (sites can't be clicked, so it focused itself): hand it back to the card,
       // so Space, the answer keys and P keep working. Python still catches P if this ever fails.
       try { a.blur(); window.focus(); } catch (_) {}

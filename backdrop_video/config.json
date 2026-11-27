@@ -6,6 +6,8 @@
     "strength": 30,
     "plate_opacity": 70,
     "true_transparency": false,
+    "side_by_side": false,
+    "side_width": 38,
     "volume": 50,
     "paused": false,
     "picture": true,

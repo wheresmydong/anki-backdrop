@@ -218,7 +218,7 @@ fit_res = run_html(
       const objectFit = vCs.objectFit;
       const videoTransform = vCs.transform;
       backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false,
-        url:"https://example.com/cam", kind:"page", src:"about:blank", start:0,
+        url:"https://example.com/live", kind:"page", src:"about:blank", start:0,
         strength:30, volume:50, paused:false, title:"", recent:[]});
       const pRect = document.querySelector("#bd-layer iframe").getBoundingClientRect();
       const pageScale = document.documentElement.style.getPropertyValue("--bd-scale");
@@ -626,10 +626,10 @@ _rt_exec("""window._sent = []; window.pycmd = (m) => window._sent.push(m);
     muted:[], strength:100, volume:50, paused:false, title:"",
     streams:[{url:"https://vimeo.com/1", kind:"video", src:"http://127.0.0.1:9/t/a.webm?start=30", start:30, live:true, vod:true, duration:600, title:"Vimeo"},
              {url:"https://site.example/v", kind:"page", src:"about:blank", start:40, live:false, title:"Site"}],
-    recent:[{url:"https://www.twitch.tv/a", title:"A"}, {url:"https://cams.example/b", title:"B"}, {url:"https://youtu.be/aaaaaaaaaa1", title:"C"}],
+    recent:[{url:"https://www.twitch.tv/a", title:"A"}, {url:"https://streams.example/b", title:"B"}, {url:"https://youtu.be/aaaaaaaaaa1", title:"C"}],
     live_status:{"https://www.twitch.tv/a":"live"}};
   backdrop.start(window._cfg); 1""")
-_rt_exec("backdrop.liveStatus({'https://cams.example/b':'offline'}); 1")
+_rt_exec("backdrop.liveStatus({'https://streams.example/b':'offline'}); 1")
 dots = _rt_exec("""({live: document.querySelectorAll('.bd-live-dot.bd-is-live').length,
   off: document.querySelectorAll('.bd-live-dot.bd-is-off').length,
   asked: window._sent.filter((m) => m.startsWith('backdrop:livecheck:')).length})""")
@@ -670,17 +670,17 @@ assert fps_res["sent"] == ['backdrop:set:{"fps":"24"}'], fps_res
 # Audit fixes in the panel: folder buttons count live links, closed folders are asked about, unknown length hides the slider,
 # and a backdrop website that grabs the keyboard hands it back to the card.
 audit = _rt_exec("""(() => {
-  window._cfg.folders = [{name: "Cams", items: [{url: "https://cams.example/x", title: "X"}, {url: "https://cams.example/y", title: "Y"}]}];
-  window._cfg.live_status = {"https://cams.example/x": "live", "https://cams.example/y": "offline"};
+  window._cfg.folders = [{name: "Streams", items: [{url: "https://streams.example/x", title: "X"}, {url: "https://streams.example/y", title: "Y"}]}];
+  window._cfg.live_status = {"https://streams.example/x": "live", "https://streams.example/y": "offline"};
   window._cfg.fps = "auto";
   backdrop.start(window._cfg);
-  const pill = [...document.querySelectorAll("#bd-panel .bd-folder-pill")].find((p) => p.dataset.folderName === "Cams");
+  const pill = [...document.querySelectorAll("#bd-panel .bd-folder-pill")].find((p) => p.dataset.folderName === "Streams");
   return {pillDot: !!(pill && pill.querySelector(".bd-live-dot.bd-is-live")), pillTitle: pill && pill.title};
 })()""")
 assert audit == {"pillDot": True, "pillTitle": "1 live now"}, audit
 asked = _rt_exec("""(() => { window._sent = []; document.querySelector("#bd-panel .bd-tab").click(); document.querySelector("#bd-panel .bd-tab").click();
   const m = window._sent.find((x) => x.startsWith("backdrop:livecheck:")); return m ? JSON.parse(m.slice(19)) : null; })()""")
-assert asked and "https://cams.example/y" in asked, asked
+assert asked and "https://streams.example/y" in asked, asked
 noslider = _rt_exec("""(() => {
   const c = Object.assign({}, window._cfg, {streams: [{url:"https://vimeo.com/2", kind:"video", src:"http://127.0.0.1:9/t/b.webm", start:0, live:true, vod:true, duration:0, title:"NoLen"}],
     urls: ["https://vimeo.com/2"], url: "https://vimeo.com/2"});
@@ -783,7 +783,7 @@ feat = _rt_exec("""(() => {
   const c = Object.assign({}, window._cfg, {on: true, paused: false, held: [], muted: [], volume: 80, volumes: {"https://albums.example/s2": 50},
     streams: [1, 2, 3, 4].map(vid), urls, url: urls[0],
     recent: [{url: "https://other.example/x", title: "Other"}],
-    folders: [{name: "Cams", items: [{url: "https://other.example/y", title: "Y"}]}], break_info: {active: false}});
+    folders: [{name: "Streams", items: [{url: "https://other.example/y", title: "Y"}]}], break_info: {active: false}});
   backdrop.start(c);
   const ctl = document.querySelector("#bd-panel [data-tab=controls]"); ctl && ctl.click();
   const vids = [...document.querySelectorAll("#bd-layer video")];
@@ -799,7 +799,7 @@ feat = _rt_exec("""(() => {
   document.querySelector("#bd-panel [data-act='replace-slot'][data-slot-url='https://albums.example/s3']").click();
   // Rename a saved link inline.
   lib && lib.click();
-  const pill = [...document.querySelectorAll("#bd-panel .bd-folder-pill")].find((p) => p.dataset.folderName === "Cams");
+  const pill = [...document.querySelectorAll("#bd-panel .bd-folder-pill")].find((p) => p.dataset.folderName === "Streams");
   pill && pill.click();
   document.querySelector("#bd-panel [data-act='rename-item']").click();
   const inp = document.querySelector("#bd-panel .bd-rename-input");
@@ -849,7 +849,7 @@ feat = _rt_exec("""(() => {
 })()""")
 assert feat == {"sliders": 4, "vol2": 0.4, "ask": "Replace which stream with “Other”?", "replaceBtns": 4,
                 "swap": {"replace": {"old": "https://albums.example/s3", "new": "https://other.example/x"}},
-                "rename": {"rename_item": {"folder": "Cams", "url": "https://other.example/y", "title": "Renamed"}},
+                "rename": {"rename_item": {"folder": "Streams", "url": "https://other.example/y", "title": "Renamed"}},
                 "pillText": "3:50 left", "picked": "10:00 left|10|100%", "len": 10, "zoomOk": True, "othersStopped": True, "unzoomed": True,
                 "lit": [False, False, False, True], "litAfter": False, "posNow": "4,2,3,1",
                 "order": ["https://albums.example/s4", "https://albums.example/s2", "https://albums.example/s3", "https://albums.example/s1"],
@@ -1062,5 +1062,58 @@ yt_idle = _rt_exec("""(() => {
 assert yt_idle["idleAfter"] is True and yt_idle["idleOnWake"] is False, yt_idle
 assert yt_idle["msgsAfterIdle"] and all(m is False for m in yt_idle["msgsAfterIdle"]), yt_idle
 assert yt_idle["msgsAfterWake"] == yt_idle["msgsAfterIdle"] + [True], yt_idle
+
+# Side-by-side split view: clicking "Side by side" shrinks card body to left pane, pins clear interactive #bd-layer on right,
+# hides Backdrop-only sliders, shows #bd-split-handle, and expands back to full 1280px during Peek/Break.
+side_res = _rt_exec("""(() => {
+  const msgs = [];
+  const prevPycmd = window.pycmd;
+  window.pycmd = (m) => { if (typeof m === "string" && m.startsWith("backdrop:set:")) msgs.push(JSON.parse(m.slice(13))); if (prevPycmd) prevPycmd(m); };
+  const yt = {url: "https://www.tiktok.com/@study/video/1", kind: "page", src: "about:blank", start: 0, live: false, title: "TT"};
+  const v = {url: "https://example.com/clip.webm", kind: "video", src: "", start: 0, live: true, vod: true, duration: 120, album: {index: 0, count: 3}, title: "Clip"};
+  backdrop.start(Object.assign({}, window._cfg, {on: true, plate: true, lite: false, picture: true, panel: true,
+    side_by_side: false, side_width: 40, strength: 30, streams: [yt, v], urls: [yt.url, v.url], url: yt.url, break_info: {active: false}}));
+  for (const el of document.querySelectorAll("#bd-layer .bd-slot > *")) el.style.transition = "none";
+  const bdOnlyBefore = document.querySelector("#bd-panel .bd-backdrop-only").hidden;
+  document.querySelector("#bd-panel [data-layout='side']").click();
+  const sideOn = document.documentElement.classList.contains("bd-side");
+  const bdOnlySide = document.querySelector("#bd-panel .bd-backdrop-only").hidden;
+  const bodyW = Math.round(document.body.getBoundingClientRect().width);
+  const layerRect = document.getElementById("bd-layer").getBoundingClientRect();
+  const layerCS = getComputedStyle(document.getElementById("bd-layer"));
+  const vidCS = getComputedStyle(document.querySelector("#bd-layer video"));
+  const ptr = layerCS.pointerEvents, vidOp = vidCS.opacity, vidFilter = vidCS.filter;
+  const handleDisp = getComputedStyle(document.getElementById("bd-split-handle")).display;
+  // Side-by-side stacks 2 streams vertically (full width of split pane each) instead of horizontally.
+  const slotRects = Array.from(document.querySelectorAll("#bd-layer .bd-slot")).map((el) => {
+    const r = el.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)];
+  });
+  // Peek expands #bd-layer back to full width (1280px), then returns cleanly to Side-by-side.
+  backdrop.peek(true);
+  const peekLayerW = Math.round(document.getElementById("bd-layer").getBoundingClientRect().width);
+  backdrop.peek(false);
+  const backSideW = Math.round(document.getElementById("bd-layer").getBoundingClientRect().width);
+  // Switch back to Backdrop mode.
+  document.querySelector("#bd-panel [data-layout='backdrop']").click();
+  const sideOff = !document.documentElement.classList.contains("bd-side");
+  // Simulate video "ended" near EOF (115s of 120s): must advance album rather than repeating the same track.
+  const vidEl = document.querySelector("#bd-layer video");
+  const albumMsgs = [];
+  window.pycmd = (m) => { if (typeof m === "string" && m.startsWith("backdrop:album:")) albumMsgs.push(m); if (prevPycmd) prevPycmd(m); };
+  Object.defineProperty(vidEl, "currentTime", {value: 115, configurable: true});
+  vidEl.dispatchEvent(new Event("timeupdate"));
+  vidEl.dispatchEvent(new Event("ended"));
+  window.pycmd = prevPycmd;
+  backdrop.start(Object.assign({}, window._cfg, {on: true, side_by_side: false, streams: [{url:"u1", kind:"video", src:"", start:0, live:false, title:""}], urls:["u1"], url:"u1"}));
+  return {msgs, bdOnlyBefore, sideOn, bdOnlySide, bodyW, layerLeft: Math.round(layerRect.left), layerW: Math.round(layerRect.width),
+    ptr, vidOp, vidFilter, handleDisp, slotRects, peekLayerW, backSideW, sideOff, albumMsgs};
+})()""")
+assert side_res["bdOnlyBefore"] is False and side_res["sideOn"] is True and side_res["bdOnlySide"] is True, side_res
+assert side_res["bodyW"] == 768 and side_res["layerLeft"] == 768 and side_res["layerW"] == 512, side_res
+assert side_res["ptr"] == "auto" and side_res["vidOp"] == "1" and side_res["vidFilter"] == "none" and side_res["handleDisp"] == "block", side_res
+assert side_res["slotRects"] == [[511, 400], [511, 400]] or side_res["slotRects"] == [[512, 400], [512, 400]], side_res
+assert side_res["peekLayerW"] == 1280 and side_res["backSideW"] == 512 and side_res["sideOff"] is True, side_res
+assert side_res["msgs"] == [{"side_by_side": True}, {"side_by_side": False}], side_res
+assert side_res["albumMsgs"] == ['backdrop:album:{"url":"https://example.com/clip.webm","step":1}'], side_res
 
 print("web ok")

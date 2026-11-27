@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 import zipimport
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 HELPER_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"  # official pure-Python build
 _codec_help = None  # cached (video_help, audio_help) from mpv
@@ -37,7 +38,7 @@ LIVE_TTL, OTHER_TTL = 180, 86400  # seconds a live/offline answer, or a "not a s
 _status = {}  # page link -> (status, checked at); status "live", "offline" or "" (not a stream / unknown)
 OFFLINE_ERROR = re.compile(
     r"offline|not (currently )?live|no longer live|isn't live|is not live|has ended|stream (has )?ended|"
-    r"will begin|starts in|scheduled|is private|hidden|away|password|ticket|not online", re.I)
+    r"will begin|starts in|scheduled|is private|password|not online", re.I)
 
 
 @atexit.register
@@ -249,6 +250,121 @@ def probe_duration(url: str, headers: dict = None) -> float:
         return 0.0
 
 
+def _yt_playlist_info(link: str) -> tuple:
+    """(playlist_id, video_id) for YouTube links with a list= query param; else ('', '')."""
+    parsed = urlparse(link if "://" in link else f"https://{link}")
+    host = (parsed.hostname or "").lower()
+    if host != "youtu.be" and host != "youtube.com" and not host.endswith(".youtube.com"):
+        return "", ""
+    q = parse_qs(parsed.query)
+    pl_id = (q.get("list") or [""])[0].strip()
+    if not pl_id:
+        return "", ""
+    vid_id = (q.get("v") or [""])[0].strip()
+    if not vid_id and host == "youtu.be":
+        seg = parsed.path.strip("/").split("/")[0]
+        if re.fullmatch(r"[\w-]{11}", seg):
+            vid_id = seg
+    return pl_id, vid_id
+
+
+def _collect_flat_entries(info: dict) -> tuple:
+    """Collect deduplicated playable (urls, ids) from a playlist info dict."""
+    flat_urls, flat_ids, seen_urls, seen_ids = [], [], set(), set()
+    for e in (info.get("entries") or []) if isinstance(info, dict) else []:
+        if not isinstance(e, dict):
+            continue
+        if e.get("title") in ("[Private video]", "[Deleted video]") or e.get("availability") in ("private", "needs_auth"):
+            continue
+        eid = e.get("id").strip() if isinstance(e.get("id"), str) else ""
+        if eid and eid in seen_ids:
+            continue
+        raw_u = e.get("url")
+        entry_url = raw_u if isinstance(raw_u, str) and WEB_LINK.match(raw_u) else (f"https://www.youtube.com/watch?v={eid}" if eid else "")
+        key = _video_key(entry_url) if entry_url else ""
+        if entry_url and key not in seen_urls:
+            seen_urls.add(key)
+            if eid:
+                seen_ids.add(eid)
+            flat_urls.append(entry_url)
+            flat_ids.append(eid)
+    return flat_urls, flat_ids
+
+
+def _is_flat_playlist(info: dict) -> bool:
+    """Whether yt-dlp returned flat playlist entries (webpage pointers needing per-track extraction)."""
+    entries = (info.get("entries") or []) if isinstance(info, dict) else []
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        if e.get("_type") in ("url", "url_transparent"):
+            return True
+        if e.get("ie_key") and not e.get("requested_formats") and not e.get("formats"):
+            raw_u = e.get("url") or ""
+            if not VIDEO_FILE_PATH.search(raw_u.split("?", 1)[0]):
+                return True
+    return False
+
+
+def _extract_single_info(folder: str, url: str, q: str, flat_playlist: bool = False) -> dict:
+    """Run yt-dlp extraction for a URL (optionally keeping multi-entry websites flat)."""
+    if helper_path(folder) not in sys.path:
+        sys.path.insert(0, helper_path(folder))
+    import yt_dlp
+
+    h = QUALITY_HEIGHT.get(q, 480)
+    fmt = f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "format": fmt, "logger": _Silent()}
+    if flat_playlist:
+        opts.update({"extract_flat": "in_playlist", "ignoreerrors": True, "playlistend": 200})
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if not isinstance(info, dict):
+        raise RuntimeError("no-stream")
+    return info
+
+
+def _extract_lazy_track(folder: str, urls: list, start_idx: int, direction: int, q: str) -> tuple:
+    """Resolve one playable playlist track starting at start_idx, skipping up to 5 unavailable items."""
+    n = len(urls)
+    step = -1 if direction < 0 else 1
+    for offset in range(min(5, n)):
+        idx = (start_idx + offset * step) % n
+        try:
+            entry = _extract_single_info(folder, urls[idx], q)
+            item = _entry_parts(entry)
+            if isinstance(item[0], str) and WEB_LINK.match(item[0]):
+                is_live = bool(entry.get("is_live")) or entry.get("live_status") in ("is_live", "is_upcoming")
+                return idx, item, is_live, entry.get("title") or ""
+        except Exception:  # noqa: BLE001  private/deleted/geo-blocked track: try the next one
+            continue
+    raise RuntimeError("no-stream")
+
+
+def _start_lazy_playlist(folder: str, link: str, flat_urls: list, flat_ids: list, start_vid_id: str,
+                         flat_info: dict, q: str, fps_cap: int, explicit_fps: bool) -> str:
+    """Register a lazy multi-website/YouTube playlist and start only its active track."""
+    with _lock:
+        if link in _album_pos:
+            start_idx = _album_pos[link] % len(flat_urls)
+        elif start_vid_id and start_vid_id in flat_ids:
+            start_idx = flat_ids.index(start_vid_id)
+        else:
+            start_idx = 0
+    resolved_idx, item, is_live, track_title = _extract_lazy_track(folder, flat_urls, start_idx, 1, q)
+    with _lock:
+        _album[link] = {
+            "lazy": True, "urls": flat_urls, "folder": folder,
+            "q": q, "fps_cap": fps_cap, "explicit_fps": explicit_fps,
+        }
+        _album_pos[link] = resolved_idx
+    _play_item(link, item, q, fps_cap, is_live, explicit_fps=explicit_fps)
+    with _lock:
+        _status[link] = ("live" if is_live else "", time.time())
+    raw_title = (flat_info.get("title") if isinstance(flat_info, dict) else "") or track_title
+    return re.sub(r"( \(live\))? \d{4}-\d\d-\d\d \d\d:\d\d$", "", raw_title or "")
+
+
 def find(folder: str, link: str, quality: str = "auto", stream_count: int = 1, cap_fps: bool = False, multi_fps="auto") -> str:
     """Look up the live stream behind a page link (slow: network). Returns its title."""
     if sys.version_info < (3, 10):
@@ -258,23 +374,45 @@ def find(folder: str, link: str, quality: str = "auto", stream_count: int = 1, c
         sys.path.insert(0, helper_path(folder))  # the release file is a zip that Python can import from
     import yt_dlp
 
-    h = QUALITY_HEIGHT.get(q, 480)
-    fmt = f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
-    # playlistend: a big playlist's every video is looked up before anything plays, so only the first 50.
-    opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "playlistend": 50, "format": fmt, "logger": _Silent()}
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(link, download=False)
-    if not isinstance(info, dict):
-        raise RuntimeError("no-stream")
     vhelp = (_codec_help or ("", ""))[0]
+    explicit_fps = str(multi_fps).strip().lower() != "auto"
     fps_cap = adaptive_fps(stream_count, vhelp, multi_fps=multi_fps) if (cap_fps or q == "auto") else 0
+    pl_id, vid_id = _yt_playlist_info(link)
+    if pl_id:
+        flat_info = None
+        try:
+            flat_opts = {
+                "quiet": True, "no_warnings": True, "noplaylist": False,
+                "extract_flat": "in_playlist", "ignoreerrors": True,
+                "playlistend": 30 if pl_id.startswith("RD") else 200, "logger": _Silent(),
+            }
+            with yt_dlp.YoutubeDL(flat_opts) as ydl:
+                flat_info = ydl.extract_info(link, download=False)
+        except Exception:  # noqa: BLE001
+            flat_info = None
+        flat_urls, flat_ids = _collect_flat_entries(flat_info)
+        if len(flat_urls) > 1:
+            return _start_lazy_playlist(folder, link, flat_urls, flat_ids, vid_id, flat_info, q, fps_cap, explicit_fps)
+
+    info = _extract_single_info(folder, link, q, flat_playlist=not bool(pl_id))
+    if _is_flat_playlist(info):
+        flat_urls, flat_ids = _collect_flat_entries(info)
+        if len(flat_urls) > 1:
+            return _start_lazy_playlist(folder, link, flat_urls, flat_ids, "", info, q, fps_cap, explicit_fps)
     # An album holds several videos: keep them all so the panel can switch and a finished one moves on.
     # A page can list a video twice (some sites do, through yt-dlp's generic reader): keep each video once.
-    seen, entries = set(), []
+    seen, seen_ids, entries = set(), set(), []
     for e in info.get("entries") or []:
-        v = _entry_parts(e)[0] if isinstance(e, dict) else None
+        if not isinstance(e, dict):
+            continue
+        eid = e.get("id").strip() if isinstance(e.get("id"), str) else ""
+        if eid and eid in seen_ids:
+            continue
+        v = _entry_parts(e)[0]
         if isinstance(v, str) and WEB_LINK.match(v) and _video_key(v) not in seen:  # skip one bad video, not the album
             seen.add(_video_key(v))
+            if eid:
+                seen_ids.add(eid)
             entries.append(e)
     entries = entries or [info]
     items = [_entry_parts(e) for e in entries]
@@ -283,13 +421,13 @@ def find(folder: str, link: str, quality: str = "auto", stream_count: int = 1, c
     with _lock:
         idx = _album_pos.get(link, 0) % len(items) if len(items) > 1 else 0
         if len(items) > 1:
-            _album[link] = {"items": items, "q": q, "fps_cap": fps_cap}
+            _album[link] = {"items": items, "q": q, "fps_cap": fps_cap, "explicit_fps": explicit_fps}
             _album_pos[link] = idx
         else:
             _album.pop(link, None)
     entry = entries[idx]
     is_live = bool(entry.get("is_live")) or entry.get("live_status") in ("is_live", "is_upcoming")
-    _play_item(link, items[idx], q, fps_cap, is_live)
+    _play_item(link, items[idx], q, fps_cap, is_live, explicit_fps=explicit_fps)
     with _lock:
         _status[link] = ("live" if is_live else "", time.time())
     if len(items) == 1 or not info.get("title"):
@@ -320,12 +458,17 @@ def _entry_parts(entry: dict) -> tuple:
     return video, audio, headers, first.get("fps") or entry.get("fps"), entry.get("duration")
 
 
-def _play_item(link: str, item: tuple, q: str, fps_cap: int, is_live: bool = False) -> None:
+def _play_item(link: str, item: tuple, q: str, fps_cap: int, is_live: bool = False, explicit_fps: bool = False) -> None:
     video, audio, headers, src_fps, duration = item
-    if fps_cap and (fps_cap >= 60 or (isinstance(src_fps, (int, float)) and 0 < src_fps <= fps_cap)):
-        fps_cap = 0  # source already fits under the cap; pass native frames through without duplicating
+    unknown_fps = not isinstance(src_fps, (int, float)) or src_fps <= 0
+    if fps_cap and (
+        fps_cap >= 60
+        or (not explicit_fps and unknown_fps)
+        or (not unknown_fps and src_fps <= fps_cap)
+    ):
+        fps_cap = 0  # source fits under cap (or variable-fps stream in Auto mode): pass native frames without drift
     known_fps = None
-    if isinstance(src_fps, (int, float)) and src_fps > 0:
+    if not unknown_fps:
         known_fps = min(round(src_fps), fps_cap) if fps_cap else round(src_fps)
     with _lock:  # set with the stream, so a redraw meanwhile sees a normal video
         _meta[link] = {"vod": not is_live,
@@ -339,7 +482,10 @@ def album(link: str) -> dict:
     """{"index": 0-based, "count": n} when the link is an album of several videos; else {}."""
     with _lock:
         a = _album.get(link)
-        return {"index": _album_pos.get(link, 0), "count": len(a["items"])} if a else {}
+        if not a:
+            return {}
+        count = len(a["urls"]) if a.get("lazy") else len(a["items"])
+        return {"index": _album_pos.get(link, 0), "count": count} if count > 1 else {}
 
 
 def album_step(link: str, step: int) -> bool:
@@ -348,10 +494,24 @@ def album_step(link: str, step: int) -> bool:
         a = _album.get(link)
         if not a:
             return False
-        idx = (_album_pos.get(link, 0) + int(step)) % len(a["items"])
-        _album_pos[link] = idx
-        item = a["items"][idx]
-    _play_item(link, item, a["q"], a["fps_cap"])
+        explicit_fps = bool(a.get("explicit_fps"))
+        is_lazy = bool(a.get("lazy"))
+        if is_lazy:
+            urls = list(a["urls"])
+            start_idx = (_album_pos.get(link, 0) + int(step)) % len(urls)
+            folder, q, fps_cap = a["folder"], a["q"], a["fps_cap"]
+        else:
+            idx = (_album_pos.get(link, 0) + int(step)) % len(a["items"])
+            _album_pos[link] = idx
+            item, q, fps_cap = a["items"][idx], a["q"], a["fps_cap"]
+    if is_lazy:
+        resolved_idx, item, is_live, _ = _extract_lazy_track(folder, urls, start_idx, -1 if int(step) < 0 else 1, q)
+        with _lock:
+            if link in _album:
+                _album_pos[link] = resolved_idx
+        _play_item(link, item, q, fps_cap, is_live, explicit_fps=explicit_fps)
+    else:
+        _play_item(link, item, q, fps_cap, explicit_fps=explicit_fps)
     return True
 
 
@@ -407,7 +567,7 @@ def check_status(folder: str, link: str) -> str:
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             value = classify(ydl.extract_info(link, download=False))
-    except Exception as e:  # noqa: BLE001  offline rooms and channels raise
+    except Exception as e:  # noqa: BLE001  offline channels and streams raise
         value = classify(e)
     with _lock:
         _status[link] = (value, time.time())
@@ -453,9 +613,9 @@ def mpv() -> list:
 
 
 def _vf_scale(h: int, max_fps: int = 0) -> str:
-    # Cap FPS (15-45 when picked, else adaptive >=30) to limit encode CPU without duplicating frames; clamp above 1080p so lower-res feeds don't upscale.
+    # Cap FPS (15-45 when picked, else adaptive >=30) with near rounding so A/V PTS stays tight; clamp above 1080p so lower-res feeds don't upscale.
     if max_fps and 0 < max_fps < 60:
-        return f"--vf=lavfi=[fps=fps={max_fps},scale=-2:'min(ih,{h})']"
+        return f"--vf=lavfi=[fps=fps={max_fps}:round=near:eof_action=pass,scale=-2:'min(ih,{h})']"
     return f"--vf=lavfi=[scale=-2:'min(ih,{h})']" if h > 1080 else f"--vf=scale=-2:{h}"
 
 
@@ -466,7 +626,7 @@ def pick_codecs(video_help: str, audio_help: str, quality: str = "auto", max_fps
     if re.search(r"--ovc=libvpx\s", video_help):
         h = QUALITY_HEIGHT.get(q, 480)
         threads = ",threads=4" if h >= 1080 else ""
-        out = [_vf_scale(h, max_fps), "--ovc=libvpx", f"--ovcopts=deadline=realtime,cpu-used=8{threads},b={BITRATE_VPX[h]}"]
+        out = [_vf_scale(h, max_fps), "--ovc=libvpx", f"--ovcopts=deadline=realtime,cpu-used=8,lag-in-frames=0,error-resilient=1,g=60{threads},b={BITRATE_VPX[h]}"]
     elif "--ovc=libaom-av1" in video_help:  # measured ~40% of one core at 480p on an M2, so auto uses 360p
         h = QUALITY_HEIGHT.get(q, 360)
         out = [_vf_scale(h, max_fps), "--ovc=libaom-av1", f"--ovcopts=usage=realtime,cpu-used=8,row-mt=1,lag-in-frames=0,b={BITRATE_AV1[h]}"]
@@ -477,7 +637,7 @@ def pick_codecs(video_help: str, audio_help: str, quality: str = "auto", max_fps
         return []
     # FFmpeg's own Vorbis encoder is marked experimental (strict=-2) and only takes stereo.
     vorbis = ["--oac=vorbis", "--oacopts=strict=-2", "--audio-channels=stereo"]
-    return out + (["--oac=libopus"] if "--oac=libopus" in audio_help else vorbis)
+    return out + (["--oac=libopus", "--oacopts=frame_duration=20"] if "--oac=libopus" in audio_help else vorbis)
 
 
 def codecs(quality: str = "auto", max_fps: int = 0) -> list:
@@ -495,8 +655,33 @@ def codecs(quality: str = "auto", max_fps: int = 0) -> list:
     return pick_codecs(_codec_help[0], _codec_help[1], quality, max_fps=max_fps)
 
 
+def _is_hls(url) -> bool:
+    """Whether a media URL points to an HLS playlist (.m3u8 or YouTube HLS manifest)."""
+    if not isinstance(url, str):
+        return False
+    path = url.split("?", 1)[0].split("#", 1)[0].lower()
+    return path.endswith(".m3u8") or "/hls_playlist/" in path or "/hls_variant/" in path
+
+
+def _hls_master(video: str, audio: str) -> bytes:
+    """Wrap separate HLS video and audio playlists in one master playlist so mpv's single
+    FFmpeg HLS demuxer opens both at the same segment and keeps their timestamps aligned."""
+    safe_a = audio.replace("\r", "").replace("\n", "").replace('"', "%22")
+    safe_v = video.replace("\r", "").replace("\n", "")
+    return (
+        "#EXTM3U\n"
+        "#EXT-X-VERSION:6\n"
+        f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="audio",DEFAULT=YES,AUTOSELECT=YES,URI="{safe_a}"\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=1000000,AUDIO="aud"\n'
+        f"{safe_v}\n"
+    ).encode("utf-8")
+
+
 def convert_cmd(video: str, audio, headers: dict = None, quality: str = "auto", max_fps: int = 0, start: float = 0) -> list:
-    cmd = mpv() + ["--no-config", "--really-quiet", "--no-terminal", "--hwdec=auto-safe", video, "--o=-", "--of=webm"] + codecs(quality, max_fps=max_fps)
+    cmd = mpv() + [
+        "--no-config", "--really-quiet", "--no-terminal", "--no-ocopy-metadata", "--hwdec=auto-safe",
+        video, "--o=-", "--of=webm", "--ofopts=live=1,cluster_time_limit=1000,fflags=+flush_packets,max_interleave_delta=500000",
+    ] + codecs(quality, max_fps=max_fps)
     if start and start > 0:
         cmd.append(f"--start=+{float(start):.1f}")  # a normal video restarted at a time (seeking); live streams ignore it
         cmd.append("--hr-seek=no")  # from the nearest keyframe: ~1 s sooner on every screen change (measured)
@@ -527,11 +712,27 @@ class _Handler(BaseHTTPRequestHandler):
                     start = max(0.0, min(float(value), 864000.0))
                 except ValueError:
                     start = 0.0
+        sid, ext = os.path.splitext(parts[1]) if len(parts) == 2 and parts[0] == _token else ("", "")
         with _lock:
-            stream = _streams.get(parts[1][:-5]) if len(parts) == 2 and parts[0] == _token else None
-        if not stream or not parts[1].endswith(".webm"):
+            stream = _streams.get(sid) if ext in (".webm", ".m3u8") else None
+        if not stream:
             return self.send_error(404)
         video, audio = stream[:2]
+        if ext == ".m3u8":
+            if not (_is_hls(video) and _is_hls(audio)):
+                return self.send_error(404)
+            body = _hls_master(video, audio)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if _is_hls(video) and _is_hls(audio):
+            # Serve one local master playlist so mpv opens video and audio inside a single synchronized HLS demuxer.
+            video = f"http://127.0.0.1:{self.server.server_port}/{_token}/{sid}.m3u8"
+            audio = None
         headers = stream[2] if len(stream) > 2 else None
         quality = stream[3] if len(stream) > 3 else "auto"
         raw_fps = stream[4] if len(stream) > 4 else 0

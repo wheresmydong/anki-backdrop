@@ -1,24 +1,24 @@
 /* Doubled .bd-on beats theme add-ons (Onigiri, Synapse, card templates) that paint html/body/wrappers
    with !important. With the picture hidden (sound only), the page keeps its normal look. */
-:root.bd-on.bd-on:not(.bd-nopic),
-:root.bd-on.bd-on:not(.bd-nopic) body,
-:root.bd-on.bd-on:not(.bd-nopic) #overview-wrapper,
-:root.bd-on.bd-on:not(.bd-nopic) #overview,
-:root.bd-on.bd-on:not(.bd-nopic) .overview-center-container,
-:root.bd-on.bd-on:not(.bd-nopic) .overview-container,
-:root.bd-on.bd-on:not(.bd-nopic) .main {
+:root.bd-on.bd-on:not(.bd-nopic):not(.bd-side),
+:root.bd-on.bd-on:not(.bd-nopic):not(.bd-side) body,
+:root.bd-on.bd-on:not(.bd-nopic):not(.bd-side) #overview-wrapper,
+:root.bd-on.bd-on:not(.bd-nopic):not(.bd-side) #overview,
+:root.bd-on.bd-on:not(.bd-nopic):not(.bd-side) .overview-center-container,
+:root.bd-on.bd-on:not(.bd-nopic):not(.bd-side) .overview-container,
+:root.bd-on.bd-on:not(.bd-nopic):not(.bd-side) .main {
   background: transparent !important;
   background-image: none !important;
 }
 
-:root.bd-on.bd-on:not(.bd-nopic)::before,
-:root.bd-on.bd-on:not(.bd-nopic)::after,
-:root.bd-on.bd-on:not(.bd-nopic) body::before,
-:root.bd-on.bd-on:not(.bd-nopic) body::after,
-:root.bd-on.bd-on:not(.bd-nopic) #overview-wrapper::before,
-:root.bd-on.bd-on:not(.bd-nopic) #overview-wrapper::after,
-:root.bd-on.bd-on:not(.bd-nopic) #overview::before,
-:root.bd-on.bd-on:not(.bd-nopic) #overview::after {
+:root.bd-on.bd-on:not(.bd-nopic):not(.bd-side)::before,
+:root.bd-on.bd-on:not(.bd-nopic):not(.bd-side)::after,
+:root.bd-on.bd-on:not(.bd-nopic):not(.bd-side) body::before,
+:root.bd-on.bd-on:not(.bd-nopic):not(.bd-side) body::after,
+:root.bd-on.bd-on:not(.bd-nopic):not(.bd-side) #overview-wrapper::before,
+:root.bd-on.bd-on:not(.bd-nopic):not(.bd-side) #overview-wrapper::after,
+:root.bd-on.bd-on:not(.bd-nopic):not(.bd-side) #overview::before,
+:root.bd-on.bd-on:not(.bd-nopic):not(.bd-side) #overview::after {
   content: none !important;
   background: none !important;
   background-image: none !important;
@@ -122,7 +122,7 @@
 }
 
 /* Centered reading card with frosted glass on ::before so #qa never traps position:fixed popups/tooltips. */
-:root.bd-on.bd-plate:not(.bd-nopic) #qa {
+:root.bd-on.bd-plate:not(.bd-nopic):not(.bd-side) #qa {
   position: relative;
   z-index: 0;
   width: min(760px, calc(100% - 40px));
@@ -137,7 +137,7 @@
   transition: opacity 0.3s, border-color 0.25s, box-shadow 0.25s;
 }
 
-:root.bd-on.bd-plate:not(.bd-nopic) #qa::before {
+:root.bd-on.bd-plate:not(.bd-nopic):not(.bd-side) #qa::before {
   content: "";
   position: absolute;
   inset: 0;
@@ -151,37 +151,37 @@
 }
 
 /* AnKing templates add a 12em margin on .timer and 6 stacked "!" lines after ~10s; keep it to one steady line. */
-:root.bd-on.bd-plate:not(.bd-nopic) #qa .timer {
+:root.bd-on.bd-plate:not(.bd-nopic):not(.bd-side) #qa .timer {
   margin-top: 0.75em;
   min-height: 1.4em;
   line-height: 1.4;
 }
 
-:root.bd-on.bd-plate:not(.bd-nopic) #qa .timer br {
+:root.bd-on.bd-plate:not(.bd-nopic):not(.bd-side) #qa .timer br {
   display: none;
 }
 
 /* Overview cards: frosted translucency for themed containers (Onigiri, Synapse) and stock Anki <center>. */
-:root.bd-on.bd-on:not(.bd-nopic):not(.bd-plate) .stats-container,
-:root.bd-on.bd-on:not(.bd-nopic):not(.bd-plate) .white-box,
-:root.bd-on.bd-on:not(.bd-nopic):not(.bd-plate) .congrats-card,
-:root.bd-on.bd-on:not(.bd-nopic):not(.bd-plate) .onigiri-ankimon-team-widget,
-:root.bd-on.bd-on.bd-stock-over:not(.bd-nopic) body > center {
+:root.bd-on.bd-on:not(.bd-nopic):not(.bd-plate):not(.bd-side) .stats-container,
+:root.bd-on.bd-on:not(.bd-nopic):not(.bd-plate):not(.bd-side) .white-box,
+:root.bd-on.bd-on:not(.bd-nopic):not(.bd-plate):not(.bd-side) .congrats-card,
+:root.bd-on.bd-on:not(.bd-nopic):not(.bd-plate):not(.bd-side) .onigiri-ankimon-team-widget,
+:root.bd-on.bd-on.bd-stock-over:not(.bd-nopic):not(.bd-side) body > center {
   background: rgba(var(--bd-plate-rgb, 44, 44, 44), var(--bd-plate-alpha, 0.68)) !important;
   -webkit-backdrop-filter: var(--bd-glass-filter, blur(14px) saturate(1.15));
   backdrop-filter: var(--bd-glass-filter, blur(14px) saturate(1.15));
   transition: opacity 0.3s, background-color 0.25s, border-color 0.25s, box-shadow 0.25s;
 }
 
-:root.bd-true-trans.bd-on:not(.bd-nopic):not(.bd-plate) .stats-container,
-:root.bd-true-trans.bd-on:not(.bd-nopic):not(.bd-plate) .white-box,
-:root.bd-true-trans.bd-on:not(.bd-nopic):not(.bd-plate) .congrats-card,
-:root.bd-true-trans.bd-on:not(.bd-nopic):not(.bd-plate) .onigiri-ankimon-team-widget {
+:root.bd-true-trans.bd-on:not(.bd-nopic):not(.bd-plate):not(.bd-side) .stats-container,
+:root.bd-true-trans.bd-on:not(.bd-nopic):not(.bd-plate):not(.bd-side) .white-box,
+:root.bd-true-trans.bd-on:not(.bd-nopic):not(.bd-plate):not(.bd-side) .congrats-card,
+:root.bd-true-trans.bd-on:not(.bd-nopic):not(.bd-plate):not(.bd-side) .onigiri-ankimon-team-widget {
   border-color: var(--bd-plate-border, transparent) !important;
   box-shadow: var(--bd-plate-shadow, none) !important;
 }
 
-:root.bd-on.bd-on.bd-stock-over:not(.bd-nopic) body > center {
+:root.bd-on.bd-on.bd-stock-over:not(.bd-nopic):not(.bd-side) body > center {
   width: min(680px, calc(100% - 40px));
   border-radius: 18px;
   padding: 20px 28px;
@@ -674,7 +674,8 @@
   gap: 4px;
 }
 
-#bd-panel .bd-pill {
+#bd-panel .bd-pill,
+#bd-panel .bd-mode-pill {
   flex: 1 0 22%;
   padding: 4px 2px;
   font-size: 11px;
@@ -683,6 +684,10 @@
   background: var(--bd-bg);
   border: 1px solid var(--bd-line);
   border-radius: 6px;
+}
+
+#bd-panel .bd-mode-pill {
+  flex: 1 0 0;
 }
 
 #bd-panel .bd-pill[data-fps] {
@@ -697,12 +702,14 @@
   color: var(--bd-dim);
 }
 
-#bd-panel .bd-pill:hover {
+#bd-panel .bd-pill:hover,
+#bd-panel .bd-mode-pill:hover {
   background: var(--bd-hover);
   color: var(--bd-fg);
 }
 
-#bd-panel .bd-pill.bd-active {
+#bd-panel .bd-pill.bd-active,
+#bd-panel .bd-mode-pill.bd-active {
   color: var(--bd-accent);
   background: var(--bd-accent-soft);
   border-color: var(--bd-accent);
@@ -1211,3 +1218,74 @@
 :root.bd-idle #bd-break-pill:not(.bd-rest-done) .bd-break-len,
 :root.bd-idle #bd-break-pill:not(.bd-rest-done) .bd-pill-pause,
 :root.bd-idle #bd-break-pill:not(.bd-rest-done) .bd-back { display: none; }
+
+/* Side-by-side split view: clear interactive pane on the right (works well for TikTok / Shorts / vertical feeds),
+   normal study page on the left; expands back to full screen during Break or Peek. */
+:root.bd-on.bd-side:not(.bd-nopic):not(.bd-break):not(.bd-peek) body {
+  width: calc(100vw - var(--bd-side-w, 38vw)) !important;
+  max-width: calc(100vw - var(--bd-side-w, 38vw)) !important;
+  min-width: 0 !important;
+  margin-left: 0 !important;
+  margin-right: var(--bd-side-w, 38vw) !important;
+  box-sizing: border-box !important;
+  overflow-x: hidden;
+}
+:root.bd-on.bd-side:not(.bd-nopic):not(.bd-break):not(.bd-peek) #bd-layer {
+  left: auto;
+  right: 0;
+  width: var(--bd-side-w, 38vw);
+  z-index: 10;
+  pointer-events: auto;
+  background: #000;
+  box-sizing: border-box;
+  border-left: 1px solid rgba(128, 128, 128, 0.28);
+}
+:root.bd-on.bd-side:not(.bd-nopic):not(.bd-break):not(.bd-peek) #bd-layer .bd-slot > * {
+  opacity: 1 !important;
+  filter: none !important;
+  transform: scale(1) !important;
+}
+:root.bd-on.bd-side:not(.bd-nopic):not(.bd-break):not(.bd-peek) #bd-layer.bd-n2 {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+}
+:root.bd-on.bd-side:not(.bd-nopic):not(.bd-break):not(.bd-peek) #bd-layer.bd-n3 {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: repeat(3, minmax(0, 1fr));
+}
+:root.bd-on.bd-side:not(.bd-nopic):not(.bd-break):not(.bd-peek) #bd-layer.bd-n3 > .bd-slot[data-pos="3"] {
+  grid-column: auto;
+}
+:root.bd-on.bd-side:not(.bd-nopic):not(.bd-break):not(.bd-peek) #bd-layer .bd-slot > video,
+:root.bd-on.bd-side:not(.bd-nopic):not(.bd-break):not(.bd-peek) #bd-layer .bd-slot > .bd-still {
+  object-position: center center;
+}
+#bd-split-handle {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  right: var(--bd-side-w, 38vw);
+  width: 6px;
+  transform: translateX(3px);
+  z-index: 2147482999;
+  cursor: col-resize;
+  display: none;
+  background: transparent;
+  transition: background-color 0.15s;
+}
+:root.bd-on.bd-side:not(.bd-nopic):not(.bd-break):not(.bd-peek) #bd-split-handle {
+  display: block;
+}
+#bd-split-handle:hover,
+:root.bd-resizing #bd-split-handle {
+  background: rgba(59, 130, 246, 0.65);
+}
+:root.bd-resizing #bd-layer {
+  pointer-events: none !important;
+}
+#bd-panel .bd-mode-pills {
+  margin-bottom: 9px;
+}
+#bd-panel .bd-backdrop-only[hidden] {
+  display: none;
+}
