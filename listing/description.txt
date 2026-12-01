@@ -41,11 +41,16 @@
 - **Software rendering:** If Anki is set to software video rendering, blur is turned off automatically to keep CPU usage low.
 - **Requires internet:** Videos stream live over your connection and aren't downloaded offline.
 
-## Support & More Add-ons
-
-- **Support development:** If this add-on helps your study sessions, you can tip on [Ko-fi](https://ko-fi.com/wheresmydong) (also in **Tools → Backdrop Video…**).
-- **My other add-ons:** [Loadout](https://ankiweb.net/shared/info/566866599) (sync add-ons & settings across computers) · [Read Aloud](https://ankiweb.net/shared/info/1227298382) (highlight text & press V to hear it) · [Anki Atlas](https://ankiweb.net/shared/info/1177080378) (Mastery Grid & 3D Knowledge Map) · [GitHub](https://github.com/wheresmydong)
-
 **COMPLETELY VIBED CODED WITH CLAUDE AI, THE GOAT.**
 
 **This is a beta.** Tested on Mac (including offscreen tests on stock Anki and themed layouts); Windows live-stream encoding is unverified on hardware. Please report problems rather than leaving a low rating so I can fix them.
+
+---
+
+## Support & More Add-ons
+
+If Backdrop Video helps your study sessions, consider supporting development:
+
+<a href="https://ko-fi.com/wheresmydong"><img src="https://storage.ko-fi.com/cdn/kofi3.png?v=3" height="36" alt="Support me on Ko-fi"></a>
+
+**My other add-ons:** [Loadout](https://ankiweb.net/shared/info/566866599) (sync add-ons & settings across computers) · [Read Aloud](https://ankiweb.net/shared/info/1227298382) (highlight text & press V to hear it) · [Anki Atlas](https://ankiweb.net/shared/info/1177080378) (Mastery Grid & 3D Knowledge Map) · [GitHub](https://github.com/wheresmydong)
