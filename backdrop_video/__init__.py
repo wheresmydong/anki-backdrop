@@ -24,10 +24,19 @@ VIDEO_FILE = re.compile(r"\.(mp4|webm|m4v|mov|ogv)(\?|$)", re.I)
 LIVE_MEDIA = re.compile(r"\.(m3u8|mpd)(\?|$)", re.I)
 STREAM_SITES = re.compile(r"(^|\.)(youtube\.com|twitch\.tv|kick\.com)$")  # worth offering the helper for
 YT_ID = re.compile(r"(?:youtu\.be/|/embed/|/shorts/|/live/|[?&]v=)([\w-]{11})")
+TIKTOK_ID = re.compile(r"tiktok\.com/@[^/]+/video/(\d+)", re.I)
 
 MAX_STREAMS = 4
+MAX_SIDE_STREAMS = 3
+SIDE_MIN_WIDTH = 18
 MAX_FOLDERS = 30
 MAX_FOLDER_ITEMS = 50
+OTHER_ADDONS = [
+    ("Loadout", "https://ankiweb.net/shared/info/566866599", "Sync add-ons and settings across computers"),
+    ("Read Aloud", "https://ankiweb.net/shared/info/1227298382", "Highlight card text and press V to hear it"),
+    ("Anki Atlas", "https://ankiweb.net/shared/info/1177080378", "Visual Mastery Grid & 3D Knowledge Map"),
+]
+DONATE_URL = "https://ko-fi.com/wheresmydong"  # Support link shown in Settings
 DEFAULTS = {"url": "", "urls": [], "muted": [], "on": False, "strength": 30, "plate_opacity": 70,
             "true_transparency": False, "side_by_side": False, "side_width": 38, "volume": 50, "time": 0, "paused": False, "picture": True,
             "panel": False, "quality": "auto", "multi_fps": "auto", "suppress_ytdlp_prompt": False,
@@ -58,6 +67,7 @@ def _fps_choice(c: dict) -> str:
     return "auto"
 _dialog = None
 _browse = None
+_browse_dock = None
 _last_browse_url = "https://www.youtube.com"
 _break_mode = False
 _break_started = 0.0
@@ -216,8 +226,17 @@ def source(url: str, start: int, paused: bool = False) -> dict:
         return {"kind": "youtube", "src": f"https://www.youtube.com/embed/{vid}?{params}"}
     if VIDEO_FILE.search(urlparse(url).path):
         return {"kind": "video", "src": url, "start": start}
+    tt = TIKTOK_ID.search(url)
+    if tt:
+        # TikTok's main page blocks framing (X-Frame-Options: SAMEORIGIN); player/v1 embeds cleanly as fallback when yt-dlp isn't used.
+        return {"kind": "page", "src": f"https://www.tiktok.com/player/v1/{tt.group(1)}?autoplay=1&loop=1"}
     # shortcut: other sites are framed as-is; many refuse framing (blank backdrop), add per-site embeds if users ask
     return {"kind": "page", "src": url}
+
+
+def max_streams(c: dict = None) -> int:
+    """Side-by-side split view caps at 3 streams; Backdrop mode supports up to 4."""
+    return MAX_SIDE_STREAMS if (c or conf()).get("side_by_side") else MAX_STREAMS
 
 
 def software_rendering() -> bool:
@@ -231,13 +250,14 @@ def software_rendering() -> bool:
 
 def active_urls(c: dict = None) -> list:
     c = c or conf()
+    cap = max_streams(c)
     raw = [u.strip() for u in (c.get("urls") or []) if isinstance(u, str) and u.strip()]
     out, seen = [], set()
     for u in raw:
         if u not in seen:
             seen.add(u)
             out.append(u)
-            if len(out) >= MAX_STREAMS:
+            if len(out) >= cap:
                 break
     if not out and c.get("url"):
         out = [c["url"]]
@@ -1139,8 +1159,10 @@ def play_url(url: str) -> None:
 
 
 def play_urls(urls: list) -> bool:
-    """Start 1–4 links together in multi-view, remembering them in recent."""
+    """Start 1–4 links together in multi-view (up to 3 in Side-by-side), remembering them in recent."""
     global position
+    c = conf()
+    cap = max_streams(c)
     cleaned, seen = [], set()
     for raw in (urls or []):
         if isinstance(raw, str):
@@ -1148,14 +1170,13 @@ def play_urls(urls: list) -> bool:
             if u and len(u) <= 2000 and u not in seen:
                 seen.add(u)
                 cleaned.append(u)
-                if len(cleaned) >= MAX_STREAMS:
+                if len(cleaned) >= cap:
                     break
     if not cleaned:
         return False
     if len(cleaned) == 1:
         play_url(cleaned[0])
         return True
-    c = conf()
     keep = set(cleaned)
     for prev in active_urls(c):
         if prev not in keep:
@@ -1173,7 +1194,7 @@ def play_urls(urls: list) -> bool:
 
 
 def add_url(url: str) -> bool:
-    """Add a link alongside currently playing backdrops (up to MAX_STREAMS)."""
+    """Add a link alongside currently playing backdrops (up to 3 in Side-by-side, 4 in Backdrop)."""
     url = url.strip()
     if not url:
         return False
@@ -1182,7 +1203,7 @@ def add_url(url: str) -> bool:
     if not cur:
         play_url(url)
         return True
-    if url in cur or len(cur) >= MAX_STREAMS:
+    if url in cur or len(cur) >= max_streams(c):
         return False
     _not_live.discard(url)
     _declined_urls.discard(url)
@@ -1359,9 +1380,22 @@ def apply(changes: dict) -> None:
     extra = {}
     sw = changes.get("side_width")
     if isinstance(sw, (int, float)) and not isinstance(sw, bool) and math.isfinite(sw):
-        extra["side_width"] = max(22, min(65, int(sw)))
+        extra["side_width"] = max(SIDE_MIN_WIDTH, min(65, int(sw)))
+    if flags.get("side_by_side") is True:
+        c0 = conf()
+        raw_cur = active_urls({**c0, "side_by_side": False})
+        if len(raw_cur) > MAX_SIDE_STREAMS:
+            kept = raw_cur[:MAX_SIDE_STREAMS]
+            for dropped in raw_cur[MAX_SIDE_STREAMS:]:
+                live.forget(dropped)
+                _positions.pop(dropped, None)
+            extra["urls"] = kept
+            extra["url"] = kept[0]
+            extra["muted"] = [u for u in (c0.get("muted") or []) if u in kept]
+            extra["held"] = [u for u in (c0.get("held") or []) if u in kept]
+            tooltip(f"Side by side supports up to {MAX_SIDE_STREAMS} videos — trimmed the extra stream.", period=4000)
     if isinstance(changes.get("muted"), list):
-        active = set(active_urls())
+        active = set(extra.get("urls") or active_urls())
         extra["muted"] = [u for u in changes["muted"] if isinstance(u, str) and u in active][:MAX_STREAMS]
     if isinstance(changes.get("volumes"), dict):
         # Remembered per link (a stream you keep quieter stays quieter); only playing links can be set.
@@ -1447,6 +1481,11 @@ def on_state_will_change(new_state: str, old_state: str) -> None:
 
 
 def on_profile_will_close() -> None:
+    if _browse_dock is not None:
+        try:
+            _browse_dock.close()
+        except Exception:
+            pass
     if _browse is not None:  # its pages must go before the signed-in browser profile does
         try:
             _browse.reject()
@@ -1546,7 +1585,7 @@ class BackdropDialog(QDialog):
         self.ren_item_btn.clicked.connect(self._rename_item_prompt)
         for b in (self.play_sel_btn, self.add_sel_btn, self.move_btn, self.ren_item_btn, self.rem_btn):
             b.setAutoDefault(False)
-        self.play_sel_btn.setToolTip("Play up to 4 selected saved videos together in multi-view")
+        self.play_sel_btn.setToolTip("Play selected saved videos together (up to 4 in Backdrop, 3 in Side by side)")
         self.add_sel_btn.setToolTip("Add selected saved video(s) alongside what is currently playing")
         self.play_sel_btn.clicked.connect(self.play_selected)
         self.add_sel_btn.clicked.connect(self.add_selected)
@@ -1574,8 +1613,8 @@ class BackdropDialog(QDialog):
         self.true_transparency.toggled.connect(lambda v: self.live(true_transparency=bool(v)))
         self.side_by_side = QCheckBox("Side by side (split view)")
         self.side_by_side.setChecked(bool(c.get("side_by_side")))
-        self.side_by_side.setToolTip("Show videos in a resizable pane beside your cards instead of behind them (great for vertical/TikTok/interactive apps).")
-        self.side_by_side.toggled.connect(lambda v: self.live(side_by_side=bool(v)))
+        self.side_by_side.setToolTip("Show up to 3 videos in a resizable pane beside your cards instead of behind them (auto-fits vertical TikTok/Shorts).")
+        self.side_by_side.toggled.connect(self._toggle_side_by_side)
         self.volume = self.slider(c["volume"], lambda v: self.live(volume=v))
         self.volume.setAccessibleName("Volume")
         self.quality = QComboBox()
@@ -1622,7 +1661,19 @@ class BackdropDialog(QDialog):
         self.off = QPushButton("Turn Off Backdrop")
         self.off.setAutoDefault(False)
         self.off.clicked.connect(self.turn_off)
+        self.more_btn = QPushButton("More Add-ons ▾")
+        self.more_btn.setAutoDefault(False)
+        self.more_btn.setToolTip("See my other Anki add-ons on AnkiWeb")
+        self.more_btn.clicked.connect(self._open_more_addons)
         off_row = QHBoxLayout()
+        off_row.addWidget(self.more_btn)
+        self.donate_btn = None
+        if DONATE_URL:
+            self.donate_btn = QPushButton("Support / Donate")
+            self.donate_btn.setAutoDefault(False)
+            self.donate_btn.setToolTip("Support development of this add-on")
+            self.donate_btn.clicked.connect(lambda: _open_link(DONATE_URL))
+            off_row.addWidget(self.donate_btn)
         off_row.addStretch()
         off_row.addWidget(self.off)
         set_lay.addLayout(off_row)
@@ -1631,6 +1682,23 @@ class BackdropDialog(QDialog):
         cols.addWidget(lib_box, 11)
         cols.addWidget(set_box, 10)
         self.sync_from_config()
+
+    def _toggle_side_by_side(self, on: bool) -> None:
+        if self._syncing:
+            return
+        apply({"side_by_side": bool(on)})
+
+    def _open_more_addons(self) -> None:
+        from aqt.qt import QMenu
+        menu = QMenu(self.more_btn)
+        for name, url, desc in OTHER_ADDONS:
+            act = menu.addAction(f"{name} — {desc}")
+            act.triggered.connect(lambda _c=False, u=url: _open_link(u))
+        if DONATE_URL:
+            menu.addSeparator()
+            act = menu.addAction("Support / Donate…")
+            act.triggered.connect(lambda _c=False, u=DONATE_URL: _open_link(u))
+        menu.exec(self.more_btn.mapToGlobal(self.more_btn.rect().topLeft()))
 
     def slider(self, value: int, on_change) -> QSlider:
         s = QSlider(Qt.Orientation.Horizontal)
@@ -1753,8 +1821,9 @@ class BackdropDialog(QDialog):
         self.rename_folder_btn.setEnabled(has_folder)
         self.del_folder_btn.setEnabled(has_folder)
         self.save_link.setEnabled(True)
+        cap = max_streams(conf())
         self.play_sel_btn.setEnabled(bool(sel))
-        self.play_sel_btn.setText(f"Play Selected ({min(len(sel), MAX_STREAMS)})" if len(sel) > 1 else "Play Selected")
+        self.play_sel_btn.setText(f"Play Selected ({min(len(sel), cap)})" if len(sel) > 1 else "Play Selected")
         self.add_sel_btn.setEnabled(bool(sel))
         self.move_btn.setEnabled(bool(sel) and len(folders) >= 2)
         self.rem_btn.setEnabled(bool(sel))
@@ -1801,7 +1870,7 @@ class BackdropDialog(QDialog):
             refresh()
 
     def play_selected(self) -> None:
-        urls = self._selected_urls()[:MAX_STREAMS]
+        urls = self._selected_urls()[:max_streams(conf())]
         if not urls:
             return
         if play_urls(urls):
@@ -1812,6 +1881,7 @@ class BackdropDialog(QDialog):
         urls = self._selected_urls()
         if not urls:
             return
+        cap = max_streams(conf())
         added = []
         for u in urls:
             if add_url(u):
@@ -1819,9 +1889,9 @@ class BackdropDialog(QDialog):
         if added:
             self.off.setEnabled(True)
             refresh(ask_live=True, only_url=added[0] if len(added) == 1 else None)
-            tooltip(f"Added {len(added)} stream(s) ({len(active_urls())}/{MAX_STREAMS})", period=3000)
+            tooltip(f"Added {len(added)} stream(s) ({len(active_urls())}/{cap})", period=3000)
         else:
-            tooltip(f"Already playing {MAX_STREAMS} videos (or selected link is already active).", period=4000)
+            tooltip(f"Already playing {cap} videos (or selected link is already active).", period=4000)
 
     def _move_selected_menu(self) -> None:
         from aqt.qt import QMenu
@@ -1893,6 +1963,18 @@ class BackdropDialog(QDialog):
         refresh()
 
 
+def _open_link(url: str) -> None:
+    try:
+        from aqt.utils import openLink
+        openLink(url)
+    except Exception:
+        try:
+            from aqt.qt import QDesktopServices, QUrl
+            QDesktopServices.openUrl(QUrl(url))
+        except Exception:
+            pass
+
+
 def open_dialog() -> None:
     global _dialog
     if _dialog is None:
@@ -1904,17 +1986,21 @@ def open_dialog() -> None:
 
 
 def open_browse() -> None:
-    """Built-in tabbed browser pop-up with smart search, Save to folder, and safe + Add / Replace buttons."""
-    global _browse, _last_browse_url
+    """Built-in tabbed browser pop-up (or dockable side pane beside Anki cards for TikTok / vertical feeds)."""
+    global _browse, _browse_dock, _last_browse_url
     if _browse is not None:
         if hasattr(_browse, "_sync_buttons"):
             _browse._sync_buttons()
-        _browse.show()
-        _browse.raise_()
-        _browse.activateWindow()
+        if _browse_dock is not None:
+            _browse_dock.show()
+            _browse_dock.raise_()
+        else:
+            _browse.show()
+            _browse.raise_()
+            _browse.activateWindow()
         return
     try:
-        from aqt.qt import QInputDialog, QMenu, QTabWidget, QToolButton, QUrl
+        from aqt.qt import QDockWidget, QInputDialog, QMenu, QTabWidget, QToolButton, QUrl, QWidget
         from PyQt6.QtWebEngineCore import QWebEnginePage
         from PyQt6.QtWebEngineWidgets import QWebEngineView
     except Exception:
@@ -1924,8 +2010,12 @@ def open_browse() -> None:
     dlg = QDialog(mw)
     dlg.setWindowTitle("Backdrop Video — Find a Video or Stream")
     dlg.resize(980, 680)
+    content = QWidget(dlg)
+    dlg_lay = QVBoxLayout(dlg)
+    dlg_lay.setContentsMargins(0, 0, 0, 0)
+    dlg_lay.addWidget(content)
 
-    tabs = QTabWidget(dlg)
+    tabs = QTabWidget(content)
     tabs.setTabsClosable(True)
     tabs.setMovable(True)
     tabs.setDocumentMode(True)
@@ -2027,8 +2117,11 @@ def open_browse() -> None:
     tabs.tabCloseRequested.connect(close_tab)
 
     sites_bar = QHBoxLayout()
-    sites_bar.addWidget(QLabel("Quick jump:"))
+    sites_bar.setSpacing(4)
+    quick_lbl = QLabel("Quick jump:")
+    sites_bar.addWidget(quick_lbl)
     quick_box = QHBoxLayout()
+    quick_box.setSpacing(4)
     sites_bar.addLayout(quick_box)
 
     def jump(u: str) -> None:
@@ -2069,7 +2162,7 @@ def open_browse() -> None:
             if w is not None:
                 w.deleteLater()
         for label, site_url in (("YouTube", "https://www.youtube.com"), ("Twitch", "https://www.twitch.tv"),
-                                ("Google", "https://www.google.com")):
+                                ("TikTok", "https://www.tiktok.com"), ("Google", "https://www.google.com")):
             btn = QPushButton(label)
             btn.setAutoDefault(False)
             btn.clicked.connect(lambda _c=False, u=site_url: jump(u))
@@ -2098,6 +2191,9 @@ def open_browse() -> None:
 
     build_quick()
     sites_bar.addStretch()
+
+    top_bar = QHBoxLayout()
+    top_bar.setSpacing(6)
     stay_cb = QCheckBox("Stay signed in")
     stay_cb.setChecked(bool(conf().get("stay_signed_in")))
     stay_cb.setToolTip(
@@ -2119,11 +2215,16 @@ def open_browse() -> None:
         tooltip("You'll stay signed in to sites you log in to here." if on else "Logins in this window are forgotten when Anki closes.", period=4000)
 
     stay_cb.toggled.connect(on_stay)
-    sites_bar.addWidget(stay_cb)
+    top_bar.addWidget(stay_cb)
+    top_bar.addStretch()
+    dock_b = QPushButton("Dock beside cards")
+    dock_b.setAutoDefault(False)
+    dock_b.setToolTip("Attach this browser beside your Anki cards (great for scrolling TikTok, YouTube Shorts, or sites that block framing)")
+    top_bar.addWidget(dock_b)
     nt_top = QPushButton("+ New Tab")
     nt_top.setAutoDefault(False)
     nt_top.clicked.connect(lambda: open_tab(_new_tab_url(), switch=True))
-    sites_bar.addWidget(nt_top)
+    top_bar.addWidget(nt_top)
 
     bar = QHBoxLayout()
     back_b = QPushButton("←")
@@ -2168,6 +2269,7 @@ def open_browse() -> None:
 
     def sync_buttons() -> None:
         c = conf()
+        cap = max_streams(c)
         n = len(active_urls(c)) if c["on"] else 0
         if n == 0:
             status_lbl.setText("Nothing playing yet")
@@ -2175,18 +2277,21 @@ def open_browse() -> None:
             add_b.setVisible(False)
             play_b.setVisible(True)
         else:
-            status_lbl.setText(f"Playing {n}/{MAX_STREAMS} stream" + ("" if n == 1 else "s"))
+            status_lbl.setText(f"Playing {n}/{cap} stream" + ("" if n == 1 else "s"))
             replace_b.setVisible(True)
             play_b.setVisible(False)
             add_b.setVisible(True)
-            if n >= MAX_STREAMS:
+            if n >= cap:
                 add_b.setEnabled(False)
-                add_b.setText(f"Multi-View Full ({MAX_STREAMS}/{MAX_STREAMS})")
+                add_b.setText(f"Multi-View Full ({cap}/{cap})")
             else:
                 add_b.setEnabled(True)
-                add_b.setText(f"+ Add to Backdrop ({n}/{MAX_STREAMS})")
+                add_b.setText(f"+ Add to Backdrop ({n}/{cap})")
 
-    lay = QVBoxLayout(dlg)
+    lay = QVBoxLayout(content)
+    lay.setContentsMargins(8, 8, 8, 8)
+    lay.setSpacing(6)
+    lay.addLayout(top_bar)
     lay.addLayout(sites_bar)
     lay.addLayout(bar)
     lay.addWidget(tabs, 1)
@@ -2208,6 +2313,8 @@ def open_browse() -> None:
                 url = f"https://www.youtube.com/results?search_query={q}"
             elif "twitch.tv" in host:
                 url = f"https://www.twitch.tv/search?term={q}"
+            elif "tiktok.com" in host:
+                url = f"https://www.tiktok.com/search?q={q}"
             elif "kick.com" in host:
                 url = f"https://kick.com/search?query={q}"
             else:
@@ -2262,20 +2369,21 @@ def open_browse() -> None:
         if not v or not url:
             return
         _silence_view(v)
+        cap = max_streams(conf())
         if replace:
             play_url(url)
             refresh(ask_live=True)
             sync_buttons()
-            if tabs.count() <= 1:
+            if tabs.count() <= 1 and _browse_dock is None:
                 dlg.accept()
             else:
                 tooltip("Now playing this page in backdrop.", period=3000)
         elif add_url(url):
             refresh(ask_live=True, only_url=url)
             sync_buttons()
-            tooltip(f"Added to backdrop ({len(active_urls())}/{MAX_STREAMS})", period=3000)
+            tooltip(f"Added to backdrop ({len(active_urls())}/{cap})", period=3000)
         else:
-            tooltip(f"Already playing {MAX_STREAMS} videos (or this link is already active).", period=4000)
+            tooltip(f"Already playing {cap} videos (or this link is already active).", period=4000)
 
     def on_tab_changed(_idx: int) -> None:
         v = current_view()
@@ -2319,14 +2427,23 @@ def open_browse() -> None:
     add_b.clicked.connect(lambda: pick(False))
     save_b.clicked.connect(open_save_menu)
 
-    def cleanup(_res):
-        global _browse, _last_browse_url
+    cleaned = False
+    reparenting = False
+
+    def cleanup(_res=None):
+        nonlocal cleaned
+        global _browse, _browse_dock, _last_browse_url
+        if cleaned:
+            return
+        cleaned = True
         v_cur = current_view()
         if v_cur is not None:
             s = v_cur.url().toString().strip()
             if s.startswith(("http://", "https://")):
                 _last_browse_url = s
+        dock_ref = _browse_dock
         _browse = None
+        _browse_dock = None
         for i in range(tabs.count() - 1, -1, -1):
             w = tabs.widget(i)
             _silence_view(w)
@@ -2335,7 +2452,74 @@ def open_browse() -> None:
                 w.deleteLater()
             except Exception:
                 pass
+        if dock_ref is not None:
+            try:
+                mw.removeDockWidget(dock_ref)
+                dock_ref.deleteLater()
+            except Exception:
+                pass
 
+    class _BrowseDock(QDockWidget):
+        def closeEvent(self, ev):
+            super().closeEvent(ev)
+            if not reparenting:
+                cleanup()
+
+    def toggle_dock() -> None:
+        nonlocal reparenting
+        global _browse_dock
+        if _browse_dock is None:
+            if not hasattr(mw, "addDockWidget"):
+                tooltip("Docking isn't available in this window.", period=3000)
+                return
+            reparenting = True
+            try:
+                dock = _BrowseDock("Backdrop Browser", mw)
+                dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
+                dock.setFeatures(
+                    QDockWidget.DockWidgetFeature.DockWidgetClosable | QDockWidget.DockWidgetFeature.DockWidgetMovable
+                )
+                content.setMinimumWidth(300)
+                dlg_lay.removeWidget(content)
+                dock.setWidget(content)
+                mw.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+                if hasattr(mw, "resizeDocks"):
+                    try:
+                        mw.resizeDocks([dock], [420], Qt.Orientation.Horizontal)
+                    except Exception:
+                        pass
+                _browse_dock = dock
+                quick_lbl.setVisible(False)
+                status_lbl.setVisible(False)
+                dock_b.setText("Pop out")
+                dock_b.setToolTip("Return the browser to a separate floating window")
+                dlg.hide()
+                dock.show()
+                dock.raise_()
+            finally:
+                reparenting = False
+        else:
+            reparenting = True
+            try:
+                dock = _browse_dock
+                _browse_dock = None
+                dock.setWidget(None)
+                content.setMinimumWidth(0)
+                dlg_lay.addWidget(content)
+                mw.removeDockWidget(dock)
+                dock.close()
+                dock.deleteLater()
+                quick_lbl.setVisible(True)
+                status_lbl.setVisible(True)
+                dock_b.setText("Dock beside cards")
+                dock_b.setToolTip("Attach this browser beside your Anki cards (great for scrolling TikTok, YouTube Shorts, or sites that block framing)")
+                dlg.show()
+                dlg.raise_()
+                dlg.activateWindow()
+            finally:
+                reparenting = False
+
+    dock_b.clicked.connect(toggle_dock)
     dlg.finished.connect(cleanup)
     dlg._tabs = tabs
     dlg._open_tab = open_tab
@@ -2346,6 +2530,8 @@ def open_browse() -> None:
     dlg._replace_btn = replace_b
     dlg._pick_replace = pick_replace
     dlg._play_btn = play_b
+    dlg._dock_btn = dock_b
+    dlg._toggle_dock = toggle_dock
     dlg._save_current_to = save_current_to
     open_tab(_browse_start_url(), switch=True)
     sync_buttons()

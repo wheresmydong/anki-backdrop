@@ -75,8 +75,8 @@ assert "--ovc=libvpx" in mac and "--oac=libopus" in mac and "--oacopts=frame_dur
 assert any("lag-in-frames=0" in c and "error-resilient=1" in c for c in mac), mac
 win = live.pick_codecs("  --ovc=libaom-av1  libaom AV1\n  --ovc=libx264 x\n", "  --oac=vorbis  Vorbis\n")
 assert "--ovc=libaom-av1" in win and "--oacopts=strict=-2" in win, win
-assert "--vf=scale=-2:720" in live.pick_codecs("  --ovc=libvpx           x\n", "", "720")
-assert "--vf=scale=-2:720" in live.pick_codecs("  --ovc=libaom-av1  x\n", "", "720")
+assert "min(ih,720)" in " ".join(live.pick_codecs("  --ovc=libvpx           x\n", "", "720")) and "min(iw,720)" in " ".join(live.pick_codecs("  --ovc=libvpx           x\n", "", "720"))
+assert "min(ih,720)" in " ".join(live.pick_codecs("  --ovc=libaom-av1  x\n", "", "720"))
 assert "min(ih,2160)" in " ".join(live.pick_codecs("  --ovc=libvpx           x\n", "", "2160"))
 assert "fps=30" in " ".join(live.pick_codecs("  --ovc=libvpx           x\n", "", "480", max_fps=30))
 assert 30 <= live.adaptive_fps(1, "--ovc=libvpx ") <= 60 and live.adaptive_fps(3, "--ovc=libvpx ") == 30
@@ -377,7 +377,7 @@ assert "https://evil.example/" not in ns["_saved_links"](store)
 assert ns["_fps_choice"]({"multi_fps": "auto"}) == "auto" and ns["_fps_choice"]({"multi_fps": 24}) == "24"
 assert ns["_fps_choice"]({"multi_fps": 60}) == "0" and ns["_fps_choice"]({"multi_fps": 50}) == "45" and ns["_fps_choice"]({"multi_fps": "x"}) == "auto"
 assert live.adaptive_fps(1, "", multi_fps="15") == 15 and live.adaptive_fps(1, "", multi_fps="0") == 0
-assert live._vf_scale(720, 24) == "--vf=lavfi=[fps=fps=24:round=near:eof_action=pass,scale=-2:'min(ih,720)']", live._vf_scale(720, 24)
+assert live._vf_scale(720, 24) == "--vf=lavfi=[fps=fps=24:round=near:eof_action=pass,scale='if(gte(iw,ih),-2,min(iw,720))':'if(gte(iw,ih),min(ih,720),-2)']", live._vf_scale(720, 24)
 assert live.effective_note("720", 1, multi_fps=24) == "720p, up to 24 fps", live.effective_note("720", 1, multi_fps=24)
 assert live.effective_note("720", 1, multi_fps=0) == "720p, uncapped fps"
 assert live.effective_note("720", 1) == "720p"
@@ -669,10 +669,22 @@ q = ns["quick_links"]()
 assert q[0] == {"label": "Mine", "url": "https://example.com/x"} and len(q) == 6 and all(x["url"].startswith("https://") for x in q)
 ns["apply"]({"side_by_side": True, "side_width": 99})
 assert store["side_by_side"] is True and store["side_width"] == 65, store
+# Side-by-side caps at 3 streams: switching on with 4 playing trims the 4th, and add_url stops at 3.
+store.update(on=True, side_by_side=False, url="https://a.example/1",
+             urls=["https://a.example/1", "https://a.example/2", "https://a.example/3", "https://a.example/4"],
+             muted=["https://a.example/4"])
+ns["apply"]({"side_by_side": True})
+assert store["urls"] == ["https://a.example/1", "https://a.example/2", "https://a.example/3"] and store["muted"] == [], store
+assert ns["add_url"]("https://a.example/5") is False
+assert ns["play_urls"](["https://b.example/1", "https://b.example/2", "https://b.example/3", "https://b.example/4"]) is True
+assert len(store["urls"]) == 3, store["urls"]
+# TikTok video links use player/v1 embed as iframe fallback (no X-Frame-Options block).
+tt_src = ns["source"]("https://www.tiktok.com/@creator/video/7123456789012345678", 0)
+assert tt_src["kind"] == "page" and tt_src["src"] == "https://www.tiktok.com/player/v1/7123456789012345678?autoplay=1&loop=1", tt_src
 ns["apply"]({"side_by_side": False, "side_width": 5})
-assert store["side_by_side"] is False and store["side_width"] == 22, store
+assert store["side_by_side"] is False and store["side_width"] == 18, store
 st_side = ns["state"](True)
-assert st_side["side_by_side"] is False and st_side["side_width"] == 22, st_side
+assert st_side["side_by_side"] is False and st_side["side_width"] == 18, st_side
 # Split HLS streams combine into a single local master .m3u8 so video and audio stay in lockstep.
 assert live._is_hls("https://edge.example/chunk_0.m3u8")
 assert live._is_hls("https://edge.example/chunk_0.m3u8?session=abc#frag")

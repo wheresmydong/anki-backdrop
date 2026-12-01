@@ -1084,10 +1084,30 @@ side_res = _rt_exec("""(() => {
   const vidCS = getComputedStyle(document.querySelector("#bd-layer video"));
   const ptr = layerCS.pointerEvents, vidOp = vidCS.opacity, vidFilter = vidCS.filter;
   const handleDisp = getComputedStyle(document.getElementById("bd-split-handle")).display;
-  // Side-by-side stacks 2 streams vertically (full width of split pane each) instead of horizontally.
+  // Side-by-side smart-fits 1 vertical TikTok (taller row) + 1 landscape video (shorter row), both full pane width.
   const slotRects = Array.from(document.querySelectorAll("#bd-layer .bd-slot")).map((el) => {
     const r = el.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)];
   });
+  const nowSideTitle = document.querySelector("#bd-panel .bd-slots-title").textContent;
+  // 2 vertical TikToks in Side-by-side sit side-by-side in 2 columns (not squished into 2 short rows).
+  const tt2 = {url: "https://www.tiktok.com/@study/video/2", kind: "page", src: "about:blank", start: 0, live: false, title: "TT2"};
+  backdrop.start(Object.assign({}, window._cfg, {on: true, plate: true, lite: false, picture: true, panel: true,
+    side_by_side: true, side_width: 40, strength: 30, streams: [yt, tt2], urls: [yt.url, tt2.url], url: yt.url, break_info: {active: false}}));
+  const twoVertRects = Array.from(document.querySelectorAll("#bd-layer .bd-slot")).map((el) => {
+    const r = el.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)];
+  });
+  // 3 streams in Side-by-side: 4th stream is capped out, Now Playing shows (3/3), and 2 vertical + 1 landscape pairs verticals side-by-side.
+  const extra = {url: "https://example.com/extra.webm", kind: "video", src: "", start: 0, live: false, title: "Extra"};
+  backdrop.start(Object.assign({}, window._cfg, {on: true, plate: true, lite: false, picture: true, panel: true,
+    side_by_side: true, side_width: 40, strength: 30, streams: [yt, tt2, v, extra], urls: [yt.url, tt2.url, v.url, extra.url], url: yt.url, break_info: {active: false}}));
+  const threeSlotCount = document.querySelectorAll("#bd-layer .bd-slot").length;
+  const threeTitle = document.querySelector("#bd-panel .bd-slots-title").textContent;
+  const mix3Rects = Array.from(document.querySelectorAll("#bd-layer .bd-slot")).map((el) => {
+    const r = el.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)];
+  });
+  // Restore 2-stream state before Peek & toggle-back checks.
+  backdrop.start(Object.assign({}, window._cfg, {on: true, plate: true, lite: false, picture: true, panel: true,
+    side_by_side: true, side_width: 40, strength: 30, streams: [yt, v], urls: [yt.url, v.url], url: yt.url, break_info: {active: false}}));
   // Peek expands #bd-layer back to full width (1280px), then returns cleanly to Side-by-side.
   backdrop.peek(true);
   const peekLayerW = Math.round(document.getElementById("bd-layer").getBoundingClientRect().width);
@@ -1106,12 +1126,17 @@ side_res = _rt_exec("""(() => {
   window.pycmd = prevPycmd;
   backdrop.start(Object.assign({}, window._cfg, {on: true, side_by_side: false, streams: [{url:"u1", kind:"video", src:"", start:0, live:false, title:""}], urls:["u1"], url:"u1"}));
   return {msgs, bdOnlyBefore, sideOn, bdOnlySide, bodyW, layerLeft: Math.round(layerRect.left), layerW: Math.round(layerRect.width),
-    ptr, vidOp, vidFilter, handleDisp, slotRects, peekLayerW, backSideW, sideOff, albumMsgs};
+    ptr, vidOp, vidFilter, handleDisp, slotRects, nowSideTitle, twoVertRects, threeSlotCount, threeTitle, mix3Rects,
+    peekLayerW, backSideW, sideOff, albumMsgs};
 })()""")
 assert side_res["bdOnlyBefore"] is False and side_res["sideOn"] is True and side_res["bdOnlySide"] is True, side_res
 assert side_res["bodyW"] == 768 and side_res["layerLeft"] == 768 and side_res["layerW"] == 512, side_res
 assert side_res["ptr"] == "auto" and side_res["vidOp"] == "1" and side_res["vidFilter"] == "none" and side_res["handleDisp"] == "block", side_res
-assert side_res["slotRects"] == [[511, 400], [511, 400]] or side_res["slotRects"] == [[512, 400], [512, 400]], side_res
+assert side_res["nowSideTitle"] == "Now Playing (2/3)", side_res
+assert side_res["slotRects"][0][0] >= 510 and side_res["slotRects"][1][0] >= 510 and side_res["slotRects"][0][1] > side_res["slotRects"][1][1], side_res
+assert len(side_res["twoVertRects"]) == 2 and all(w < 300 and h == 800 for w, h in side_res["twoVertRects"]), side_res
+assert side_res["threeSlotCount"] == 3 and side_res["threeTitle"] == "Now Playing (3/3)", side_res
+assert side_res["mix3Rects"][0][0] < 300 and side_res["mix3Rects"][1][0] < 300 and side_res["mix3Rects"][2][0] >= 510, side_res
 assert side_res["peekLayerW"] == 1280 and side_res["backSideW"] == 512 and side_res["sideOff"] is True, side_res
 assert side_res["msgs"] == [{"side_by_side": True}, {"side_by_side": False}], side_res
 assert side_res["albumMsgs"] == ['backdrop:album:{"url":"https://example.com/clip.webm","step":1}'], side_res

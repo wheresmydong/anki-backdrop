@@ -57,24 +57,17 @@
   grid-template-rows: repeat(2, minmax(0, 1fr));
 }
 
-/* Line multi-video edges up flush at the center without cropping (contain preserves the full frame). */
-#bd-layer.bd-n2 > .bd-slot[data-pos="1"] > video, #bd-layer.bd-n2 > .bd-slot[data-pos="1"] > .bd-still { object-position: right center; }
-#bd-layer.bd-n2 > .bd-slot[data-pos="2"] > video, #bd-layer.bd-n2 > .bd-slot[data-pos="2"] > .bd-still { object-position: left center; }
-#bd-layer.bd-n3 > .bd-slot[data-pos="1"] > video, #bd-layer.bd-n3 > .bd-slot[data-pos="1"] > .bd-still { object-position: right bottom; }
-#bd-layer.bd-n3 > .bd-slot[data-pos="2"] > video, #bd-layer.bd-n3 > .bd-slot[data-pos="2"] > .bd-still { object-position: left bottom; }
-#bd-layer.bd-n3 > .bd-slot[data-pos="3"] > video, #bd-layer.bd-n3 > .bd-slot[data-pos="3"] > .bd-still { object-position: center top; }
-#bd-layer.bd-n4 > .bd-slot[data-pos="1"] > video, #bd-layer.bd-n4 > .bd-slot[data-pos="1"] > .bd-still { object-position: right bottom; }
-#bd-layer.bd-n4 > .bd-slot[data-pos="2"] > video, #bd-layer.bd-n4 > .bd-slot[data-pos="2"] > .bd-still { object-position: left bottom; }
-#bd-layer.bd-n4 > .bd-slot[data-pos="3"] > video, #bd-layer.bd-n4 > .bd-slot[data-pos="3"] > .bd-still { object-position: right top; }
-#bd-layer.bd-n4 > .bd-slot[data-pos="4"] > video, #bd-layer.bd-n4 > .bd-slot[data-pos="4"] > .bd-still { object-position: left top; }
+/* Center every video cleanly inside its tile so mixed aspect ratios and iframe + video combos never shift down or misalign. */
+#bd-layer .bd-slot > video,
+#bd-layer .bd-slot > .bd-still {
+  object-position: center center;
+}
 
 @media (max-aspect-ratio: 1/1) {
   #bd-layer.bd-n2 {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: repeat(2, minmax(0, 1fr));
   }
-  #bd-layer.bd-n2 > .bd-slot[data-pos="1"] > video, #bd-layer.bd-n2 > .bd-slot[data-pos="1"] > .bd-still { object-position: center bottom; }
-  #bd-layer.bd-n2 > .bd-slot[data-pos="2"] > video, #bd-layer.bd-n2 > .bd-slot[data-pos="2"] > .bd-still { object-position: center top; }
   #bd-layer.bd-n3 {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: repeat(3, minmax(0, 1fr));
@@ -82,9 +75,6 @@
   #bd-layer.bd-n3 > .bd-slot[data-pos="3"] {
     grid-column: auto;
   }
-  #bd-layer.bd-n3 > .bd-slot > video, #bd-layer.bd-n3 > .bd-slot > .bd-still { object-position: center center; }
-  #bd-layer.bd-n3 > .bd-slot[data-pos="1"] > video, #bd-layer.bd-n3 > .bd-slot[data-pos="1"] > .bd-still { object-position: center bottom; }
-  #bd-layer.bd-n3 > .bd-slot[data-pos="3"] > video, #bd-layer.bd-n3 > .bd-slot[data-pos="3"] > .bd-still { object-position: center top; }
 }
 
 @media (max-aspect-ratio: 3/4) {
@@ -92,7 +82,6 @@
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: repeat(4, minmax(0, 1fr));
   }
-  #bd-layer.bd-n4 > .bd-slot > video, #bd-layer.bd-n4 > .bd-slot > .bd-still { object-position: center center; }
 }
 
 #bd-layer .bd-slot {
@@ -104,7 +93,14 @@
   overflow: hidden;
 }
 
-/* Fit inside each tile across landscape, vertical, and resized layouts; overscan only with blur so clear video never zooms. */
+/* Lock media elements inside their grid cell so tall vertical videos or sibling overlays can never shift a row down. */
+#bd-layer .bd-slot > video,
+#bd-layer .bd-slot > iframe,
+#bd-layer .bd-slot > .bd-still {
+  position: absolute;
+  inset: 0;
+}
+
 #bd-layer .bd-slot > * {
   width: 100%;
   height: 100%;
@@ -401,15 +397,15 @@
 :root.bd-panel-open #bd-panel .bd-tab { display: none; }
 :root.bd-panel-open #bd-panel .bd-box { display: block; }
 
-/* Make room so the open panel never covers the card. */
-:root.bd-panel-open body {
+/* Make room so the open panel never covers the card (in Side-by-side the panel floats over the right video pane). */
+:root.bd-panel-open:not(.bd-side) body {
   padding-right: 290px !important;
   box-sizing: border-box;
 }
 
 /* Too narrow to share: the panel floats over the page instead of squeezing the card. */
 @media (max-width: 620px) {
-  :root.bd-panel-open body { padding-right: 0 !important; }
+  :root.bd-panel-open:not(.bd-side) body { padding-right: 0 !important; }
 }
 
 #bd-panel .bd-head {

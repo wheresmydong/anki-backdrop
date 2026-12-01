@@ -39,6 +39,16 @@ d.strength.setValue(80); d.plate_opacity.setValue(45); d.true_transparency.setCh
 assert cfg["on"] is False and cfg["strength"] == 80 and cfg["plate_opacity"] == 45 and cfg["true_transparency"] is True and cfg["volume"] == 10 and cfg["quality"] == "720", cfg
 assert any(f["name"] == "Saved" for f in cfg["folders"]), cfg  # turning off never deletes folders
 assert d.helper_btn is not None and "yt-dlp" in d.helper_btn.text()
+assert d.more_btn is not None and "More Add-ons" in d.more_btn.text()
+assert d.donate_btn is not None and "Donate" in d.donate_btn.text()
+opened_links = []
+_orig_open_link = b._open_link
+b._open_link = opened_links.append
+d.donate_btn.click()
+assert opened_links == ["https://ko-fi.com/wheresmydong"], opened_links
+assert [name for name, _, _ in b.OTHER_ADDONS] == ["Loadout", "Read Aloud", "Anki Atlas"]
+assert all(u.startswith("https://ankiweb.net/shared/info/") for _, u, _ in b.OTHER_ADDONS)
+b._open_link = _orig_open_link
 assert any("backdrop.start" in e for e in evals) and any('"strength": 80' in e for e in evals) and any('"true_transparency": true' in e for e in evals)
 d.close(); app.processEvents()
 assert b._dialog is None
@@ -58,10 +68,22 @@ assert br._tabs.count() == 1  # closing the last tab opens a clean fresh tab
 cfg.update(on=True, url="https://www.twitch.tv/live1", urls=["https://www.twitch.tv/live1"])
 br._sync_buttons()
 assert br._play_btn.isHidden() and not br._add_btn.isHidden() and br._add_btn.isEnabled() and "(1/4)" in br._add_btn.text() and not br._replace_btn.isHidden()
-# When 4/4 streams are playing, + Add disables cleanly.
-cfg.update(on=True, urls=["https://a.example/1", "https://a.example/2", "https://a.example/3", "https://a.example/4"])
+# When 4/4 streams are playing in Backdrop mode, + Add disables cleanly.
+cfg.update(on=True, side_by_side=False, urls=["https://a.example/1", "https://a.example/2", "https://a.example/3", "https://a.example/4"])
 br._sync_buttons()
 assert not br._add_btn.isEnabled() and "Full (4/4)" in br._add_btn.text()
+# In Side-by-side mode, Browse caps at 3/3.
+cfg.update(on=True, side_by_side=True, urls=["https://a.example/1", "https://a.example/2", "https://a.example/3"])
+br._sync_buttons()
+assert not br._add_btn.isEnabled() and "Full (3/3)" in br._add_btn.text()
+cfg.update(side_by_side=False)
+# Dock beside cards / Pop out toggles cleanly on QMainWindow without losing tabs.
+br._toggle_dock()
+app.processEvents()
+assert b._browse_dock is not None and br._dock_btn.text() == "Pop out"
+br._toggle_dock()
+app.processEvents()
+assert b._browse_dock is None and br._dock_btn.text() == "Dock beside cards"
 b._browse.close(); app.processEvents()
 assert b._browse is None
 # Reopening Browse when last URL is already playing opens that site's homepage instead.
@@ -80,7 +102,7 @@ mw.pm = types.SimpleNamespace(base=base)
 cfg.update(quick_links=[{"label": "My Site", "url": "https://example.com/"}], stay_signed_in=False, on=False)
 b.open_browse()
 texts = [w.text() for w in b._browse.findChildren(_QPB)]
-assert "Kick" not in texts and "My Site" in texts and "+" in texts and "YouTube" in texts, texts
+assert "Kick" not in texts and "My Site" in texts and "+" in texts and "YouTube" in texts and "TikTok" in texts, texts
 stay = [w for w in b._browse.findChildren(_QCB) if w.text() == "Stay signed in"][0]
 assert not stay.isChecked() and b._browse._tabs.widget(0).page().profile().isOffTheRecord()
 stay.setChecked(True)  # applies to new tabs (and the page you're on)

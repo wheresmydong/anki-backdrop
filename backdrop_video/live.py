@@ -613,10 +613,12 @@ def mpv() -> list:
 
 
 def _vf_scale(h: int, max_fps: int = 0) -> str:
-    # Cap FPS (15-45 when picked, else adaptive >=30) with near rounding so A/V PTS stays tight; clamp above 1080p so lower-res feeds don't upscale.
+    # Cap FPS (15-45 when picked, else adaptive >=30) with near rounding so A/V PTS stays tight.
+    # Cap the short edge (height on landscape, width on vertical 9:16) so vertical videos stay crisp and never upscale.
+    scale = f"scale='if(gte(iw,ih),-2,min(iw,{h}))':'if(gte(iw,ih),min(ih,{h}),-2)'"
     if max_fps and 0 < max_fps < 60:
-        return f"--vf=lavfi=[fps=fps={max_fps}:round=near:eof_action=pass,scale=-2:'min(ih,{h})']"
-    return f"--vf=lavfi=[scale=-2:'min(ih,{h})']" if h > 1080 else f"--vf=scale=-2:{h}"
+        return f"--vf=lavfi=[fps=fps={max_fps}:round=near:eof_action=pass,{scale}]"
+    return f"--vf=lavfi=[{scale}]"
 
 
 def pick_codecs(video_help: str, audio_help: str, quality: str = "auto", max_fps: int = 0) -> list:

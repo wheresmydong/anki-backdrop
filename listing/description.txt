@@ -1,11 +1,12 @@
 **Play a soft, blurred video or live stream behind your Anki cards while you study** — instead of covering your card text with a picture-in-picture window.
 
-<img src="https://raw.githubusercontent.com/wilsondong41/anki-backdrop/ca0984b00eb9363d88203d384c2df81231bfba44/listing/1-card-backdrop.png" width="640" alt="Frosted-glass Anki question card floating over a split lo-fi and subway-runner blurred backdrop">
+<img src="https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/1-card-backdrop.png" width="640" alt="Frosted-glass Anki question card floating over a split lo-fi and subway-runner blurred backdrop">
 
 ## What it does
 
-- **Frosted-glass card over video—or Side-by-side split view.** By default your card sits on a centered frosted-glass plate with **Study card** translucency and **True transparency** sliders (compatible with stock Anki, Onigiri, Synapse, AMBOSS, and AnKing card templates). Prefer a side panel instead of a blurred background? Switch to **Side by side** in the Controls tab (or drag the divider to resize) to keep your cards cleanly on the left and a crisp, interactive pane on the right—great for TikTok, YouTube Shorts, vertical videos, or live streams.
-- **Multi-view (1–4 videos or streams at once).** Stack up to 4 videos or live streams behind your cards (or stacked cleanly in the Side-by-side pane) without cropping landscape, vertical, or resized windows. Mute, save, or remove individual streams anytime, and give each one **its own volume slider** (the main Volume still sets them all).
+- **Frosted-glass card over video—or Side-by-side split view.** By default your card sits on a centered frosted-glass plate with **Study card** translucency and **True transparency** sliders (compatible with stock Anki, Onigiri, Synapse, AMBOSS, and AnKing card templates). Prefer a side panel instead of a blurred background? Switch to **Side by side** in the Controls tab (or drag the divider to resize) to keep your cards cleanly on the left and a crisp, interactive pane on the right (up to **3** videos, auto-packed for vertical TikTok / YouTube Shorts and mixed aspect ratios).
+- **Dockable Side Browser for TikTok & vertical feeds.** Open the built-in **Browse** window (`🔍`), jump straight to YouTube, Twitch, TikTok, or Google, and click **Dock beside cards** to snap the browser onto Anki's right side—great for scrolling live TikTok feeds, Shorts, or sites that block iframes without reloading between cards.
+- **Multi-view (up to 4 in Backdrop, up to 3 in Side-by-side).** Stack videos or live streams cleanly centered without cropping or misaligned tiles across landscape, vertical, and resized windows. Mute, save, or remove individual streams anytime, and give each one **its own volume slider** (the main Volume still sets them all).
 - **Saved folders & multi-select.** Organize favorite videos or streams into compact folder pills right in the sidebar (`★` on any playing, recent, or browsed page). Use **Select** to pick up to 4 saved items across folders and launch them together in multi-view. Click `✎` to **rename** any saved link.
 - **Quick controls while studying.** A small tab on the right edge opens a compact panel that auto-minimizes when you click back to study and never steals keyboard focus from Space or 1–4:
   - Play / Pause (paused videos freeze on their frame instead of going blank), Hide picture (keep sound), **Break zone**, Turn on / off
@@ -25,20 +26,25 @@
 - **Nothing saved to disk.** Regular videos stream directly in the player; live streams are converted on the fly in memory and stop immediately when paused or when Anki closes.
 - **Stay signed in (optional, off by default).** Tick **Stay signed in** in the Browse window to keep your website logins after Anki closes. Only each site's login cookie is kept (never your passwords), on this computer only, in Anki's folder (not synced, never uploaded). Untick it to be asked whether to sign out of everything and delete them.
 
-<img src="https://raw.githubusercontent.com/wilsondong41/anki-backdrop/50c263757dd34357692e45838ebefeffa1a7274f/listing/4-panel-time-and-fps.png" width="300" alt="Controls tab: three videos in Now Playing, one with -10s/+10s and a position slider open, Display & Sound sliders, Stream Quality and Frame rate pills"> <img src="https://raw.githubusercontent.com/wilsondong41/anki-backdrop/50c263757dd34357692e45838ebefeffa1a7274f/listing/5-panel-live-dots.png" width="300" alt="Library tab: Saved folder button and Lofi Girl with green live-now dots, Recent list">
+<img src="https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/4-panel-time-and-fps.png" width="300" alt="Controls tab: three videos in Now Playing, one with -10s/+10s and a position slider open, Display & Sound sliders, Stream Quality and Frame rate pills"> <img src="https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/5-panel-live-dots.png" width="300" alt="Library tab: Saved folder button and Lofi Girl with green live-now dots, Recent list">
 
 ## Getting started
 
 1. Open **Tools → Backdrop Video…** (or press **Ctrl+Shift+B** / **Cmd+Shift+B**) to browse/pre-find videos, organize your **Saved Folders**, adjust display settings, or install/update the optional `yt-dlp` live-stream helper.
 2. Or click the small film-strip tab on the right edge while studying to paste a link, browse, save into folders, adjust blur/transparency/volume, or add streams alongside what's playing.
 
-<img src="https://raw.githubusercontent.com/wilsondong41/anki-backdrop/ca0984b00eb9363d88203d384c2df81231bfba44/listing/3-settings-dialog.png" width="640" alt="Tools → Backdrop Video… dialog with Saved Folders & Browse organizer, Display & Live Streams sliders, True transparency, and Download yt-dlp Helper button">
+<img src="https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/3-settings-dialog.png" width="640" alt="Tools → Backdrop Video… dialog with Saved Folders & Browse organizer, Display & Live Streams sliders, True transparency, and Download yt-dlp Helper button">
 
 ## Good to know
 
 - **Live streams (`yt-dlp`):** Anki's built-in browser can't play H.264 live streams directly. When a link needs the free `yt-dlp` helper (~3 MB, kept in `user_files` across updates), Backdrop Video asks once, says why, and **Download and Play** gets it and starts the video in one click (there's a **Don't show this again** option, and you can download/update it anytime in **Tools → Backdrop Video…**). It uses Anki's bundled `mpv` (Mac & Windows; Linux uses system `mpv`) to stream WebM in memory. Many YouTube videos play without it.
 - **Software rendering:** If Anki is set to software video rendering, blur is turned off automatically to keep CPU usage low.
 - **Requires internet:** Videos stream live over your connection and aren't downloaded offline.
+
+## Support & More Add-ons
+
+- **Support development:** If this add-on helps your study sessions, you can tip on [Ko-fi](https://ko-fi.com/wheresmydong) (also in **Tools → Backdrop Video…**).
+- **My other add-ons:** [Loadout](https://ankiweb.net/shared/info/566866599) (sync add-ons & settings across computers) · [Read Aloud](https://ankiweb.net/shared/info/1227298382) (highlight text & press V to hear it) · [Anki Atlas](https://ankiweb.net/shared/info/1177080378) (Mastery Grid & 3D Knowledge Map) · [GitHub](https://github.com/wheresmydong)
 
 **COMPLETELY VIBED CODED WITH CLAUDE AI, THE GOAT.**
 

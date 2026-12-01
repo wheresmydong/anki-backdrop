@@ -5,9 +5,16 @@ window.backdrop = (() => {
   let cfg = null, layer = null, slots = [], time = 0, duration = 0, seeking = false, timer = null, fpsTimer = null, panel = null, breakPill = null, splitHandle = null;
   let openFolder = null, selectMode = false, savingItem = null, addingFolder = false, confirmDeleteFolder = null, activeTab = null;
   let renaming = null;  // {folder, url} of the saved link being renamed in the panel
-  let replacing = null;  // {url, title}: 4 streams playing, picking which one this link replaces
+  let replacing = null;  // {url, title}: max streams playing, picking which one this link replaces
+  let layerRO = null;
+  const maxSlots = () => (cfg && cfg.side_by_side ? 3 : 4);
+  const guessAspect = (url) => {
+    const u = (url || "").toLowerCase();
+    if (/\/shorts\/|tiktok\.com|instagram\.com\/reels?\//.test(u)) return 9 / 16;
+    return 16 / 9;
+  };
 
-  // "+" plays a link alongside; with 4 already playing, "⇄" asks which one to swap out.
+  // "+" plays a link alongside; when full (3 in Side-by-side, 4 in Backdrop), "⇄" asks which one to swap out.
   function addOrSwapButton(row, url, title) {
     if (!cfg.on || slots.some((s) => s.url === url)) return;
     const b = document.createElement("button");
@@ -15,7 +22,7 @@ window.backdrop = (() => {
     b.className = "bd-recent-del";
     b.dataset.saveUrl = url;
     b.dataset.saveTitle = title || "";
-    if (slots.length < 4) {
+    if (slots.length < maxSlots()) {
       b.dataset.act = "add-saved";
       b.title = "Play alongside what's playing";
       b.textContent = "+";
@@ -37,7 +44,8 @@ window.backdrop = (() => {
 
   function normalizeStreams(next) {
     if (!next || !next.on) return [];
-    if (Array.isArray(next.streams) && next.streams.length) return next.streams.slice(0, 4);
+    const cap = next.side_by_side ? 3 : 4;
+    if (Array.isArray(next.streams) && next.streams.length) return next.streams.slice(0, cap);
     if (!next.url) return [];
     return [{ url: next.url, kind: next.kind, src: next.src, start: next.start || 0, live: !!next.live, title: next.title || "" }];
   }
@@ -51,7 +59,7 @@ window.backdrop = (() => {
     root.classList.toggle("bd-lite", !!cfg.lite);
     root.classList.toggle("bd-nopic", cfg.picture === false);
     root.classList.toggle("bd-panel-open", !!cfg.panel);
-    const sideW = Math.max(22, Math.min(65, Math.round(typeof cfg.side_width === "number" ? cfg.side_width : 38)));
+    const sideW = Math.max(18, Math.min(65, Math.round(typeof cfg.side_width === "number" ? cfg.side_width : 38)));
     root.style.setProperty("--bd-side-w", sideW + "vw");
     buildPanel();
     const list = normalizeStreams(cfg);
@@ -70,6 +78,7 @@ window.backdrop = (() => {
     updateBreak(cfg.break_info);
     if (cfg.peek) peekHeld = true;
     applyPeek();
+    layoutSlots();
     update();
   }
 
@@ -102,6 +111,7 @@ window.backdrop = (() => {
       baseSrc: (spec.src || "").split("?")[0], bridge: null,
       // Several videos behind one link: {index, count}; YouTube playlists fill it in from the player.
       album: spec.album && spec.album.count > 1 ? spec.album : null,
+      aspect: guessAspect(spec.url),
     };
     if (slot.vod && spec.duration > 0) slot.duration = spec.duration;
     let media;
@@ -125,7 +135,18 @@ window.backdrop = (() => {
           slot.fpsSample = { frames: media.getVideoPlaybackQuality().totalVideoFrames || 0, t: performance.now() };
         }
       });
+      const updateAspect = () => {
+        if (media.videoWidth > 0 && media.videoHeight > 0) {
+          const nextA = media.videoWidth / media.videoHeight;
+          if (Math.abs(nextA - (slot.aspect || 0)) > 0.05) {
+            slot.aspect = nextA;
+            layoutSlots();
+          }
+        }
+      };
+      media.addEventListener("resize", updateAspect);
       media.addEventListener("loadedmetadata", () => {
+        updateAspect();
         if (!slot.live) {
           slot.time = slot.start || 0;
           media.currentTime = slot.time;
@@ -194,6 +215,112 @@ window.backdrop = (() => {
     return slot;
   }
 
+  function layoutSlots() {
+    if (!layer || !slots.length) return;
+    const inSide = root.classList.contains("bd-side") && !root.classList.contains("bd-break")
+      && !root.classList.contains("bd-peek") && !zoomed;
+    if (!inSide) {
+      layer.style.gridTemplateColumns = "";
+      layer.style.gridTemplateRows = "";
+      for (const s of slots) {
+        s.el.style.gridColumn = "";
+        s.el.style.gridRow = "";
+      }
+      return;
+    }
+    const r = layer.getBoundingClientRect();
+    const sideW = Math.max(18, Math.min(65, Math.round(typeof cfg?.side_width === "number" ? cfg.side_width : 38)));
+    const W = r.width > 20 ? r.width : Math.round((window.innerWidth || 1280) * (sideW / 100));
+    const H = r.height > 20 ? r.height : (window.innerHeight || 800);
+    const aspects = slots.map((s) => (s.aspect > 0.2 && s.aspect < 5 ? s.aspect : guessAspect(s.url)));
+    const fitArea = (cw, ch, a) => {
+      const w = Math.min(cw, ch * a);
+      return w * (w / a);
+    };
+    const n = slots.length;
+    if (n === 1) {
+      layer.style.gridTemplateColumns = "minmax(0, 1fr)";
+      layer.style.gridTemplateRows = "minmax(0, 1fr)";
+      slots[0].el.style.gridColumn = "1";
+      slots[0].el.style.gridRow = "1";
+      return;
+    }
+    if (n === 2) {
+      // Compare vertical stack (proportional row heights) vs 2 columns (ideal for two vertical TikTok/Shorts streams).
+      const h0 = 1 / aspects[0], h1 = 1 / aspects[1];
+      const f0 = Math.max(0.32, Math.min(0.68, h0 / (h0 + h1))), f1 = 1 - f0;
+      const aStack = [fitArea(W, H * f0, aspects[0]), fitArea(W, H * f1, aspects[1])];
+      const w0 = Math.max(0.35, Math.min(0.65, aspects[0] / (aspects[0] + aspects[1]))), w1 = 1 - w0;
+      const aCols = [fitArea(W * w0, H, aspects[0]), fitArea(W * w1, H, aspects[1])];
+      const minS = Math.min(...aStack), sumS = aStack[0] + aStack[1];
+      const minC = Math.min(...aCols), sumC = aCols[0] + aCols[1];
+      if (minC > minS * 1.03 || (minC >= minS * 0.98 && sumC > sumS * 1.05)) {
+        layer.style.gridTemplateColumns = `minmax(0, ${w0.toFixed(3)}fr) minmax(0, ${w1.toFixed(3)}fr)`;
+        layer.style.gridTemplateRows = "minmax(0, 1fr)";
+        slots[0].el.style.gridColumn = "1"; slots[0].el.style.gridRow = "1";
+        slots[1].el.style.gridColumn = "2"; slots[1].el.style.gridRow = "1";
+      } else {
+        layer.style.gridTemplateColumns = "minmax(0, 1fr)";
+        layer.style.gridTemplateRows = `minmax(0, ${f0.toFixed(3)}fr) minmax(0, ${f1.toFixed(3)}fr)`;
+        slots[0].el.style.gridColumn = "1"; slots[0].el.style.gridRow = "1";
+        slots[1].el.style.gridColumn = "1"; slots[1].el.style.gridRow = "2";
+      }
+      return;
+    }
+    // 3 slots: compare 3 stacked rows, 2+1 split (wide/landscape spans full width, 2 paired), and 3 columns.
+    const rawH = aspects.map((a) => 1 / a);
+    const sumRaw = rawH[0] + rawH[1] + rawH[2];
+    let rf = rawH.map((x) => Math.max(0.24, Math.min(0.48, x / sumRaw)));
+    const rfSum = rf[0] + rf[1] + rf[2];
+    rf = rf.map((x) => x / rfSum);
+    const cands = [];
+    const stackAreas = [0, 1, 2].map((i) => fitArea(W, H * rf[i], aspects[i]));
+    cands.push({
+      min: Math.min(...stackAreas), sum: stackAreas.reduce((a, b) => a + b, 0), bias: 1.01,
+      cols: "minmax(0, 1fr)",
+      rows: rf.map((x) => `minmax(0, ${x.toFixed(3)}fr)`).join(" "),
+      cells: [["1", "1"], ["1", "2"], ["1", "3"]],
+    });
+    for (let k = 0; k < 3; k++) {
+      const pair = [0, 1, 2].filter((i) => i !== k);
+      const hk = 1 / aspects[k];
+      const hp = 0.5 / Math.min(aspects[pair[0]], aspects[pair[1]]);
+      const fk = Math.max(0.32, Math.min(0.65, hk / (hk + hp))), fp = 1 - fk;
+      const areas = [fitArea(W, H * fk, aspects[k]), fitArea(W / 2, H * fp, aspects[pair[0]]), fitArea(W / 2, H * fp, aspects[pair[1]])];
+      const topFull = k !== 2;
+      const cells = [];
+      cells[k] = ["1 / -1", topFull ? "1" : "2"];
+      cells[pair[0]] = ["1", topFull ? "2" : "1"];
+      cells[pair[1]] = ["2", topFull ? "2" : "1"];
+      cands.push({
+        min: Math.min(...areas), sum: areas.reduce((a, b) => a + b, 0), bias: 1,
+        cols: "repeat(2, minmax(0, 1fr))",
+        rows: topFull ? `minmax(0, ${fk.toFixed(3)}fr) minmax(0, ${fp.toFixed(3)}fr)` : `minmax(0, ${fp.toFixed(3)}fr) minmax(0, ${fk.toFixed(3)}fr)`,
+        cells,
+      });
+    }
+    const colAreas = [0, 1, 2].map((i) => fitArea(W / 3, H, aspects[i]));
+    cands.push({
+      min: Math.min(...colAreas), sum: colAreas.reduce((a, b) => a + b, 0), bias: 1,
+      cols: "repeat(3, minmax(0, 1fr))",
+      rows: "minmax(0, 1fr)",
+      cells: [["1", "1"], ["2", "1"], ["3", "1"]],
+    });
+    let best = cands[0];
+    for (let i = 1; i < cands.length; i++) {
+      const c = cands[i];
+      if (c.min * c.bias > best.min * best.bias * 1.02 || (Math.abs(c.min - best.min) <= best.min * 0.02 && c.sum > best.sum * 1.02)) {
+        best = c;
+      }
+    }
+    layer.style.gridTemplateColumns = best.cols;
+    layer.style.gridTemplateRows = best.rows;
+    for (let i = 0; i < 3; i++) {
+      slots[i].el.style.gridColumn = best.cells[i][0];
+      slots[i].el.style.gridRow = best.cells[i][1];
+    }
+  }
+
   function syncSlots(list, forceRebuild) {
     if (!layer) {
       layer = document.createElement("div");
@@ -202,6 +329,10 @@ window.backdrop = (() => {
       root.appendChild(layer);  // after <body>, so it sits above theme backgrounds but under all content
       timer = setInterval(report, 5000);
       fpsTimer = setInterval(sampleVideoFps, 2000);
+      if (typeof ResizeObserver === "function") {
+        layerRO = new ResizeObserver(() => layoutSlots());
+        layerRO.observe(layer);
+      }
     }
     const prev = forceRebuild ? [] : slots.slice();
     if (forceRebuild) {
@@ -266,6 +397,7 @@ window.backdrop = (() => {
     for (const s of slots) unmountSlot(s);
     slots = [];
     seekOpenSlots.clear();
+    if (layerRO) { layerRO.disconnect(); layerRO = null; }
     if (layer) layer.remove();
     clearInterval(timer);
     clearInterval(fpsTimer);
@@ -779,12 +911,13 @@ window.backdrop = (() => {
         e.preventDefault();
         try { splitHandle.setPointerCapture(e.pointerId); } catch (_) {}
         root.classList.add("bd-resizing");
-        let curW = Math.max(22, Math.min(65, Math.round(typeof cfg?.side_width === "number" ? cfg.side_width : 38)));
+        let curW = Math.max(18, Math.min(65, Math.round(typeof cfg?.side_width === "number" ? cfg.side_width : 38)));
         const move = (ev) => {
           const vw = Math.max(320, window.innerWidth || 1280);
-          curW = Math.max(22, Math.min(65, Math.round(((vw - ev.clientX) / vw) * 100)));
+          curW = Math.max(18, Math.min(65, Math.round(((vw - ev.clientX) / vw) * 100)));
           if (cfg) cfg.side_width = curW;
           root.style.setProperty("--bd-side-w", curW + "vw");
+          layoutSlots();
         };
         const up = () => {
           splitHandle.removeEventListener("pointermove", move);
@@ -985,7 +1118,7 @@ window.backdrop = (() => {
       if (act === "toggle-select-item") {
         const u = el.dataset.saveUrl;
         if (selectedUrls.has(u)) selectedUrls.delete(u);
-        else if (selectedUrls.size < 4) selectedUrls.add(u);
+        else if (selectedUrls.size < maxSlots()) selectedUrls.add(u);
         update(true);
         return;
       }
@@ -996,7 +1129,7 @@ window.backdrop = (() => {
       }
       if (act === "play-selected") {
         if (selectedUrls.size > 0) {
-          const list = Array.from(selectedUrls).slice(0, 4);
+          const list = Array.from(selectedUrls).slice(0, maxSlots());
           selectMode = false;
           selectedUrls.clear();
           update(true);
@@ -1074,8 +1207,14 @@ window.backdrop = (() => {
       if (el.dataset.layout) {
         const side = el.dataset.layout === "side";
         cfg.side_by_side = side;
+        if (side && selectedUrls.size > 3) {
+          const kept = Array.from(selectedUrls).slice(0, 3);
+          selectedUrls.clear();
+          kept.forEach((u) => selectedUrls.add(u));
+        }
         root.classList.toggle("bd-side", !!(side && cfg.on && slots.length));
         readPlate();
+        layoutSlots();
         update();
         return set({ side_by_side: side });
       }
@@ -1283,7 +1422,7 @@ window.backdrop = (() => {
       selBtn.className = "bd-sec-btn" + (selectMode ? " bd-active" : "");
       selBtn.dataset.act = "toggle-select";
       selBtn.textContent = selectMode ? "Done" : "Select";
-      selBtn.title = "Select up to 4 saved videos to play together";
+      selBtn.title = `Select up to ${maxSlots()} saved videos to play together`;
       actions.appendChild(selBtn);
     }
     const newBtn = document.createElement("button");
@@ -1347,7 +1486,7 @@ window.backdrop = (() => {
       playSel.className = "bd-play-sel";
       playSel.dataset.act = "play-selected";
       playSel.disabled = selectedUrls.size === 0;
-      playSel.textContent = `Play selected (${selectedUrls.size}/4)`;
+      playSel.textContent = `Play selected (${selectedUrls.size}/${maxSlots()})`;
       bar.appendChild(playSel);
       if (selectedUrls.size > 0) {
         const clr = document.createElement("button");
@@ -1379,7 +1518,7 @@ window.backdrop = (() => {
           row.className = "bd-item bd-selectable" + (picked ? " bd-selected" : "");
           row.dataset.act = "toggle-select-item";
           row.dataset.saveUrl = it.url;
-          row.disabled = !picked && selectedUrls.size >= 4;
+          row.disabled = !picked && selectedUrls.size >= maxSlots();
           row.title = it.title || it.url;
           row.textContent = (picked ? "☑ " : "☐ ") + (it.title || shortLink(it.url));
           body.appendChild(row);
@@ -1526,8 +1665,12 @@ window.backdrop = (() => {
       pane.hidden = pane.dataset.pane !== tab;
     }
 
+    const cap = maxSlots();
     const addBtn = panel.querySelector("[data-act=add]");
-    if (addBtn) addBtn.hidden = !(cfg.on && slots.length >= 1 && slots.length < 4);
+    if (addBtn) {
+      addBtn.hidden = !(cfg.on && slots.length >= 1 && slots.length < cap);
+      addBtn.title = `Add alongside current video (up to ${cap})`;
+    }
     for (const range of panel.querySelectorAll("input[type=range]")) {
       if (range.dataset.key !== "seek" && document.activeElement !== range) range.value = cfg[range.dataset.key];
       const valEl = panel.querySelector(`[data-val="${range.dataset.key}"]`);
@@ -1549,15 +1692,15 @@ window.backdrop = (() => {
     }
     updateHint();
     const slotsTitle = panel.querySelector(".bd-slots-title");
-    if (slotsTitle) slotsTitle.textContent = cfg.on && slots.length ? `Now Playing (${slots.length}/4)` : "Now Playing";
+    if (slotsTitle) slotsTitle.textContent = cfg.on && slots.length ? `Now Playing (${slots.length}/${cap})` : "Now Playing";
     const slotsAddBtn = panel.querySelector(".bd-slots-card .bd-sec-btn");
-    if (slotsAddBtn) slotsAddBtn.hidden = !(cfg.on && slots.length < 4);
+    if (slotsAddBtn) slotsAddBtn.hidden = !(cfg.on && slots.length < cap);
     const emptyPlay = panel.querySelector(".bd-empty-play");
     if (emptyPlay) emptyPlay.hidden = !!(cfg.on && slots.length >= 1);
     const slotsBox = panel.querySelector(".bd-slots");
     if (force || !slots.some((s) => s.seeking)) {
       slotsBox.textContent = "";
-      if (replacing && !(cfg.on && slots.length >= 4)) replacing = null;  // a spot opened up meanwhile
+      if (replacing && !(cfg.on && slots.length >= cap)) replacing = null;  // a spot opened up meanwhile
       if (replacing) {
         const ask = document.createElement("div");
         ask.className = "bd-replace-ask";
@@ -1951,6 +2094,7 @@ window.backdrop = (() => {
     if (!allowed) peekLocked = false;
     const active = allowed && (peekHeld || peekLocked);
     root.classList.toggle("bd-peek", active);
+    layoutSlots();
     const lockedNow = peekLocked && active;
     if (lockedNow !== lastReportedLock) {
       lastReportedLock = lockedNow;
@@ -2057,6 +2201,7 @@ window.backdrop = (() => {
   setTimeout(reportFocus, 0);
   document.addEventListener("focusout", () => setTimeout(reportFocus, 0), true);
   window.addEventListener("pagehide", stop);
+  window.addEventListener("resize", layoutSlots);
   window.addEventListener("focus", () => { if (cfg && cfg.panel) send("backdrop:clip"); });
 
   function closePanel() {
@@ -2194,6 +2339,7 @@ window.backdrop = (() => {
     slots.sort((x, y) => urls.indexOf(x.url) - urls.indexOf(y.url));
     slots.forEach((x, k) => { x.el.style.order = String(k); x.el.dataset.pos = String(k + 1); });
     if (cfg) { cfg.urls = urls.slice(); cfg.url = urls[0]; }
+    layoutSlots();
     set({ order: urls });
   }
 
@@ -2213,6 +2359,7 @@ window.backdrop = (() => {
       applySlotVolume(s);
     }
     breakTiles(!!(cfg && cfg.break_info && cfg.break_info.active && cfg.on));
+    layoutSlots();
   }
 
   // On a break, once the mouse rests for a moment the pause buttons hide and the bar shrinks to just its timer;
@@ -2253,6 +2400,7 @@ window.backdrop = (() => {
     if (active && !was) { lastWake = 0; overPill = false; peek(false); wake(); }
     if (!active) { clearTimeout(idleTimer); root.classList.remove("bd-idle"); }
     breakTiles(active);
+    layoutSlots();
     if (!breakPill) return;
     const txt = breakPill.querySelector(".bd-break-text");
     if (!active) {

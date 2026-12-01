@@ -13,7 +13,7 @@ video background backdrop youtube twitch lofi study focus aesthetic
 
 ## Support Page
 
-https://github.com/wilsondong41/anki-backdrop/issues
+https://github.com/wheresmydong/anki-backdrop/issues
 
 ## Branches
 
