@@ -34,8 +34,8 @@ _procs = set()  # running converters; mpv outlives Anki unless stopped
 _album = {}  # page link -> {"items": [(video, audio, headers, fps, length)], "q", "fps_cap"} for albums
 _album_pos = {}  # page link -> which album video plays (kept when the link is looked up again)
 _meta = {}  # page link -> {"vod": bool, "duration": float}; vod = a normal video (can seek), not a live stream
-LIVE_TTL, OTHER_TTL = 180, 86400  # seconds a live/offline answer, or a "not a stream" answer, is kept
-_status = {}  # page link -> (status, checked at); status "live", "offline" or "" (not a stream / unknown)
+LIVE_TTL, OTHER_TTL, ERR_TTL = 180, 86400, 60  # seconds a live/offline, confirmed non-stream, or transient error answer is kept
+_status = {}  # page link -> (status, checked at, ttl); status "live", "offline" or "" (not a stream / unknown)
 OFFLINE_ERROR = re.compile(
     r"offline|not (currently )?live|no longer live|isn't live|is not live|has ended|stream (has )?ended|"
     r"will begin|starts in|scheduled|is private|password|not online", re.I)
@@ -559,8 +559,12 @@ def cached_status(link: str):
         hit = _status.get(link)
     if not hit:
         return None
-    value, at = hit
-    return value if time.time() - at < (LIVE_TTL if value else OTHER_TTL) else None
+    if len(hit) == 3:
+        value, at, ttl = hit
+    else:
+        value, at = hit
+        ttl = LIVE_TTL if value else OTHER_TTL
+    return value if time.time() - at < ttl else None
 
 
 def check_status(folder: str, link: str) -> str:
@@ -577,10 +581,12 @@ def check_status(folder: str, link: str) -> str:
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             value = classify(ydl.extract_info(link, download=False))
+        ttl = LIVE_TTL if value else OTHER_TTL
     except Exception as e:  # noqa: BLE001  offline channels and streams raise
         value = classify(e)
+        ttl = LIVE_TTL if value else ERR_TTL  # transient network/rate-limit error: retry soon instead of hiding dots all day
     with _lock:
-        _status[link] = (value, time.time())
+        _status[link] = (value, time.time(), ttl)
     return value
 
 

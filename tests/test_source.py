@@ -747,4 +747,75 @@ finally:
     live._streams.pop("mp4sid", None)
     _srv.shutdown()
     _srv.server_close()
+
+# Live-dot propagation: transient errors cache briefly (ERR_TTL=60s) instead of 24h, check_live handles >20 saved links,
+# and backdrop:browse_url opens the exact http(s) URL directly (ignoring non-http schemes).
+_orig_imp = live._import_yt_dlp
+_orig_exists = live.os.path.exists
+_orig_ver2 = sys.version_info
+try:
+    sys.version_info = (3, 12, 0)
+    class _FakeYdl:
+        def __init__(self, opts): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def extract_info(self, url, download=False):
+            if "timeout" in url:
+                raise RuntimeError("HTTP Error 429: Too Many Requests")
+            return {"live_status": "not_live"}
+    live.os.path.exists = lambda p: True
+    live._import_yt_dlp = lambda f: types.SimpleNamespace(YoutubeDL=_FakeYdl)
+    live._status.clear()
+    assert live.check_status(".", "https://streams.example/timeout") == ""
+    assert live._status["https://streams.example/timeout"][2] == live.ERR_TTL
+    assert live.check_status(".", "https://streams.example/vod") == ""
+    assert live._status["https://streams.example/vod"][2] == live.OTHER_TTL
+    # Expired transient error returns None so it gets retried on the next check.
+    v, at, ttl = live._status["https://streams.example/timeout"]
+    live._status["https://streams.example/timeout"] = (v, at - live.ERR_TTL - 1, ttl)
+    assert live.cached_status("https://streams.example/timeout") is None
+    assert live.cached_status("https://streams.example/vod") == ""
+finally:
+    sys.version_info = _orig_ver2
+    live._import_yt_dlp = _orig_imp
+    live.os.path.exists = _orig_exists
+    live._status.clear()
+
+_saved30 = [f"https://streams.example/ch{i}" for i in range(30)]
+store.update(folders=[{"name": "Favs", "items": [{"url": u, "title": f"Ch {i}"} for i, u in enumerate(_saved30)]}], recent=[])
+_submitted = []
+class _FakePool:
+    def submit(self, fn, *args):
+        _submitted.append(args[1])
+        return types.SimpleNamespace(add_done_callback=lambda cb: None)
+_orig_pool = ns["_live_pool"]
+_orig_exists2 = ns["os"].path.exists
+_orig_ver3 = sys.version_info
+try:
+    sys.version_info = (3, 12, 0)
+    ns["_live_pool"] = _FakePool()
+    ns["_live_checking"].clear()
+    ns["os"].path.exists = lambda p: True
+    ns["on_js_message"]((False, None), "backdrop:livecheck:" + __import__("json").dumps(_saved30), None)
+    assert _submitted == _saved30, (len(_submitted), _submitted[:3], _submitted[-3:])
+finally:
+    sys.version_info = _orig_ver3
+    ns["_live_pool"] = _orig_pool
+    ns["_live_checking"].clear()
+    ns["os"].path.exists = _orig_exists2
+
+_browsed = []
+_orig_open_browse = ns.get("open_browse")
+try:
+    ns["open_browse"] = lambda url=None: _browsed.append(url)
+    ns["on_js_message"]((False, None), "backdrop:browse", None)
+    ns["on_js_message"]((False, None), "backdrop:browse_url:https://example.com/watch?v=1", None)
+    ns["on_js_message"]((False, None), "backdrop:browse_url:youtu.be/abc12345678", None)
+    ns["on_js_message"]((False, None), "backdrop:browse_url:javascript:alert(1)", None)
+    assert _browsed == [None, "https://example.com/watch?v=1", "https://youtu.be/abc12345678"], _browsed
+finally:
+    if _orig_open_browse is None:
+        ns.pop("open_browse", None)
+    else:
+        ns["open_browse"] = _orig_open_browse
 print("ok")

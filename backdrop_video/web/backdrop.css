@@ -879,10 +879,24 @@
   font-variant-numeric: tabular-nums;
 }
 
+#bd-panel .bd-seek-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+#bd-panel .bd-seek-ctrl .bd-skip-btn {
+  flex: none;
+  padding: 2px 5px;
+}
+
 #bd-panel .bd-slot-range {
   display: block;
+  flex: 1;
+  min-width: 0;
   width: 100%;
-  margin: 2px 0 0;
+  margin: 0;
   accent-color: var(--bd-accent);
   cursor: pointer;
 }
@@ -1164,8 +1178,12 @@
 #bd-layer .bd-slot > iframe { transition: opacity 0.25s; }
 #bd-layer .bd-slot > iframe.bd-wait { opacity: 0; }
 .bd-slot-ico.bd-held { color: var(--bd-accent, #60a5fa); }
-/* Each stream's own volume (2+ streams), slim so the list stays compact. */
-#bd-panel .bd-slot-vol { display: block; width: 100%; height: 12px; margin: 0; accent-color: var(--bd-accent); cursor: pointer; opacity: 0.85; }
+/* Each stream's inline Mute + Volume row (shown on every playing stream, live or VOD). */
+#bd-panel .bd-slot-vol-row { display: flex; align-items: center; gap: 4px; padding-top: 2px; }
+#bd-panel .bd-slot-vol-row .bd-slot-ico { padding: 1px 3px; flex: none; }
+#bd-panel .bd-slot-vol { display: block; flex: 1; min-width: 0; width: 100%; height: 12px; margin: 0; accent-color: var(--bd-accent); cursor: pointer; opacity: 0.88; }
+#bd-panel .bd-slot-vol-val { flex: none; min-width: 30px; text-align: right; font-size: 10px; font-variant-numeric: tabular-nums; color: var(--bd-dim); }
+#bd-panel .bd-slot-open { font-size: 11px; }
 #bd-panel .bd-rename-input { flex: 1; min-width: 0; font: inherit; font-size: 12px; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--bd-accent); background: var(--bd-bg); color: inherit; }
 #bd-panel .bd-replace-ask { display: flex; align-items: center; gap: 6px; font-size: 12px; padding: 4px 6px; margin-bottom: 4px; border-radius: 7px; background: var(--bd-accent-soft); }
 #bd-panel .bd-replace-ask span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

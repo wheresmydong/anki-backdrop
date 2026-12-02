@@ -782,13 +782,20 @@ def on_js_message(handled, message, context):
         except ValueError:
             urls = []
         if isinstance(urls, list):
-            check_live([u for u in urls if isinstance(u, str)][:60])
+            check_live([u for u in urls if isinstance(u, str)][:120])
         return True, None
     if message == "backdrop:clip":
         mw.web.eval("window.backdrop && backdrop.offer(%s)" % json.dumps(clipboard_link()))
         return True, None
     if message == "backdrop:browse":
         open_browse()
+        return True, None
+    if message.startswith("backdrop:browse_url:"):
+        target = message.split(":", 2)[2].strip()
+        if target and "://" not in target and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target) and "." in target:
+            target = "https://" + target
+        if target.lower().startswith(("http://", "https://")) and len(target) <= 2000:
+            open_browse(target)
         return True, None
     if message == "backdrop:break:1":
         enter_break()
@@ -952,7 +959,7 @@ def go_live(url: str, quiet: bool = False, direct: bool = False, asked: bool = F
             return live.find(ADDON_DIR, url, quality, stream_count=stream_count, cap_fps=cap_fps, multi_fps=multi_fps)
         except Exception as e:
             # Sites change often and yt-dlp keeps up, so a day-old helper is updated once and retried.
-            # Never reload yt-dlp mid-session just because a room/channel is offline.
+            # Never reload yt-dlp mid-session just because a stream/channel is offline.
             if (str(e) in ("old-python", "no-mpv", "no-encoder")
                     or live.classify(e) == "offline"
                     or time.time() - os.path.getmtime(live.helper_path(ADDON_DIR)) < 86400):
@@ -1116,9 +1123,15 @@ def check_live(urls: list) -> None:
     if sys.version_info < (3, 10) or not os.path.exists(live.helper_path(ADDON_DIR)):
         return
     saved = _saved_links(conf())  # card scripts can send this message too; only the user's own saved links are checked
-    todo = [u for u in urls if u in saved and u.startswith(("http://", "https://")) and u not in _live_checking
-            and source(u, 0)["kind"] in ("page", "youtube") and not LIVE_MEDIA.search(urlparse(u).path)
-            and live.cached_status(u) is None][:20]  # at most 20 new lookups per ask (one a minute while the panel is open)
+    todo, seen = [], set()
+    for u in urls:
+        if (u in saved and u not in seen and u.startswith(("http://", "https://")) and u not in _live_checking
+                and source(u, 0)["kind"] in ("page", "youtube") and not LIVE_MEDIA.search(urlparse(u).path)
+                and live.cached_status(u) is None):
+            seen.add(u)
+            todo.append(u)
+            if len(todo) >= 120:
+                break
     if not todo:
         return
     if _live_pool is None:
@@ -1982,10 +1995,24 @@ def open_dialog() -> None:
     _dialog.activateWindow()
 
 
-def open_browse() -> None:
+def open_browse(url: str = None) -> None:
     """Built-in tabbed browser pop-up with smart search, Save to folder, and safe + Add / Replace buttons."""
     global _browse, _last_browse_url
+    target = url.strip() if isinstance(url, str) and url.strip().lower().startswith(("http://", "https://")) and len(url.strip()) <= 2000 else ""
     if _browse is not None:
+        if target and hasattr(_browse, "_tabs") and hasattr(_browse, "_open_tab"):
+            norm = _norm_url(target)
+            tabs = _browse._tabs
+            matched = -1
+            for i in range(tabs.count()):
+                w = tabs.widget(i)
+                if w is not None and _norm_url(w.url().toString()) == norm:
+                    matched = i
+                    break
+            if matched >= 0:
+                tabs.setCurrentIndex(matched)
+            else:
+                _browse._open_tab(target, switch=True)
         if hasattr(_browse, "_sync_buttons"):
             _browse._sync_buttons()
         _browse.show()
@@ -2430,7 +2457,7 @@ def open_browse() -> None:
     dlg._pick_replace = pick_replace
     dlg._play_btn = play_b
     dlg._save_current_to = save_current_to
-    open_tab(_browse_start_url(), switch=True)
+    open_tab(target or _browse_start_url(), switch=True)
     sync_buttons()
     _browse = dlg
     dlg.show()

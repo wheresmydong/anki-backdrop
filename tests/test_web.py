@@ -1141,4 +1141,61 @@ assert side_res["peekLayerW"] == 1280 and side_res["backSideW"] == 512 and side_
 assert side_res["msgs"] == [{"side_by_side": True}, {"side_by_side": False}], side_res
 assert side_res["albumMsgs"] == ['backdrop:album:{"url":"https://example.com/clip.webm","step":1}'], side_res
 
+# Live-dot propagation on folder open (>20 links), direct Browse (↗ on all 4 rows + right-click/Shift+click),
+# and unified Now Playing Volume + Mute + Seek/Skip controls (including single live streams).
+ux_res = _rt_exec("""(() => {
+  const cmds = [];
+  const prevPycmd = window.pycmd;
+  window.pycmd = (m) => { cmds.push(m); };
+  const live1 = {url: "https://streams.example/live1", kind: "video", src: "", start: 0, live: true, vod: false, title: "Live Stream One"};
+  const folders30 = [{name: "Many", items: Array.from({length: 30}, (_, i) => ({url: "https://streams.example/ch" + i, title: "Channel " + i}))}];
+  // 1. Single live stream: has inline Mute + Volume slider synced with Display & Sound Volume, auto-unmutes when dragged > 0, and has ↗ button.
+  backdrop.start(Object.assign({}, window._cfg, {on: true, panel: true, side_by_side: false, volume: 60, muted: [live1.url],
+    streams: [live1], urls: [live1.url], url: live1.url, folders: folders30, recent: [{url: "https://streams.example/rec1", title: "Rec 1"}]}));
+  const ctl = document.querySelector("#bd-panel [data-tab=controls]"); ctl && ctl.click();
+  const row = document.querySelector("#bd-panel .bd-slot-row");
+  const singleHasVol = !!row.querySelector(".bd-slot-vol");
+  const singleTitleW = Math.round(row.querySelector(".bd-slot-name").getBoundingClientRect().width);
+  const volMutedTxt = row.querySelector(".bd-slot-vol-val").textContent;
+  const volSlider = row.querySelector(".bd-slot-vol");
+  volSlider.value = "75";
+  volSlider.dispatchEvent(new Event("input", {bubbles: true}));
+  volSlider.dispatchEvent(new Event("change", {bubbles: true}));
+  const mainVolSynced = document.querySelector('#bd-panel input[data-key="volume"]').value;
+  const vidVol = Math.round(document.querySelector("#bd-layer video").volume * 100);
+  const unmutedAfterDrag = row.querySelector(".bd-slot-vol-val").textContent;
+  row.querySelector("[data-act='browse-url']").click();
+  // 2. VOD expanded seek drawer keeps -10s / range / +10s on one row AND keeps Mute + Volume visible in the same row.
+  const vod1 = {url: "https://vimeo.com/v99", kind: "video", src: "", start: 20, live: true, vod: true, duration: 300, title: "VOD 99"};
+  backdrop.start(Object.assign({}, window._cfg, {on: true, panel: true, side_by_side: false, volume: 75, muted: [],
+    streams: [vod1, live1, {url: "https://streams.example/s3", kind: "video", src: "", start: 0, live: true, title: "S3"},
+              {url: "https://streams.example/s4", kind: "video", src: "", start: 0, live: true, title: "S4"}],
+    urls: [vod1.url, live1.url, "https://streams.example/s3", "https://streams.example/s4"], url: vod1.url, folders: folders30}));
+  const openBtns4 = document.querySelectorAll("#bd-panel .bd-slot-row [data-act='browse-url']").length;
+  const vodRow = document.querySelector("#bd-panel .bd-slot-row[data-slot-url='https://vimeo.com/v99']");
+  vodRow.querySelector(".bd-seekable").click();
+  const vodRowOpen = document.querySelector("#bd-panel .bd-slot-row[data-slot-url='https://vimeo.com/v99']");
+  const seekCtrlSameRow = !!vodRowOpen.querySelector(".bd-seek-ctrl .bd-slot-range") && vodRowOpen.querySelectorAll(".bd-seek-ctrl .bd-skip-btn").length === 2;
+  const volKeptWhileSeek = !!vodRowOpen.querySelector(".bd-slot-vol") && !!vodRowOpen.querySelector("[data-act='mute-slot']");
+  // 3. Opening a folder of 30 saved links sends all 30 prioritized first; Shift+click and right-click send browse_url without playing.
+  const lib = document.querySelector("#bd-panel [data-tab=library]"); lib && lib.click();
+  cmds.length = 0;
+  document.querySelector("#bd-panel .bd-folder-pill[data-folder-name='Many']").click();
+  const liveMsg = cmds.filter((m) => m.startsWith("backdrop:livecheck:")).pop();
+  const liveAsked = liveMsg ? JSON.parse(liveMsg.slice(19)) : [];
+  cmds.length = 0;
+  const item0 = document.querySelector("#bd-panel .bd-folder-body .bd-item");
+  item0.dispatchEvent(new MouseEvent("click", {bubbles: true, shiftKey: true}));
+  item0.dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, cancelable: true}));
+  window.pycmd = prevPycmd;
+  return {singleHasVol, singleTitleW, volMutedTxt, mainVolSynced, vidVol, unmutedAfterDrag, openBtns4,
+          seekCtrlSameRow, volKeptWhileSeek, liveAskedLen: liveAsked.length, liveFirst: liveAsked[0], liveLast: liveAsked[29],
+          browseCmds: cmds};
+})()""")
+assert ux_res["singleHasVol"] is True and ux_res["singleTitleW"] >= 70, ux_res
+assert ux_res["volMutedTxt"] == "Muted" and ux_res["mainVolSynced"] == "75" and ux_res["vidVol"] == 75 and ux_res["unmutedAfterDrag"] == "75%", ux_res
+assert ux_res["openBtns4"] == 4 and ux_res["seekCtrlSameRow"] is True and ux_res["volKeptWhileSeek"] is True, ux_res
+assert ux_res["liveAskedLen"] >= 30 and ux_res["liveFirst"] == "https://streams.example/ch0" and ux_res["liveLast"] == "https://streams.example/ch29", ux_res
+assert ux_res["browseCmds"] == ["backdrop:browse_url:https://streams.example/ch0", "backdrop:browse_url:https://streams.example/ch0"], ux_res
+
 print("web ok")

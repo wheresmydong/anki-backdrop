@@ -482,7 +482,8 @@ window.backdrop = (() => {
 
   function applySlotVolume(slot) {
     if (!slot || !slot.media || !cfg) return;
-    let v = isMuted(slot.url) || zoomPaused.has(slot.url) ? 0 : Math.round(cfg.volume * slotLevel(slot.url) / 100);
+    const base = slots.length > 1 ? Math.round(cfg.volume * slotLevel(slot.url) / 100) : cfg.volume;
+    let v = isMuted(slot.url) || zoomPaused.has(slot.url) ? 0 : base;
     if (ducking.size) v = Math.round(v / 4);
     if (slot.kind === "video") {
       slot.media.muted = v === 0;
@@ -1030,6 +1031,11 @@ window.backdrop = (() => {
       if (act === "switch-tab") {
         activeTab = el.dataset.tab === "library" ? "library" : "controls";
         update(true);
+        if (activeTab === "library") askLive(true);
+        return;
+      }
+      if (act === "browse-url") {
+        if (el.dataset.browseUrl) send("backdrop:browse_url:" + el.dataset.browseUrl);
         return;
       }
       if (act === "toggle-slot-seek") {
@@ -1101,6 +1107,7 @@ window.backdrop = (() => {
         openFolder = (openFolder === name) ? null : name;
         confirmDeleteFolder = null;
         update(true);
+        if (openFolder) askLive(true);
         return;
       }
       if (act === "toggle-select") {
@@ -1203,7 +1210,13 @@ window.backdrop = (() => {
         }
         return;
       }
-      if (el.dataset.url) return set({ url: el.dataset.url });
+      if (el.dataset.url) {
+        if (e.shiftKey) {
+          send("backdrop:browse_url:" + el.dataset.url);
+          return;
+        }
+        return set({ url: el.dataset.url });
+      }
       if (el.dataset.layout) {
         const side = el.dataset.layout === "side";
         cfg.side_by_side = side;
@@ -1258,6 +1271,12 @@ window.backdrop = (() => {
       if (act === "browse") send("backdrop:browse");
       if (act === "offer") set({ url: el.dataset.link });
     });
+    panel.addEventListener("contextmenu", (e) => {
+      const item = e.target.closest(".bd-item[data-url]");
+      if (!item || !item.dataset.url) return;
+      e.preventDefault();
+      send("backdrop:browse_url:" + item.dataset.url);
+    });
     for (const range of panel.querySelectorAll("input[type=range]")) {
       const key = range.dataset.key;
       range.addEventListener("input", () => {
@@ -1265,7 +1284,15 @@ window.backdrop = (() => {
         const valEl = panel.querySelector(`[data-val="${key}"]`);
         if (valEl) valEl.textContent = cfg[key] + "%";
         if (key === "strength" || key === "plate_opacity") style(cfg.strength);
-        else setVolume(cfg.volume);
+        else {
+          setVolume(cfg.volume);
+          if (slots.length === 1) {
+            const sv = panel.querySelector(".bd-slot-vol");
+            if (sv) sv.value = String(cfg.volume);
+            const svv = panel.querySelector(".bd-slot-vol-val");
+            if (svv && !isMuted(slots[0].url)) svv.textContent = cfg.volume + "%";
+          }
+        }
       });
       range.addEventListener("change", () => {
         set({ [key]: +range.value });
@@ -1530,7 +1557,7 @@ window.backdrop = (() => {
           b.className = "bd-item";
           b.dataset.url = it.url;
           b.textContent = it.title || shortLink(it.url);
-          b.title = it.title || it.url;
+          b.title = (it.title || it.url) + "\nClick to play · Right-click or Shift+click to open in Browse";
           const fdot = liveDot(it.url);
           if (fdot) b.prepend(fdot);
           row.appendChild(b);
@@ -1766,6 +1793,28 @@ window.backdrop = (() => {
             continue;
           }
           if (isSeekOpen) {
+            const closeBtn = document.createElement("button");
+            closeBtn.type = "button";
+            closeBtn.className = "bd-slot-btn bd-seek-close";
+            closeBtn.dataset.act = "toggle-slot-seek";
+            closeBtn.dataset.slotUrl = s.url;
+            closeBtn.title = "Close time controls";
+            closeBtn.setAttribute("aria-label", "Close time controls");
+            closeBtn.textContent = "↩";
+            top.appendChild(closeBtn);
+            row.appendChild(top);
+            const seekBar = document.createElement("div");
+            seekBar.className = "bd-slot-seek bd-seek";
+            const seekHead = document.createElement("div");
+            seekHead.className = "bd-seek-head";
+            const posLbl = document.createElement("span");
+            posLbl.textContent = "Position";
+            const timeLbl = document.createElement("span");
+            timeLbl.className = "bd-slot-time bd-seek-time";
+            timeLbl.textContent = s.duration > 0 ? `${fmtTime(s.time)} / ${fmtTime(s.duration)}` : fmtTime(s.time);
+            seekHead.append(posLbl, timeLbl);
+            const seekCtrl = document.createElement("div");
+            seekCtrl.className = "bd-seek-ctrl";
             const backBtn = document.createElement("button");
             backBtn.type = "button";
             backBtn.className = "bd-slot-btn bd-skip-btn";
@@ -1782,48 +1831,32 @@ window.backdrop = (() => {
             fwdBtn.dataset.delta = "10";
             fwdBtn.title = "Skip forward 10 seconds";
             fwdBtn.textContent = "+10s";
-            const closeBtn = document.createElement("button");
-            closeBtn.type = "button";
-            closeBtn.className = "bd-slot-btn bd-seek-close";
-            closeBtn.dataset.act = "toggle-slot-seek";
-            closeBtn.dataset.slotUrl = s.url;
-            closeBtn.title = "Back to star, mute, and remove";
-            closeBtn.setAttribute("aria-label", "Close time controls");
-            closeBtn.textContent = "↩";
-            top.append(backBtn, fwdBtn, closeBtn);
-            row.appendChild(top);
-            const seekBar = document.createElement("div");
-            seekBar.className = "bd-slot-seek bd-seek";
-            const seekHead = document.createElement("div");
-            seekHead.className = "bd-seek-head";
-            const posLbl = document.createElement("span");
-            posLbl.textContent = "Position";
-            const timeLbl = document.createElement("span");
-            timeLbl.className = "bd-slot-time bd-seek-time";
-            timeLbl.textContent = s.duration > 0 ? `${fmtTime(s.time)} / ${fmtTime(s.duration)}` : fmtTime(s.time);
-            seekHead.append(posLbl, timeLbl);
-            const range = document.createElement("input");
-            range.type = "range";
-            range.className = "bd-slot-range";
-            const max = Math.max(1, Math.floor(s.duration || 100));
-            range.min = "0";
-            range.max = String(max);
-            range.value = String(Math.min(Math.floor(s.time || 0), max));
-            range.dataset.slotUrl = s.url;
-            range.setAttribute("aria-label", "Video position");
-            range.addEventListener("input", () => {
-              s.seeking = true;
-              timeLbl.textContent = s.duration > 0 ? `${fmtTime(+range.value)} / ${fmtTime(s.duration)}` : fmtTime(+range.value);
-            });
-            range.addEventListener("change", () => {
-              s.seeking = false;
-              seekSlotTo(s, +range.value);
-              range.blur();
-            });
-            range.addEventListener("pointerup", () => range.blur());
+            seekCtrl.appendChild(backBtn);
             // Length unknown (some converted videos): only the ±10 s buttons, no slider that would map to the wrong time.
-            if (s.duration > 0) seekBar.append(seekHead, range);
-            else seekBar.append(seekHead);
+            if (s.duration > 0) {
+              const range = document.createElement("input");
+              range.type = "range";
+              range.className = "bd-slot-range";
+              const max = Math.max(1, Math.floor(s.duration || 100));
+              range.min = "0";
+              range.max = String(max);
+              range.value = String(Math.min(Math.floor(s.time || 0), max));
+              range.dataset.slotUrl = s.url;
+              range.setAttribute("aria-label", "Video position");
+              range.addEventListener("input", () => {
+                s.seeking = true;
+                timeLbl.textContent = s.duration > 0 ? `${fmtTime(+range.value)} / ${fmtTime(s.duration)}` : fmtTime(+range.value);
+              });
+              range.addEventListener("change", () => {
+                s.seeking = false;
+                seekSlotTo(s, +range.value);
+                range.blur();
+              });
+              range.addEventListener("pointerup", () => range.blur());
+              seekCtrl.appendChild(range);
+            }
+            seekCtrl.appendChild(fwdBtn);
+            seekBar.append(seekHead, seekCtrl);
             if (s.album) {
               const pick = document.createElement("div");
               pick.className = "bd-album";
@@ -1847,6 +1880,14 @@ window.backdrop = (() => {
             }
             row.appendChild(seekBar);
           } else {
+            const openBtn = document.createElement("button");
+            openBtn.type = "button";
+            openBtn.className = "bd-slot-btn bd-slot-open";
+            openBtn.dataset.act = "browse-url";
+            openBtn.dataset.browseUrl = s.url;
+            openBtn.title = "Open page in Browse";
+            openBtn.setAttribute("aria-label", "Open page in Browse");
+            openBtn.textContent = "↗";
             const starBtn = document.createElement("button");
             starBtn.type = "button";
             starBtn.className = "bd-slot-btn bd-star" + (isSavedUrl(s.url) ? " bd-saved" : "");
@@ -1855,15 +1896,6 @@ window.backdrop = (() => {
             starBtn.dataset.saveTitle = s.title || "";
             starBtn.title = "Save to folder";
             starBtn.textContent = "★";
-            const muteBtn = document.createElement("button");
-            muteBtn.type = "button";
-            const muted = isMuted(s.url);
-            muteBtn.className = "bd-slot-btn bd-slot-ico" + (muted ? " bd-muted" : "");
-            muteBtn.dataset.act = "mute-slot";
-            muteBtn.dataset.slotUrl = s.url;
-            muteBtn.title = muted ? "Unmute stream" : "Mute stream";
-            muteBtn.setAttribute("aria-label", muted ? "Unmute stream" : "Mute stream");
-            muteBtn.innerHTML = svg(muted ? "volOff" : "volOn");
             const rmBtn = document.createElement("button");
             rmBtn.type = "button";
             rmBtn.className = "bd-slot-btn";
@@ -1877,29 +1909,72 @@ window.backdrop = (() => {
             holdBtn.dataset.act = "hold-slot";
             holdBtn.dataset.slotUrl = s.url;
             holdLook(holdBtn, s, "bd-slot-btn bd-slot-ico");
-            top.append(starBtn, holdBtn, muteBtn, rmBtn);
+            top.append(openBtn, starBtn, holdBtn, rmBtn);
             row.appendChild(top);
-            // 2+ streams: a slim volume slider for each (the main Volume sets them all).
-            if (slots.length > 1) {
-              const vol = document.createElement("input");
-              vol.type = "range";
-              vol.min = "0";
-              vol.max = "100";
-              vol.className = "bd-slot-vol";
-              vol.value = String(slotLevel(s.url));
-              vol.dataset.slotUrl = s.url;
-              const label = "Volume for " + (s.title || shortLink(s.url));
-              vol.title = label;
-              vol.setAttribute("aria-label", label);
-              vol.addEventListener("input", () => {
-                cfg.volumes = Object.assign({}, cfg.volumes || {}, { [s.url]: +vol.value });
-                applySlotVolume(s);
-              });
-              vol.addEventListener("change", () => { set({ volumes: { [s.url]: +vol.value } }); vol.blur(); });
-              vol.addEventListener("pointerup", () => vol.blur());
-              row.appendChild(vol);
-            }
           }
+          // Every playing stream (live or VOD, 1 or multiple) gets inline Mute + Volume right on its row.
+          const volRow = document.createElement("div");
+          volRow.className = "bd-slot-vol-row";
+          const muted = isMuted(s.url);
+          const muteBtn = document.createElement("button");
+          muteBtn.type = "button";
+          muteBtn.className = "bd-slot-btn bd-slot-ico" + (muted ? " bd-muted" : "");
+          muteBtn.dataset.act = "mute-slot";
+          muteBtn.dataset.slotUrl = s.url;
+          muteBtn.title = muted ? "Unmute stream" : "Mute stream";
+          muteBtn.setAttribute("aria-label", muted ? "Unmute stream" : "Mute stream");
+          muteBtn.innerHTML = svg(muted ? "volOff" : "volOn");
+          const curVol = slots.length === 1 ? cfg.volume : slotLevel(s.url);
+          const vol = document.createElement("input");
+          vol.type = "range";
+          vol.min = "0";
+          vol.max = "100";
+          vol.className = "bd-slot-vol";
+          vol.value = String(curVol);
+          vol.dataset.slotUrl = s.url;
+          const label = "Volume for " + (s.title || shortLink(s.url));
+          vol.title = label;
+          vol.setAttribute("aria-label", label);
+          const volVal = document.createElement("span");
+          volVal.className = "bd-slot-vol-val";
+          volVal.textContent = muted ? "Muted" : curVol + "%";
+          let unmutedByDrag = false;
+          vol.addEventListener("input", () => {
+            const v = +vol.value;
+            if (v > 0 && isMuted(s.url)) {
+              cfg.muted = (cfg.muted || []).filter((u) => u !== s.url);
+              unmutedByDrag = true;
+              muteBtn.classList.remove("bd-muted");
+              muteBtn.title = "Mute stream";
+              muteBtn.setAttribute("aria-label", "Mute stream");
+              muteBtn.innerHTML = svg("volOn");
+            }
+            if (slots.length === 1) {
+              cfg.volume = v;
+              setVolume(v);
+              const mainVol = panel.querySelector('input[data-key="volume"]');
+              if (mainVol) mainVol.value = String(v);
+              const mainLbl = panel.querySelector('[data-val="volume"]');
+              if (mainLbl) mainLbl.textContent = v + "%";
+            } else {
+              cfg.volumes = Object.assign({}, cfg.volumes || {}, { [s.url]: v });
+              applySlotVolume(s);
+            }
+            volVal.textContent = isMuted(s.url) ? "Muted" : v + "%";
+          });
+          vol.addEventListener("change", () => {
+            const v = +vol.value;
+            const payload = slots.length === 1 ? { volume: v } : { volumes: { [s.url]: v } };
+            if (unmutedByDrag) {
+              payload.muted = cfg.muted;
+              unmutedByDrag = false;
+            }
+            set(payload);
+            vol.blur();
+          });
+          vol.addEventListener("pointerup", () => vol.blur());
+          volRow.append(muteBtn, vol, volVal);
+          row.appendChild(volRow);
           slotsBox.appendChild(row);
         }
       }
@@ -1928,7 +2003,7 @@ window.backdrop = (() => {
       b.className = "bd-item";
       b.dataset.url = r.url;
       b.textContent = r.title || shortLink(r.url);  // text, never HTML: titles come from the web
-      b.title = r.title || r.url;
+      b.title = (r.title || r.url) + "\nClick to play · Right-click or Shift+click to open in Browse";
       const rdot = liveDot(r.url);
       if (rdot) b.prepend(rdot);
       row.appendChild(b);
@@ -1971,14 +2046,17 @@ window.backdrop = (() => {
     if (!forceNow && Date.now() - liveAskedAt < 60000) return;
     liveAskedAt = Date.now();
     const urls = [];
-    for (const b of panel.querySelectorAll(".bd-recent .bd-item, .bd-folder-body .bd-item")) {
+    // Open folder items first (what you're looking at), then Recent, then closed folders (Python skips cached ones).
+    for (const b of panel.querySelectorAll(".bd-folder-body .bd-item")) {
       if (b.dataset.url && !urls.includes(b.dataset.url)) urls.push(b.dataset.url);
     }
-    // Then links in closed folders, so their buttons can show "live now" (Python skips ones it checked recently).
+    for (const b of panel.querySelectorAll(".bd-recent .bd-item")) {
+      if (b.dataset.url && !urls.includes(b.dataset.url)) urls.push(b.dataset.url);
+    }
     for (const f of cfg.folders || []) {
       for (const it of f.items || []) if (it.url && !urls.includes(it.url)) urls.push(it.url);
     }
-    if (urls.length) send("backdrop:livecheck:" + JSON.stringify(urls.slice(0, 60)));
+    if (urls.length) send("backdrop:livecheck:" + JSON.stringify(urls.slice(0, 120)));
   }
   setInterval(() => askLive(false), 60000);
   function liveStatus(map) {

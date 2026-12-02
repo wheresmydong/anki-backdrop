@@ -125,6 +125,16 @@ b._browse._pick_replace(A)
 b.refresh = _real_refresh
 assert cfg["urls"] == [C, B] and cfg["muted"] == [B], (cfg["urls"], cfg["muted"])
 b._browse.close(); app.processEvents()
+# Direct-to-video Browse opening: opens exact page (not homepage fallback), reuses existing matching tab, adds new tab for another URL.
+D1, D2 = "https://example.com/watch1", "https://example.com/watch2"
+cfg.update(on=True, url=D1, urls=[D1])
+b.open_browse(D1)
+assert b._browse._tabs.count() == 1 and b._browse._tabs.currentWidget().url().toString().rstrip("/") == D1, b._browse._tabs.currentWidget().url().toString()
+b.open_browse(D1)  # already open in tab 0: switches without duplicating
+assert b._browse._tabs.count() == 1
+b.open_browse(D2)  # different video: opens a new tab and switches to it
+assert b._browse._tabs.count() == 2 and b._browse._tabs.currentWidget().url().toString().rstrip("/") == D2, b._browse._tabs.currentWidget().url().toString()
+b._browse.close(); app.processEvents()
 cfg.update(stay_signed_in=False, on=False)
 _sh.rmtree(base, ignore_errors=True)
 print("dialog ok", aqt.qt.QT_VERSION_STR if hasattr(aqt.qt, "QT_VERSION_STR") else "")
