@@ -77,13 +77,6 @@ cfg.update(on=True, side_by_side=True, urls=["https://a.example/1", "https://a.e
 br._sync_buttons()
 assert not br._add_btn.isEnabled() and "Full (3/3)" in br._add_btn.text()
 cfg.update(side_by_side=False)
-# Dock beside cards / Pop out toggles cleanly on QMainWindow without losing tabs.
-br._toggle_dock()
-app.processEvents()
-assert b._browse_dock is not None and br._dock_btn.text() == "Pop out"
-br._toggle_dock()
-app.processEvents()
-assert b._browse_dock is None and br._dock_btn.text() == "Dock beside cards"
 b._browse.close(); app.processEvents()
 assert b._browse is None
 # Reopening Browse when last URL is already playing opens that site's homepage instead.
@@ -102,7 +95,7 @@ mw.pm = types.SimpleNamespace(base=base)
 cfg.update(quick_links=[{"label": "My Site", "url": "https://example.com/"}], stay_signed_in=False, on=False)
 b.open_browse()
 texts = [w.text() for w in b._browse.findChildren(_QPB)]
-assert "Kick" not in texts and "My Site" in texts and "+" in texts and "YouTube" in texts and "TikTok" in texts, texts
+assert "Kick" not in texts and "My Site" in texts and "+" in texts and "YouTube" in texts, texts
 stay = [w for w in b._browse.findChildren(_QCB) if w.text() == "Stay signed in"][0]
 assert not stay.isChecked() and b._browse._tabs.widget(0).page().profile().isOffTheRecord()
 stay.setChecked(True)  # applies to new tabs (and the page you're on)

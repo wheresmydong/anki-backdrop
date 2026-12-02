@@ -56,6 +56,15 @@ def helper_path(folder: str) -> str:
     return os.path.join(folder, "user_files", "yt-dlp.zip")
 
 
+def _import_yt_dlp(folder: str):
+    path = helper_path(folder)
+    with _dl_lock:
+        if path not in sys.path:
+            sys.path.insert(0, path)
+        import yt_dlp
+        return yt_dlp
+
+
 def download_helper(folder: str, if_missing: bool = False) -> None:
     """Fetch yt-dlp once into the add-on's user_files (kept across add-on updates)."""
     path = helper_path(folder)
@@ -308,18 +317,19 @@ def _is_flat_playlist(info: dict) -> bool:
 
 def _extract_single_info(folder: str, url: str, q: str, flat_playlist: bool = False) -> dict:
     """Run yt-dlp extraction for a URL (optionally keeping multi-entry websites flat)."""
-    if helper_path(folder) not in sys.path:
-        sys.path.insert(0, helper_path(folder))
-    import yt_dlp
+    yt_dlp = _import_yt_dlp(folder)
 
     h = QUALITY_HEIGHT.get(q, 480)
     fmt = f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
-    opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "format": fmt, "logger": _Silent()}
+    log = _Silent()
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "format": fmt, "logger": log}
     if flat_playlist:
         opts.update({"extract_flat": "in_playlist", "ignoreerrors": True, "playlistend": 200})
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
     if not isinstance(info, dict):
+        if log.last_error and OFFLINE_ERROR.search(log.last_error):
+            raise RuntimeError(log.last_error)
         raise RuntimeError("no-stream")
     return info
 
@@ -370,9 +380,7 @@ def find(folder: str, link: str, quality: str = "auto", stream_count: int = 1, c
     if sys.version_info < (3, 10):
         raise RuntimeError("old-python")  # yt-dlp needs Python 3.10+, which Anki 23.10 and later ship
     q = _ensure_mpv(quality)
-    if helper_path(folder) not in sys.path:
-        sys.path.insert(0, helper_path(folder))  # the release file is a zip that Python can import from
-    import yt_dlp
+    yt_dlp = _import_yt_dlp(folder)
 
     vhelp = (_codec_help or ("", ""))[0]
     explicit_fps = str(multi_fps).strip().lower() != "auto"
@@ -517,8 +525,12 @@ def album_step(link: str, step: int) -> bool:
 
 class _Silent:
     """yt-dlp would print to stderr, which Anki replaces with an object yt-dlp can't use; errors still raise."""
+    def __init__(self):
+        self.last_error = ""
     def debug(self, msg): pass
-    info = warning = error = debug
+    info = warning = debug
+    def error(self, msg):
+        self.last_error = str(msg or "")
 
 
 def vod(link: str) -> dict:
@@ -558,9 +570,7 @@ def check_status(folder: str, link: str) -> str:
         return hit
     if sys.version_info < (3, 10) or not os.path.exists(helper_path(folder)):
         return ""
-    if helper_path(folder) not in sys.path:
-        sys.path.insert(0, helper_path(folder))
-    import yt_dlp
+    yt_dlp = _import_yt_dlp(folder)
 
     opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True,
             "logger": _Silent(), "socket_timeout": 15, "extract_flat": "in_playlist"}

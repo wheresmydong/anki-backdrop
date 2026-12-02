@@ -67,7 +67,6 @@ def _fps_choice(c: dict) -> str:
     return "auto"
 _dialog = None
 _browse = None
-_browse_dock = None
 _last_browse_url = "https://www.youtube.com"
 _break_mode = False
 _break_started = 0.0
@@ -953,7 +952,10 @@ def go_live(url: str, quiet: bool = False, direct: bool = False, asked: bool = F
             return live.find(ADDON_DIR, url, quality, stream_count=stream_count, cap_fps=cap_fps, multi_fps=multi_fps)
         except Exception as e:
             # Sites change often and yt-dlp keeps up, so a day-old helper is updated once and retried.
-            if str(e) in ("old-python", "no-mpv", "no-encoder") or time.time() - os.path.getmtime(live.helper_path(ADDON_DIR)) < 86400:
+            # Never reload yt-dlp mid-session just because a room/channel is offline.
+            if (str(e) in ("old-python", "no-mpv", "no-encoder")
+                    or live.classify(e) == "offline"
+                    or time.time() - os.path.getmtime(live.helper_path(ADDON_DIR)) < 86400):
                 raise
             try:
                 live.download_helper(ADDON_DIR)
@@ -1481,11 +1483,6 @@ def on_state_will_change(new_state: str, old_state: str) -> None:
 
 
 def on_profile_will_close() -> None:
-    if _browse_dock is not None:
-        try:
-            _browse_dock.close()
-        except Exception:
-            pass
     if _browse is not None:  # its pages must go before the signed-in browser profile does
         try:
             _browse.reject()
@@ -1986,21 +1983,17 @@ def open_dialog() -> None:
 
 
 def open_browse() -> None:
-    """Built-in tabbed browser pop-up (or dockable side pane beside Anki cards for TikTok / vertical feeds)."""
-    global _browse, _browse_dock, _last_browse_url
+    """Built-in tabbed browser pop-up with smart search, Save to folder, and safe + Add / Replace buttons."""
+    global _browse, _last_browse_url
     if _browse is not None:
         if hasattr(_browse, "_sync_buttons"):
             _browse._sync_buttons()
-        if _browse_dock is not None:
-            _browse_dock.show()
-            _browse_dock.raise_()
-        else:
-            _browse.show()
-            _browse.raise_()
-            _browse.activateWindow()
+        _browse.show()
+        _browse.raise_()
+        _browse.activateWindow()
         return
     try:
-        from aqt.qt import QDockWidget, QInputDialog, QMenu, QTabWidget, QToolButton, QUrl, QWidget
+        from aqt.qt import QInputDialog, QMenu, QTabWidget, QToolButton, QUrl
         from PyQt6.QtWebEngineCore import QWebEnginePage
         from PyQt6.QtWebEngineWidgets import QWebEngineView
     except Exception:
@@ -2010,12 +2003,8 @@ def open_browse() -> None:
     dlg = QDialog(mw)
     dlg.setWindowTitle("Backdrop Video — Find a Video or Stream")
     dlg.resize(980, 680)
-    content = QWidget(dlg)
-    dlg_lay = QVBoxLayout(dlg)
-    dlg_lay.setContentsMargins(0, 0, 0, 0)
-    dlg_lay.addWidget(content)
 
-    tabs = QTabWidget(content)
+    tabs = QTabWidget(dlg)
     tabs.setTabsClosable(True)
     tabs.setMovable(True)
     tabs.setDocumentMode(True)
@@ -2117,11 +2106,8 @@ def open_browse() -> None:
     tabs.tabCloseRequested.connect(close_tab)
 
     sites_bar = QHBoxLayout()
-    sites_bar.setSpacing(4)
-    quick_lbl = QLabel("Quick jump:")
-    sites_bar.addWidget(quick_lbl)
+    sites_bar.addWidget(QLabel("Quick jump:"))
     quick_box = QHBoxLayout()
-    quick_box.setSpacing(4)
     sites_bar.addLayout(quick_box)
 
     def jump(u: str) -> None:
@@ -2162,7 +2148,7 @@ def open_browse() -> None:
             if w is not None:
                 w.deleteLater()
         for label, site_url in (("YouTube", "https://www.youtube.com"), ("Twitch", "https://www.twitch.tv"),
-                                ("TikTok", "https://www.tiktok.com"), ("Google", "https://www.google.com")):
+                                ("Google", "https://www.google.com")):
             btn = QPushButton(label)
             btn.setAutoDefault(False)
             btn.clicked.connect(lambda _c=False, u=site_url: jump(u))
@@ -2191,9 +2177,6 @@ def open_browse() -> None:
 
     build_quick()
     sites_bar.addStretch()
-
-    top_bar = QHBoxLayout()
-    top_bar.setSpacing(6)
     stay_cb = QCheckBox("Stay signed in")
     stay_cb.setChecked(bool(conf().get("stay_signed_in")))
     stay_cb.setToolTip(
@@ -2215,16 +2198,11 @@ def open_browse() -> None:
         tooltip("You'll stay signed in to sites you log in to here." if on else "Logins in this window are forgotten when Anki closes.", period=4000)
 
     stay_cb.toggled.connect(on_stay)
-    top_bar.addWidget(stay_cb)
-    top_bar.addStretch()
-    dock_b = QPushButton("Dock beside cards")
-    dock_b.setAutoDefault(False)
-    dock_b.setToolTip("Attach this browser beside your Anki cards (great for scrolling TikTok, YouTube Shorts, or sites that block framing)")
-    top_bar.addWidget(dock_b)
+    sites_bar.addWidget(stay_cb)
     nt_top = QPushButton("+ New Tab")
     nt_top.setAutoDefault(False)
     nt_top.clicked.connect(lambda: open_tab(_new_tab_url(), switch=True))
-    top_bar.addWidget(nt_top)
+    sites_bar.addWidget(nt_top)
 
     bar = QHBoxLayout()
     back_b = QPushButton("←")
@@ -2288,10 +2266,7 @@ def open_browse() -> None:
                 add_b.setEnabled(True)
                 add_b.setText(f"+ Add to Backdrop ({n}/{cap})")
 
-    lay = QVBoxLayout(content)
-    lay.setContentsMargins(8, 8, 8, 8)
-    lay.setSpacing(6)
-    lay.addLayout(top_bar)
+    lay = QVBoxLayout(dlg)
     lay.addLayout(sites_bar)
     lay.addLayout(bar)
     lay.addWidget(tabs, 1)
@@ -2374,7 +2349,7 @@ def open_browse() -> None:
             play_url(url)
             refresh(ask_live=True)
             sync_buttons()
-            if tabs.count() <= 1 and _browse_dock is None:
+            if tabs.count() <= 1:
                 dlg.accept()
             else:
                 tooltip("Now playing this page in backdrop.", period=3000)
@@ -2427,23 +2402,14 @@ def open_browse() -> None:
     add_b.clicked.connect(lambda: pick(False))
     save_b.clicked.connect(open_save_menu)
 
-    cleaned = False
-    reparenting = False
-
-    def cleanup(_res=None):
-        nonlocal cleaned
-        global _browse, _browse_dock, _last_browse_url
-        if cleaned:
-            return
-        cleaned = True
+    def cleanup(_res):
+        global _browse, _last_browse_url
         v_cur = current_view()
         if v_cur is not None:
             s = v_cur.url().toString().strip()
             if s.startswith(("http://", "https://")):
                 _last_browse_url = s
-        dock_ref = _browse_dock
         _browse = None
-        _browse_dock = None
         for i in range(tabs.count() - 1, -1, -1):
             w = tabs.widget(i)
             _silence_view(w)
@@ -2452,74 +2418,7 @@ def open_browse() -> None:
                 w.deleteLater()
             except Exception:
                 pass
-        if dock_ref is not None:
-            try:
-                mw.removeDockWidget(dock_ref)
-                dock_ref.deleteLater()
-            except Exception:
-                pass
 
-    class _BrowseDock(QDockWidget):
-        def closeEvent(self, ev):
-            super().closeEvent(ev)
-            if not reparenting:
-                cleanup()
-
-    def toggle_dock() -> None:
-        nonlocal reparenting
-        global _browse_dock
-        if _browse_dock is None:
-            if not hasattr(mw, "addDockWidget"):
-                tooltip("Docking isn't available in this window.", period=3000)
-                return
-            reparenting = True
-            try:
-                dock = _BrowseDock("Backdrop Browser", mw)
-                dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
-                dock.setFeatures(
-                    QDockWidget.DockWidgetFeature.DockWidgetClosable | QDockWidget.DockWidgetFeature.DockWidgetMovable
-                )
-                content.setMinimumWidth(300)
-                dlg_lay.removeWidget(content)
-                dock.setWidget(content)
-                mw.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
-                if hasattr(mw, "resizeDocks"):
-                    try:
-                        mw.resizeDocks([dock], [420], Qt.Orientation.Horizontal)
-                    except Exception:
-                        pass
-                _browse_dock = dock
-                quick_lbl.setVisible(False)
-                status_lbl.setVisible(False)
-                dock_b.setText("Pop out")
-                dock_b.setToolTip("Return the browser to a separate floating window")
-                dlg.hide()
-                dock.show()
-                dock.raise_()
-            finally:
-                reparenting = False
-        else:
-            reparenting = True
-            try:
-                dock = _browse_dock
-                _browse_dock = None
-                dock.setWidget(None)
-                content.setMinimumWidth(0)
-                dlg_lay.addWidget(content)
-                mw.removeDockWidget(dock)
-                dock.close()
-                dock.deleteLater()
-                quick_lbl.setVisible(True)
-                status_lbl.setVisible(True)
-                dock_b.setText("Dock beside cards")
-                dock_b.setToolTip("Attach this browser beside your Anki cards (great for scrolling TikTok, YouTube Shorts, or sites that block framing)")
-                dlg.show()
-                dlg.raise_()
-                dlg.activateWindow()
-            finally:
-                reparenting = False
-
-    dock_b.clicked.connect(toggle_dock)
     dlg.finished.connect(cleanup)
     dlg._tabs = tabs
     dlg._open_tab = open_tab
@@ -2530,8 +2429,6 @@ def open_browse() -> None:
     dlg._replace_btn = replace_b
     dlg._pick_replace = pick_replace
     dlg._play_btn = play_b
-    dlg._dock_btn = dock_b
-    dlg._toggle_dock = toggle_dock
     dlg._save_current_to = save_current_to
     open_tab(_browse_start_url(), switch=True)
     sync_buttons()
