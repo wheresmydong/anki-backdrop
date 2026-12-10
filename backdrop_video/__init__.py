@@ -41,8 +41,14 @@ DEFAULTS = {"url": "", "urls": [], "muted": [], "on": False, "strength": 30, "pl
             "true_transparency": False, "side_by_side": False, "side_width": 38, "volume": 50, "time": 0, "paused": False, "picture": True,
             "panel": False, "quality": "auto", "multi_fps": "auto", "suppress_ytdlp_prompt": False,
             "title": "", "recent": [], "folders": [], "album_pos": {}, "held": [], "volumes": {}, "quick_links": [], "break_minutes": 0, "stay_signed_in": False,
-            "convert_links": []}  # YouTube links that play only on YouTube: next time they go straight to the converter
-QUALITIES = [("Auto", "auto"), ("360p", "360"), ("480p", "480"), ("720p", "720"), ("1080p", "1080"), ("1440p", "1440"), ("4K", "2160")]
+            "convert_links": [],  # YouTube links that play only on YouTube: next time they go straight to the converter
+            "end_mode": "upnext", "queue": [], "shuffle": {}}
+# When a video ends: YouTube's own next video, the next of your queued and saved links, or the same video again.
+END_MODES = [("YouTube's Up next", "upnext"), ("My queue && saved links", "saved"), ("Repeat", "repeat")]
+VALID_END_MODES = {v for _, v in END_MODES}
+MAX_QUEUE = 50
+# "2160" is stored for Max (it was 4K): the video's own best, never above it.
+QUALITIES = [("Auto", "auto"), ("360p", "360"), ("480p", "480"), ("720p", "720"), ("1080p", "1080"), ("1440p", "1440"), ("Max (native)", "2160")]
 VALID_QUALITIES = {v for _, v in QUALITIES}
 # Frame rate for converted streams ("0" = the source's own rate). Lower saves CPU and battery; the picture is blurred anyway.
 FPS_CHOICES = [("Auto", "auto"), ("15", "15"), ("24", "24"), ("30", "30"), ("45", "45"), ("Source", "0")]
@@ -81,6 +87,11 @@ _not_live = set()  # links a quiet lookup found no stream for, so it isn't repea
 _direct_urls = set()  # direct video files (.mp4/.mov) that fell back to mpv -> WebM transcoding
 _blocked = {}  # link that won't show inside Anki (YouTube owner's choice, or a site that refuses framing) -> last try
 _frame_checked = {}  # page link -> True/False once we know whether its site refuses to be shown inside other apps
+_yt_looking = set()  # YouTube links whose direct video files are being looked up
+_yt_embed = set()  # YouTube links played by YouTube's own player this session (direct files weren't available)
+_yt_live = set()  # YouTube links that turned out to be live streams (the converter plays those)
+_yt_retried = {}  # link -> when its direct files were last looked up again after an error
+_upnext_looking = set()  # links whose YouTube "Up next" is being read
 NEED_HELPER = "To play it in Anki, download the free yt-dlp helper in Tools → Backdrop Video…"
 
 
@@ -484,6 +495,17 @@ def _stream_spec(url: str, start: int, paused: bool, title: str = "") -> dict:
         album = live.album(url)
         if album:  # several videos behind one link (a photo/video album, a multi-video post): the panel can switch
             spec["album"] = album
+    elif live.yt_direct(url):
+        d = live.yt_direct(url)
+        spec.update(kind="video", src=d["video"], audio=d["audio"], yt=True, start=int(start), height=d["height"],
+                    duration=d["duration"])
+        lst = live.yt_list(url)
+        if lst and lst["count"] > 1:
+            spec["album"] = {"index": lst["index"], "count": lst["count"]}
+    elif spec["kind"] == "youtube" and url in _yt_live:
+        spec.update(src="about:blank", convert=True)  # a live stream: the converter plays it
+    elif spec["kind"] == "youtube" and _yt_direct_ok(url):
+        spec.update(src="about:blank", ytwait=True)  # YouTube's own player stops after ~1 minute in Anki
     elif spec["kind"] == "page" and (
         STREAM_SITES.search(urlparse(spec["src"]).hostname or "") or LIVE_MEDIA.search(urlparse(spec["src"]).path)
     ):
@@ -494,6 +516,86 @@ def _stream_spec(url: str, start: int, paused: bool, title: str = "") -> dict:
     if fps:
         spec["fps"] = fps
     return spec
+
+
+def _yt_direct_ok(url: str) -> bool:
+    return url not in _yt_embed and os.path.exists(live.helper_path(ADDON_DIR)) and sys.version_info >= (3, 10)
+
+
+def _queue(c: dict = None) -> list:
+    raw = (c or conf()).get("queue")
+    out = []
+    for it in raw if isinstance(raw, list) else []:
+        if isinstance(it, dict) and isinstance(it.get("url"), str) and it["url"].strip():
+            out.append({"url": it["url"].strip()[:2000], "title": str(it.get("title") or "")[:300]})
+    return out[:MAX_QUEUE]
+
+
+def _end_mode(c: dict = None) -> str:
+    m = (c or conf()).get("end_mode")
+    return m if m in VALID_END_MODES else "upnext"
+
+
+def _next_saved(c: dict, url: str) -> dict:
+    """The link after this one in the folder it's saved in (else in Recent), skipping ones already playing."""
+    playing = set(active_urls(c))
+    lists = [f["items"] for f in _sanitize_folders(c.get("folders")) if any(it["url"] == url for it in f["items"])]
+    lists.append([r for r in (c.get("recent") or []) if isinstance(r, dict) and isinstance(r.get("url"), str)])
+    for items in lists:
+        urls = [it["url"] for it in items]
+        if url not in urls:
+            continue
+        i = urls.index(url)
+        for step in range(1, len(urls)):
+            cand = items[(i + step) % len(urls)]
+            if cand["url"] not in playing:
+                return {"url": cand["url"], "title": cand.get("title") or ""}
+    return {}
+
+
+def _up_next_info(c: dict, url: str):
+    """What plays after the first video, for the "Up next" line: {"title", "queued", "shuffle", "repeat"} or None."""
+    q = _queue(c)
+    lst = live.yt_list(url)
+    info = {"queued": len(q), "shuffle": lst["shuffle"] if lst and lst["count"] > 1 else None, "title": "", "repeat": False}
+    mode = _end_mode(c)
+    if q:
+        info["title"] = q[0]["title"] or q[0]["url"]
+    elif mode == "repeat":
+        info["repeat"] = True
+    elif lst and lst["count"] > 1 and not lst["at_end"]:
+        info["title"] = lst["next_title"]
+    elif mode == "saved" or not live.is_youtube(url):
+        nxt = _next_saved(c, url) if mode == "saved" else {}
+        if not nxt:
+            return None if info["shuffle"] is None else {**info, "repeat": True}
+        info["title"] = nxt["title"] or nxt["url"]
+    else:
+        vid, title = live.cached_up_next(url)
+        if not vid and live.yt_direct(url):
+            _prefetch_up_next(url)
+        if not vid and not live.yt_direct(url):
+            return None
+        info["title"] = title or ("YouTube's next video" if vid else "")
+    return info
+
+
+def _prefetch_up_next(url: str) -> None:
+    """Read YouTube's Up next for the playing video in the background, then redraw the panel line."""
+    if url in _upnext_looking:
+        return
+    _upnext_looking.add(url)
+
+    def done(fut):
+        _upnext_looking.discard(url)
+        try:
+            got = fut.result()
+        except Exception:
+            got = ("", "")
+        if got[0] and url in active_urls() and conf()["on"]:
+            refresh()
+
+    mw.taskman.run_in_background(lambda: live.yt_up_next(url), done)
 
 
 def _pomodoro_state() -> dict:
@@ -658,6 +760,9 @@ def state(plate: bool) -> dict:
         fps_list=live.active_fps(urls) if c["on"] else None,
     )
     s.update(on=bool(c["on"] and urls), plate=plate, lite=software_rendering(), streams=[])
+    s["end_mode"] = _end_mode(c)
+    s["queue_n"] = len(_queue(c))
+    s["up_next"] = _up_next_info(c, urls[0]) if s["on"] else None
     if s["on"]:
         streams = [
             _stream_spec(
@@ -720,12 +825,33 @@ def on_js_message(handled, message, context):
         elif code == "live":
             if slot_url:
                 go_live(slot_url)
+        elif code == "ytdirect":
+            # A directly played YouTube video stopped or failed: its file links expire after ~6 hours, so look them
+            # up again (once per 2 minutes); if that keeps failing, YouTube's own player tries.
+            if slot_url in active_urls():
+                live.yt_forget(slot_url)
+                if time.time() - _yt_retried.get(slot_url, 0) < 120:
+                    _yt_embed.add(slot_url)
+                _yt_retried[slot_url] = time.time()
+                refresh()
+        elif code == "ytstall":
+            # YouTube's own player stopped (it does after ~1 minute inside Anki): play the video directly instead.
+            if slot_url in active_urls():
+                if os.path.exists(live.helper_path(ADDON_DIR)):
+                    if slot_url in _yt_embed and time.time() - _yt_retried.get(slot_url, 0) > 600:
+                        _yt_embed.discard(slot_url)  # direct files failed a while ago: try them again
+                        _yt_retried[slot_url] = time.time()
+                        refresh()
+                elif not conf().get("suppress_ytdlp_prompt") and slot_url not in _declined_urls:
+                    _ask_later(slot_url, quiet=False)
+                else:
+                    tooltip("YouTube stops videos after about a minute inside Anki. " + NEED_HELPER, period=7000)
         elif code == "stream":
             # The stream ended or its address expired (YouTube's last about 6 hours): look it up once more.
             if slot_url:
                 live.forget(slot_url)
-                # Once per 10 minutes, so a long session survives several expiries but an ended stream doesn't loop.
-                if time.time() - _retried.get(slot_url, 0) > 600:
+                # Once per 2 minutes, so a long session survives expiries and Twitch ad breaks, but an ended stream doesn't loop.
+                if time.time() - _retried.get(slot_url, 0) > 120:
                     _retried[slot_url] = time.time()
                     go_live(slot_url)
                 else:
@@ -783,6 +909,12 @@ def on_js_message(handled, message, context):
             urls = []
         if isinstance(urls, list):
             check_live([u for u in urls if isinstance(u, str)][:120])
+        return True, None
+    if message.startswith(("backdrop:ended:", "backdrop:skip:")):
+        advance(message.split(":", 2)[2], natural=message.startswith("backdrop:ended:"))
+        return True, None
+    if message == "backdrop:reset":
+        reset_all()
         return True, None
     if message == "backdrop:clip":
         mw.web.eval("window.backdrop && backdrop.offer(%s)" % json.dumps(clipboard_link()))
@@ -845,6 +977,9 @@ def on_js_message(handled, message, context):
 
 
 def _helper_reason(url: str) -> str:
+    if source(url, 0)["kind"] == "youtube" and url not in _blocked:
+        return ("YouTube stops videos after about a minute inside Anki. Backdrop needs a helper to play them "
+                "from start to finish (it plays them directly, with no extra load on your computer).")
     if url in _blocked:
         return f"This video only plays on {_site(url)} itself, so Backdrop needs a helper to show it in Anki."
     if STREAM_SITES.search(urlparse(source(url, 0)["src"]).hostname or "") or LIVE_MEDIA.search(url):
@@ -895,6 +1030,8 @@ def _ask_later(url: str, quiet: bool) -> None:
         if url not in active_urls() or live.ready(url) or url in _looking:
             return
         if os.path.exists(live.helper_path(ADDON_DIR)):
+            if source(url, 0)["kind"] == "youtube" and url not in _blocked:
+                return refresh()  # downloaded meanwhile: plays directly
             return go_live(url, quiet)  # downloaded meanwhile (from the settings window)
         accepted, dont_show = _ask_download_helper(_helper_reason(url))
         if dont_show:
@@ -903,6 +1040,19 @@ def _ask_later(url: str, quiet: bool) -> None:
             _declined_urls.add(url)
             if not quiet:
                 tooltip("No problem. " + NEED_HELPER, period=7000)
+            return
+        if source(url, 0)["kind"] == "youtube" and url not in _blocked:
+            tooltip("Downloading the helper (3 MB), then starting…", period=6000)
+
+            def got(fut):
+                try:
+                    fut.result()
+                except Exception:
+                    tooltip("Couldn't download the helper. Check your internet connection, then play the link again.",
+                            period=7000)
+                    return
+                refresh()  # plays it directly now
+            mw.taskman.run_in_background(lambda: live.download_helper(ADDON_DIR, if_missing=True), got)
             return
         go_live(url, quiet=False, asked=True)
 
@@ -936,7 +1086,7 @@ def go_live(url: str, quiet: bool = False, direct: bool = False, asked: bool = F
     stream_count = max(1, len(active_urls()))
     multi = stream_count >= 2
     quality = "360" if (raw_quality == "auto" and multi) else raw_quality
-    cap_fps = raw_quality == "auto" or multi or multi_fps != "auto"
+    cap_fps = True  # converted streams: 30 fps unless a frame rate is picked (see live.adaptive_fps)
     if not quiet:
         if not use_direct and not os.path.exists(live.helper_path(ADDON_DIR)):
             tooltip("Downloading the helper (3 MB), then starting…", period=6000)
@@ -1010,9 +1160,155 @@ def go_live(url: str, quiet: bool = False, direct: bool = False, asked: bool = F
     mw.taskman.run_in_background(task, done)
 
 
+def go_yt(url: str) -> None:
+    """Find a YouTube link's direct VP9 + Opus files in the background, then play them (see live.yt_resolve)."""
+    if url in _yt_looking or live.yt_direct(url) or not _yt_direct_ok(url):
+        return
+    _yt_looking.add(url)
+    c = conf()
+    pl_id, _ = live._yt_playlist_info(url)
+    shuffle = bool(pl_id and (c.get("shuffle") or {}).get(pl_id))
+    start_pos = (c.get("album_pos") or {}).get(url)
+    quality, count = c["quality"], max(1, len(active_urls(c)))
+
+    def done(fut):
+        _yt_looking.discard(url)
+        try:
+            title = fut.result()
+        except Exception as e:
+            if str(e) == "live":
+                _yt_live.add(url)  # YouTube Live: only H.264, so the converter plays it
+            else:
+                _yt_embed.add(url)  # members-only, age-locked, no VP9: YouTube's own player tries
+            refresh()
+            return
+        c = conf()
+        if c["on"] and url in active_urls(c):
+            if title and not live.yt_list(url):
+                set_title(title, url)
+            refresh()
+            if _end_mode(c) == "upnext":
+                _prefetch_up_next(url)
+
+    mw.taskman.run_in_background(
+        lambda: live.yt_resolve(ADDON_DIR, url, quality, count, shuffle=shuffle, start_pos=start_pos), done)
+
+
+def _swap_to(old: str, new: str, title: str = "", remember: bool = True) -> None:
+    """Play `new` in `old`'s spot (a video ended or was skipped)."""
+    if replace_url(old, new, remember=remember):
+        if title:
+            set_title(title, new)
+        refresh(ask_live=True, only_url=new)
+
+
+def advance(url: str, natural: bool = True) -> None:
+    """A video ended (natural) or Skip › was clicked: the queue first, then the rest of a playlist, then what
+    Settings → When a video ends says (YouTube's Up next, the next saved link, or the same video again)."""
+    c = conf()
+    if not c["on"] or url not in active_urls(c):
+        return
+    q = _queue(c)
+    if q:
+        save(queue=q[1:])
+        nxt = q[0]
+        if nxt["url"] in active_urls(c):
+            return advance(url, natural) if q[1:] else None
+        return _swap_to(url, nxt["url"], nxt["title"])
+    mode = _end_mode(c)
+    if natural and mode == "repeat":
+        return _js_repeat(url)
+    lst = live.yt_list(url)
+    if lst and lst["count"] > 1 and (not lst["at_end"] or mode == "repeat"):
+        return switch_album(url, 1)
+    if mode == "upnext" and live.is_youtube(url):
+        def done(fut):
+            try:
+                vid, title = fut.result()
+            except Exception:
+                vid, title = "", ""
+            if vid:
+                _swap_to(url, f"https://www.youtube.com/watch?v={vid}", title, remember=False)
+            elif natural:
+                _js_repeat(url)  # no Up next (offline?): play it again rather than stop
+            else:
+                tooltip("Couldn't find YouTube's next video.", period=4000)
+        mw.taskman.run_in_background(lambda: live.yt_up_next(url), done)
+        return
+    nxt = _next_saved(c, url) if mode == "saved" or not natural else {}
+    if nxt:
+        return _swap_to(url, nxt["url"], nxt["title"])
+    if natural:
+        _js_repeat(url)
+
+
+def _js_repeat(url: str) -> None:
+    if mw.state in ("review", "overview"):
+        mw.web.eval("window.backdrop && backdrop.repeat(%s)" % json.dumps(url).replace("</", "<\\/"))
+
+
+def queue_add(url: str, title: str = "", front: bool = False) -> bool:
+    url = url.strip() if isinstance(url, str) else ""
+    if not url or len(url) > 2000:
+        return False
+    c = conf()
+    q = [it for it in _queue(c) if it["url"] != url]
+    item = {"url": url, "title": (title or _recent_title(c, url))[:300]}
+    q = ([item] + q) if front else (q + [item])
+    save(queue=q[:MAX_QUEUE])
+    tooltip("Plays next." if front else f"Added to the queue ({len(q)}).", period=2500)
+    return True
+
+
+def set_shuffle(on: bool) -> None:
+    """Shuffle the playlist the first video is playing (remembered per playlist)."""
+    urls = active_urls()
+    if not urls:
+        return
+    pl_id, _ = live._yt_playlist_info(urls[0])
+    if not pl_id:
+        return
+    c = conf()
+    kept = {k: v for k, v in (c.get("shuffle") or {}).items() if isinstance(k, str) and v is True and k != pl_id}
+    if on:
+        kept[pl_id] = True
+    save(shuffle=dict(list(kept.items())[-100:]))
+    live.yt_set_shuffle(urls[0], on)
+
+
+def reset_all() -> None:
+    """The Reset button: every video reloads where it is; converters restart; lookups start fresh."""
+    c = conf()
+    for u in active_urls(c):
+        if live.ready(u):
+            live.forget(u)
+        live.yt_forget(u)
+        for d in (_retried, _yt_retried, _blocked):
+            d.pop(u, None)
+        for st in (_not_live, _yt_embed, _yt_live, _declined_urls, _looking, _yt_looking):
+            st.discard(u)
+    live.stop_all()
+    tooltip("Reloading…", period=2000)
+    refresh(rebuild=True)
+
+
 def switch_album(url: str, step: int) -> None:
     """Play the next (step 1) or previous (-1) video of an album link; a finished one moves on by itself."""
+    global position
     if url in _switching:
+        return
+    if live.yt_list(url) and url in active_urls():
+        live.yt_list_step(url, step)
+        lst = live.yt_list(url)
+        c = conf()
+        playing = set(active_urls(c))
+        kept = {u: i for u, i in (c["album_pos"] or {}).items() if u in playing}
+        save(album_pos={**kept, url: lst.get("index", 0)})
+        _positions[url] = 0.0
+        if url == c.get("url"):
+            position = 0.0
+            save_position()
+        refresh()  # the slot waits (ytwait) while go_yt finds the new video's files
         return
     if not live.album(url) or url not in active_urls():
         refresh()  # the panel shows "Loading…" until it's redrawn
@@ -1068,6 +1364,9 @@ def try_live(s: dict, prompt_if_missing: bool = False, only_url: str = None) -> 
     for slot in streams:
         url = slot.get("url")
         if not url or (only_url and url != only_url) or url in _not_live:
+            continue
+        if slot.get("ytwait"):
+            go_yt(url)
             continue
         if slot.get("convert"):
             go_live(url, quiet=True)
@@ -1232,8 +1531,9 @@ def add_url(url: str) -> bool:
     return True
 
 
-def replace_url(old: str, new: str) -> bool:
-    """Swap one playing stream for another link, in the same spot; the others keep playing."""
+def replace_url(old: str, new: str, remember: bool = True) -> bool:
+    """Swap one playing stream for another link, in the same spot; the others keep playing. remember=False
+    (YouTube's Up next picks) leaves Recent as it is, so it keeps the links you chose."""
     global position
     old = old.strip() if isinstance(old, str) else ""
     new = new.strip() if isinstance(new, str) else ""
@@ -1253,7 +1553,7 @@ def replace_url(old: str, new: str) -> bool:
     _declined_urls.discard(new)
     new_urls = [new if u == old else u for u in cur]
     keep = lambda key: [u for u in (c.get(key) or []) if u in new_urls and u != new]
-    recent = _remember_recent(c, new)
+    recent = _remember_recent(c, new) if remember else list(c.get("recent") or [])
     if old == c["url"]:
         position = 0.0
     save(url=new_urls[0], urls=new_urls, muted=keep("muted"), held=keep("held"), on=True, paused=False, recent=recent,
@@ -1356,6 +1656,16 @@ def apply(changes: dict) -> None:
     removed_url = raw_rem.strip() if isinstance(raw_rem, str) and raw_rem.strip() else ""
     if removed_url:
         remove_url(removed_url)
+    qa = changes.get("queue_add")
+    if isinstance(qa, dict) and isinstance(qa.get("url"), str):
+        queue_add(qa["url"], qa.get("title") if isinstance(qa.get("title"), str) else "", qa.get("front") is True)
+        refresh()
+    if changes.get("queue_clear") is True:
+        save(queue=[])
+        refresh()
+    if isinstance(changes.get("shuffle"), bool):
+        set_shuffle(changes["shuffle"])
+        refresh()
     raw_forget = changes.get("forget_recent")
     forgot_recent = raw_forget.strip() if isinstance(raw_forget, str) and raw_forget.strip() else ""
     if forgot_recent:
@@ -1455,7 +1765,7 @@ def apply(changes: dict) -> None:
         set_fps(fps)
 
 
-def refresh(ask_live: bool = False, only_url: str = None) -> None:
+def refresh(ask_live: bool = False, only_url: str = None, rebuild: bool = False) -> None:
     """Apply settings to the page on screen without reloading it."""
     if _browse is not None and hasattr(_browse, "_sync_buttons"):
         try:
@@ -1470,6 +1780,8 @@ def refresh(ask_live: bool = False, only_url: str = None) -> None:
     if mw.state in ("review", "overview"):
         allow_autoplay()
         s = state(mw.state == "review")
+        if rebuild:
+            s["rebuild"] = True
         mw.web.eval(start_js(s))
         try_live(s, prompt_if_missing=ask_live, only_url=only_url)
 
@@ -1631,7 +1943,7 @@ class BackdropDialog(QDialog):
         for label, value in QUALITIES:
             self.quality.addItem(label, value)
         self.quality.setCurrentIndex(max(0, self.quality.findData(c["quality"])))
-        self.quality.setToolTip("Applies to live streams (Twitch, YouTube Live, etc.). Regular YouTube videos adjust automatically.")
+        self.quality.setToolTip("Highest quality to play. A video never plays above its own quality (Max = its best).")
         self.quality.currentIndexChanged.connect(self.set_quality)
         self.fps = QComboBox()
         for label, value in FPS_CHOICES:
@@ -1640,6 +1952,12 @@ class BackdropDialog(QDialog):
         self.fps.setCurrentIndex(max(0, self.fps.findData(_fps_choice(c))))
         self.fps.setToolTip("Frame rate for live streams and other converted videos. Lower uses less CPU and battery.")
         self.fps.currentIndexChanged.connect(lambda _i: set_fps(self.fps.currentData()))
+        self.end_mode = QComboBox()
+        for label, value in END_MODES:
+            self.end_mode.addItem(label.replace("&&", "&"), value)
+        self.end_mode.setCurrentIndex(max(0, self.end_mode.findData(_end_mode(c))))
+        self.end_mode.setToolTip("What plays when a video ends. Your queue (right-click a saved link) always plays first.")
+        self.end_mode.currentIndexChanged.connect(lambda _i: (save(end_mode=self.end_mode.currentData()), refresh()))
 
         has_helper = os.path.exists(live.helper_path(ADDON_DIR))
         self.helper_btn = QPushButton("yt-dlp Installed ✓ (Update)" if has_helper else "Download yt-dlp Helper (~3 MB)")
@@ -1658,6 +1976,7 @@ class BackdropDialog(QDialog):
         form.addRow("Volume", self.volume)
         form.addRow("Stream quality", self.quality)
         form.addRow("Frame rate", self.fps)
+        form.addRow("When a video ends", self.end_mode)
         form.addRow("Live helper", self.helper_btn)
         form.addRow("", helper_note)
         set_lay.addLayout(form)
@@ -1773,6 +2092,11 @@ class BackdropDialog(QDialog):
                 self.quality.blockSignals(True)
                 self.quality.setCurrentIndex(q_idx)
                 self.quality.blockSignals(False)
+            e_idx = self.end_mode.findData(_end_mode(c))
+            if e_idx >= 0 and self.end_mode.currentIndex() != e_idx:
+                self.end_mode.blockSignals(True)
+                self.end_mode.setCurrentIndex(e_idx)
+                self.end_mode.blockSignals(False)
             f_idx = self.fps.findData(_fps_choice(c))
             if f_idx >= 0 and self.fps.currentIndex() != f_idx:
                 self.fps.blockSignals(True)
@@ -2606,7 +2930,12 @@ def _install_peek_filter() -> None:
             while cur is not None:
                 if cur is target:
                     return True
-                cur = cur.parent() if hasattr(cur, "parent") else None
+                # Some widgets store an attribute named `parent` (e.g. a Browser
+                # instance), shadowing QObject.parent(); call Qt's method directly.
+                try:
+                    cur = QObject.parent(cur) if isinstance(cur, QObject) else None
+                except Exception:
+                    return False
             return False
 
         def eventFilter(self, obj, event):

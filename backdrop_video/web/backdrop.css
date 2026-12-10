@@ -1303,3 +1303,16 @@
 #bd-panel .bd-backdrop-only[hidden] {
   display: none;
 }
+
+/* Up next (under Now Playing): one quiet line; shuffle only for playlists. */
+#bd-panel .bd-upnext { display: flex; align-items: center; gap: 4px; margin-top: 6px; padding: 4px 6px; font-size: 11.5px; border-radius: 7px; background: var(--bd-surface); color: var(--bd-dim); }
+#bd-panel .bd-upnext[hidden] { display: none; }
+#bd-panel .bd-upnext-lbl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#bd-panel .bd-upnext .bd-shuffle { font-size: 13px; }
+#bd-panel .bd-upnext .bd-shuffle.bd-active { color: var(--bd-accent); background: var(--bd-accent-soft); }
+#bd-panel .bd-upnext .bd-skip-next { font-weight: 600; color: var(--bd-fg); }
+
+/* Right-click menu on a saved or Recent link. */
+#bd-panel .bd-menu { position: absolute; z-index: 20; display: flex; flex-direction: column; min-width: 140px; padding: 4px; border-radius: 8px; background: var(--bd-bg); border: 1px solid var(--bd-line); box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25); }
+#bd-panel .bd-menu button { text-align: left; padding: 5px 8px; border-radius: 5px; font-size: 12px; color: var(--bd-fg); }
+#bd-panel .bd-menu button:hover { background: var(--bd-accent-soft); }

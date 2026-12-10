@@ -79,10 +79,11 @@ assert "min(ih,720)" in " ".join(live.pick_codecs("  --ovc=libvpx           x\n"
 assert "min(ih,720)" in " ".join(live.pick_codecs("  --ovc=libaom-av1  x\n", "", "720"))
 assert "min(ih,2160)" in " ".join(live.pick_codecs("  --ovc=libvpx           x\n", "", "2160"))
 assert "fps=30" in " ".join(live.pick_codecs("  --ovc=libvpx           x\n", "", "480", max_fps=30))
-assert 30 <= live.adaptive_fps(1, "--ovc=libvpx ") <= 60 and live.adaptive_fps(3, "--ovc=libvpx ") == 30
+assert live.adaptive_fps(1, "--ovc=libvpx ") == 30 and live.adaptive_fps(3, "--ovc=libvpx ") == 30  # measured 2026-12-09
 assert live.adaptive_fps(3, "--ovc=libvpx ", multi_fps=60) == 60 and live.adaptive_fps(3, "--ovc=libvpx ", multi_fps=0) == 0
 assert "Auto:" in live.effective_note("auto", 1) and "uncapped fps" in live.effective_note("auto", 3, multi_fps=0)
-assert live.effective_note("2160", 1) == "4K" and live.effective_note("2160", 1, fps_list=[60]) == "4K, 60 fps"
+assert live.effective_note("2160", 1) == "Max" and live.effective_note("2160", 1, fps_list=[30]) == "Max, 30 fps"
+assert "min(ih,720)" in " ".join(live.pick_codecs("  --ovc=libvpx           x\n", "", "auto"))  # Auto converts at 720p
 assert live.effective_note("1080", 2, fps_list=[30, 60]) == "1080p, 30–60 fps"
 assert "source fps" not in live.effective_note("2160", 1) and "source fps" not in live.effective_note("auto", 3, multi_fps=0)
 ns["on_js_message"]((False, None), 'backdrop:fps:{"url":"youtu.be/aaaaaaaaaa3","fps":60}', None)
@@ -818,4 +819,197 @@ finally:
         ns.pop("open_browse", None)
     else:
         ns["open_browse"] = _orig_open_browse
+
+# ---- 2026-12-09: YouTube played directly, Up next, queue, shuffle, Reset, converter watchdog ----
+import json as _json, threading as _th, time as _time, urllib.request as _ur
+
+
+class _Fut:
+    def __init__(self, fn):
+        try:
+            self.v, self.e = fn(), None
+        except Exception as e:  # noqa: BLE001
+            self.v, self.e = None, e
+
+    def result(self):
+        if self.e:
+            raise self.e
+        return self.v
+
+
+_orig_taskman = aqt.mw.taskman
+aqt.mw.taskman = types.SimpleNamespace(run_in_background=lambda task, done: done(_Fut(task)))
+_evals = []
+aqt.mw.web = types.SimpleNamespace(eval=_evals.append)
+_orig_exists_yt = ns["os"].path.exists
+_orig_ver_yt = sys.version_info
+sys.version_info = (3, 12, 0)
+ns["os"].path.exists = lambda p: True  # the helper is there
+try:
+    # Heights: Max asks for the video's own best (never above it), Auto 1080 (720 with 2+ videos).
+    assert live.youtube_height("2160") == 4320 and live.youtube_height("auto") == 1080 and live.youtube_height("auto", 2) == 720
+    assert live.youtube_height("720") == 720 and "[height<=720]" in live.youtube_format(720) and "vcodec^=vp9" in live.youtube_format(720)
+    assert live.youtube_id("https://www.youtube.com/watch?v=jfKfPfyJRdk&list=PLx") == "jfKfPfyJRdk" and live.youtube_id("https://vimeo.com/1") == ""
+
+    # A YouTube link waits for its direct files (not YouTube's player, which stops after ~1 minute)...
+    Y = "https://www.youtube.com/watch?v=jfKfPfyJRdk"
+    ns["play_url"](Y)
+    spec = ns["state"](True)["streams"][0]
+    assert spec["kind"] == "youtube" and spec["src"] == "about:blank" and spec.get("ytwait"), spec
+    looked = []
+    live.yt_resolve = lambda folder, link, q="auto", n=1, shuffle=False, start_pos=None: (
+        looked.append((link, q, n, shuffle)), live._ytd.__setitem__(link, {
+            "video": "https://v.googlevideo.com/videoplayback?itag=248", "audio": "https://v.googlevideo.com/videoplayback?itag=251",
+            "height": 1080, "duration": 600.0, "vid": "jfKfPfyJRdk", "title": "A video", "at": 0}), "A video")[-1]
+    live.yt_up_next = lambda link: ("NEXTvid0001", "Next one")
+    ns["try_live"](ns["state"](True))
+    assert looked and looked[0][0] == Y, looked
+    spec = ns["state"](True)["streams"][0]
+    assert spec["kind"] == "video" and spec["yt"] and spec["audio"].endswith("itag=251") and spec["height"] == 1080, spec
+    # ...and without the helper, YouTube's own player is used (it asks for the helper when it stops).
+    live._ytd.clear()
+    ns["os"].path.exists = lambda p: False
+    assert ns["state"](True)["streams"][0]["src"].startswith("https://www.youtube.com/embed/")
+    ns["os"].path.exists = lambda p: True
+
+    # A failed direct video is looked up once more; failing again within 2 minutes, YouTube's player tries.
+    ns["on_js_message"]((False, None), "backdrop:error:ytdirect:" + Y, None)
+    assert Y not in ns["_yt_embed"]
+    ns["on_js_message"]((False, None), "backdrop:error:ytdirect:" + Y, None)
+    assert Y in ns["_yt_embed"] and ns["state"](True)["streams"][0]["src"].startswith("https://www.youtube.com/embed/")
+    ns["_yt_embed"].discard(Y)
+    ns["_yt_retried"].clear()
+
+    # When a video ends: the queue first (Play next goes to the front), then YouTube's Up next.
+    store["queue"] = []
+    ns["apply"]({"queue_add": {"url": "https://example.com/a.webm", "title": "A"}})
+    ns["apply"]({"queue_add": {"url": "https://example.com/b.webm", "title": "B", "front": True}})
+    ns["apply"]({"queue_add": {"url": "https://example.com/a.webm", "title": "A"}})  # no duplicates
+    assert [q["url"] for q in store["queue"]] == ["https://example.com/b.webm", "https://example.com/a.webm"], store["queue"]
+    assert ns["state"](True)["up_next"]["title"] == "B" and ns["state"](True)["queue_n"] == 2
+    ns["on_js_message"]((False, None), "backdrop:ended:" + Y, None)
+    assert ns["active_urls"]() == ["https://example.com/b.webm"] and len(store["queue"]) == 1
+    store["queue"] = []
+    ns["play_url"](Y)
+    live.yt_resolve(None, Y)
+    store["end_mode"] = "upnext"
+    ns["on_js_message"]((False, None), "backdrop:ended:" + Y, None)
+    assert ns["active_urls"]() == ["https://www.youtube.com/watch?v=NEXTvid0001"], ns["active_urls"]()
+    # Up next picks play without filling Recent (it keeps the links you chose); the title still shows.
+    assert all(r["url"] != "https://www.youtube.com/watch?v=NEXTvid0001" for r in store["recent"]), store["recent"]
+    assert store["title"] == "Next one", store.get("title")
+    # Repeat plays it again; a link from the page that isn't playing does nothing.
+    store["end_mode"] = "repeat"
+    aqt.mw.state = "review"
+    _evals.clear()
+    cur = ns["active_urls"]()[0]
+    ns["on_js_message"]((False, None), "backdrop:ended:" + cur, None)
+    assert _evals and "backdrop.repeat(" in _evals[-1] and ns["active_urls"]() == [cur]
+    _evals.clear()
+    ns["on_js_message"]((False, None), "backdrop:ended:https://evil.example/", None)
+    assert not _evals and ns["active_urls"]() == [cur]
+    aqt.mw.state = "deckBrowser"
+    # My queue & saved links: the next link in the folder it's saved in.
+    store["end_mode"] = "saved"
+    store["folders"] = [{"name": "Rain", "items": [{"url": "https://example.com/1.webm", "title": "One"},
+                                                   {"url": "https://example.com/2.webm", "title": "Two"}]}]
+    ns["play_url"]("https://example.com/1.webm")
+    ns["on_js_message"]((False, None), "backdrop:ended:https://example.com/1.webm", None)
+    assert ns["active_urls"]() == ["https://example.com/2.webm"]
+    # Skip › moves on even in Repeat.
+    store["end_mode"] = "repeat"
+    ns["on_js_message"]((False, None), "backdrop:skip:https://example.com/2.webm", None)
+    assert ns["active_urls"]() == ["https://example.com/1.webm"]
+    store["end_mode"] = "upnext"
+
+    # Playlists: their own videos first (shuffle: a new order with the current one first), then Up next.
+    P = "https://www.youtube.com/watch?v=aaaaaaaaaa1&list=PLtest"
+    live._yt_lists[P] = {"ids": ["aaaaaaaaaa%d" % i for i in range(1, 6)], "titles": ["T%d" % i for i in range(1, 6)],
+                         "order": [0, 1, 2, 3, 4], "pos": 0, "radio": False, "shuffle": False}
+    ns["play_url"](P)
+    live.yt_resolve(None, P)
+    st = ns["state"](True)
+    assert st["streams"][0]["album"] == {"index": 0, "count": 5} and st["up_next"]["title"] == "T2" and st["up_next"]["shuffle"] is False
+    ns["on_js_message"]((False, None), "backdrop:ended:" + P, None)
+    assert live.yt_list(P)["index"] == 1 and ns["active_urls"]() == [P]
+    ns["apply"]({"shuffle": True})
+    assert store["shuffle"] == {"PLtest": True} and live.yt_list(P)["shuffle"] and live._yt_lists[P]["order"][0] == 1
+    assert sorted(live._yt_lists[P]["order"]) == [0, 1, 2, 3, 4]
+    ns["apply"]({"shuffle": False})
+    assert store["shuffle"] == {} and live._yt_lists[P]["order"] == [0, 1, 2, 3, 4] and live.yt_list(P)["index"] == 1
+    live._yt_lists[P]["pos"] = 4  # the last video: Up next follows
+    live.yt_resolve(None, P)
+    assert live.yt_list(P)["at_end"]
+    ns["on_js_message"]((False, None), "backdrop:ended:" + P, None)
+    assert ns["active_urls"]() == ["https://www.youtube.com/watch?v=NEXTvid0001"]
+
+    # Reset: lookups and converters start over, and the page rebuilds every video.
+    stopped = []
+    _orig_stop = live.stop_all
+    live.stop_all = lambda: stopped.append(1)
+    _refs, _stub = [], ns["refresh"]
+    ns["refresh"] = lambda *a, **k: _refs.append(k)  # (refresh is stubbed for this whole file; see above)
+    ns["on_js_message"]((False, None), "backdrop:reset", None)
+    ns["refresh"] = _stub
+    assert stopped and _refs == [{"rebuild": True}], _refs
+    live.stop_all = _orig_stop
+finally:
+    aqt.mw.taskman = _orig_taskman
+    ns["os"].path.exists = _orig_exists_yt
+    sys.version_info = _orig_ver_yt
+
+# YouTube's Up next is read from the watch page: its autoplay pick, else a related video not played lately.
+_page = ('<script>var ytInitialData = ' + _json.dumps({"contents": {"twoColumnWatchNextResults": {
+    "autoplay": {"autoplay": {"sets": [{"autoplayVideo": {"watchEndpoint": {"videoId": "AUTOAUTO001"}}}]}},
+    "secondaryResults": {"results": [{"compactVideoRenderer": {"videoId": "AUTOAUTO001", "title": {"simpleText": "Auto pick"}}},
+                                     {"compactVideoRenderer": {"videoId": "RELATED0001", "title": {"simpleText": "Related"}}}]}}}})
+         + ';</script>')
+
+
+class _Resp:
+    def __init__(self, body): self.body = body.encode()
+    def read(self): return self.body
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+
+_orig_open = live.urllib.request.urlopen
+live.urllib.request.urlopen = lambda req, timeout=0: _Resp(_page)
+try:
+    assert live._watch_page_next("CURRENTVID1", set()) == ("AUTOAUTO001", "Auto pick")
+    assert live._watch_page_next("CURRENTVID1", {"AUTOAUTO001"}) == ("RELATED0001", "Related")  # no ping-pong
+    # An autoplay pick with no title on the page gets it from oEmbed.
+    _bare = _page.replace('"title": {"simpleText": "Auto pick"}', '"x": 1')
+    live.urllib.request.urlopen = lambda req, timeout=0: _Resp(
+        '{"title": "From oEmbed"}' if "oembed" in getattr(req, "full_url", str(req)) else _bare)
+    assert live._watch_page_next("CURRENTVID1", set()) == ("AUTOAUTO001", "From oEmbed")
+finally:
+    live.urllib.request.urlopen = _orig_open
+
+# A converter that freezes (Twitch ad break) is ended after STALL_SECONDS, so it never lingers.
+live.STALL_SECONDS = 2
+live._streams["stall"] = ("https://example.com/v", None, {}, "auto", 0)
+_orig_cmd = live.convert_cmd
+live.convert_cmd = lambda *a, **k: [sys.executable, "-c", "import sys,time;sys.stdout.write('x'*10);sys.stdout.flush();time.sleep(60)"]
+live._mpv_cmd_env = lambda: (["mpv"], None)
+_srv = live.ThreadingHTTPServer(("127.0.0.1", 0), live._Handler)
+_th.Thread(target=_srv.serve_forever, daemon=True).start()
+t0 = _time.monotonic()
+body = _ur.urlopen(f"http://127.0.0.1:{_srv.server_port}/{live._token}/stall.webm", timeout=20).read()
+took = _time.monotonic() - t0
+assert body == b"x" * 10 and 1.5 < took < 8, took
+assert not live._procs, live._procs  # killed and forgotten
+# ...and one whose page went away (the request ended) is killed too, even while it keeps sending.
+live.STALL_SECONDS = 30
+live.convert_cmd = lambda *a, **k: [sys.executable, "-c", "import sys\nwhile True: sys.stdout.write('y'*65536); sys.stdout.flush()"]
+_r = _ur.urlopen(f"http://127.0.0.1:{_srv.server_port}/{live._token}/stall.webm", timeout=20)
+_r.read(100000)
+_r.close()
+for _ in range(50):
+    if not live._procs:
+        break
+    _time.sleep(0.1)
+assert not live._procs, live._procs
+_srv.shutdown()
+live.convert_cmd = _orig_cmd
 print("ok")

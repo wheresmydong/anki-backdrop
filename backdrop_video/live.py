@@ -34,6 +34,7 @@ _procs = set()  # running converters; mpv outlives Anki unless stopped
 _album = {}  # page link -> {"items": [(video, audio, headers, fps, length)], "q", "fps_cap"} for albums
 _album_pos = {}  # page link -> which album video plays (kept when the link is looked up again)
 _meta = {}  # page link -> {"vod": bool, "duration": float}; vod = a normal video (can seek), not a live stream
+STALL_SECONDS = 15  # a converter that sends nothing this long is stuck (see _Handler)
 LIVE_TTL, OTHER_TTL, ERR_TTL = 180, 86400, 60  # seconds a live/offline, confirmed non-stream, or transient error answer is kept
 _status = {}  # page link -> (status, checked at, ttl); status "live", "offline" or "" (not a stream / unknown)
 OFFLINE_ERROR = re.compile(
@@ -109,6 +110,285 @@ def frame_refused(url: str) -> bool:
         return False
 
 
+# ---- YouTube, played directly ----------------------------------------------------------------------------
+# YouTube's own player stops every video after ~43 s inside Anki's browser (it reports ump.spsrejectfailure,
+# measured 2026-12-09 on Qt 6.8 / Chrome 122). yt-dlp finds the same video as separate VP9 video and Opus audio
+# files, which Anki's browser plays natively (hardware decoding, ~30% of one core even at 4K): no converter.
+YT_VIDEO_ID = re.compile(r"(?:youtu\.be/|/embed/|/shorts/|/live/|[?&]v=)([\w-]{11})")
+YT_AUTO_HEIGHT = 1080  # one video on Auto (measured: 720p, 1080p and 4K cost the same; the blur hides the rest)
+YT_MULTI_HEIGHT = 720  # Auto with 2+ videos
+_ytd = {}  # page link -> {"video", "audio", "height", "duration", "vid", "title", "at"}
+_yt_lists = {}  # page link -> {"ids", "titles", "order", "pos", "radio", "shuffle"} for YouTube playlists and Mixes
+_yt_history = {}  # page link -> recently played video ids, so Up next doesn't bounce between two videos
+_up_next = {}  # video id -> (next video id, title)
+
+
+def is_youtube(link: str) -> bool:
+    host = (urlparse(link if "://" in (link or "") else f"https://{link}").hostname or "").lower()
+    return host in ("youtu.be", "youtube.com") or host.endswith(".youtube.com")
+
+
+def youtube_id(link: str) -> str:
+    m = YT_VIDEO_ID.search(link or "") if is_youtube(link) else None
+    return m.group(1) if m else ""
+
+
+def youtube_height(quality: str, stream_count: int = 1) -> int:
+    """Highest picture height to ask YouTube for. "2160" is Max: the video's own best, never above it."""
+    q = str(quality)
+    if q == "2160":
+        return 4320
+    if q in QUALITY_HEIGHT:
+        return QUALITY_HEIGHT[q]
+    return YT_MULTI_HEIGHT if stream_count >= 2 else YT_AUTO_HEIGHT
+
+
+def youtube_format(height: int) -> str:
+    # VP9 only: Anki's browser has no H.264, and AV1 would be decoded without the GPU.
+    return f"bv*[vcodec^=vp9][height<={height}]+ba[acodec=opus]/bv*[vcodec^=vp09][height<={height}]+ba[acodec=opus]"
+
+
+def _yt_resolve_id(folder: str, vid: str, height: int) -> dict:
+    yt_dlp = _import_yt_dlp(folder)
+    log = _Silent()
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "format": youtube_format(height), "logger": log,
+            "socket_timeout": 20}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
+    if not isinstance(info, dict):
+        raise RuntimeError(log.last_error or "no-stream")
+    if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
+        raise RuntimeError("live")  # live streams come only as H.264: the converter plays them
+    parts = info.get("requested_formats") or []
+    if len(parts) != 2 or not all(isinstance(p, dict) and WEB_LINK.match(p.get("url") or "") for p in parts):
+        raise RuntimeError("no-vp9")
+    video, audio = parts
+    return {"video": video["url"], "audio": audio["url"], "height": int(video.get("height") or 0),
+            "duration": float(info.get("duration") or 0), "vid": vid, "title": info.get("title") or "", "at": time.time()}
+
+
+def _yt_flat_list(folder: str, link: str) -> tuple:
+    """(ids, titles) of a YouTube playlist or Mix, in YouTube's order."""
+    yt_dlp = _import_yt_dlp(folder)
+    pl_id, _ = _yt_playlist_info(link)
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": False, "extract_flat": "in_playlist", "ignoreerrors": True,
+            "playlistend": 50 if pl_id.startswith("RD") else 200, "logger": _Silent(), "socket_timeout": 20}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(link, download=False)
+    ids, titles = [], []
+    for e in (info.get("entries") or []) if isinstance(info, dict) else []:
+        if not isinstance(e, dict) or e.get("title") in ("[Private video]", "[Deleted video]"):
+            continue
+        eid = e.get("id") if isinstance(e.get("id"), str) and re.fullmatch(r"[\w-]{11}", e.get("id")) else ""
+        if eid and eid not in ids:
+            ids.append(eid)
+            titles.append(e.get("title") or "")
+    return ids, titles
+
+
+def _shuffled(n: int, first: int = None) -> list:
+    import random
+    order = list(range(n))
+    random.shuffle(order)
+    if first is not None and first in order:
+        order.remove(first)
+        order.insert(0, first)
+    return order
+
+
+def yt_resolve(folder: str, link: str, quality: str = "auto", stream_count: int = 1, shuffle: bool = False,
+               start_pos: int = None) -> str:
+    """Find the direct VP9 + Opus files for a YouTube link (a playlist plays its current video). Slow: network.
+    Returns the title. Raises RuntimeError("live") for live streams, others when YouTube won't give the files."""
+    height = youtube_height(quality, stream_count)
+    pl_id, vid = _yt_playlist_info(link)
+    if pl_id:
+        with _lock:
+            known = _yt_lists.get(link)
+        if not known:
+            ids, titles = _yt_flat_list(folder, link)
+            if not ids:
+                raise RuntimeError("no-stream")
+            if shuffle:
+                order, pos = _shuffled(len(ids)), 0  # a fresh order, starting anywhere
+            else:
+                order = list(range(len(ids)))
+                pos = ids.index(vid) if vid in ids else (start_pos or 0) % len(ids)
+            known = {"ids": ids, "titles": titles, "order": order, "pos": pos, "radio": pl_id.startswith("RD"),
+                     "shuffle": bool(shuffle)}
+            with _lock:
+                _yt_lists[link] = known
+        # Skip up to 5 videos that won't play (private, members-only, region-locked).
+        last = None
+        for _ in range(min(5, len(known["ids"]))):
+            with _lock:
+                idx = known["order"][known["pos"] % len(known["order"])]
+            try:
+                got = _yt_resolve_id(folder, known["ids"][idx], height)
+                break
+            except RuntimeError as e:
+                last = e
+                if str(e) == "live":
+                    raise
+                with _lock:
+                    known["pos"] = (known["pos"] + 1) % len(known["order"])
+        else:
+            raise last or RuntimeError("no-stream")
+        title = got["title"]
+    else:
+        vid = vid or youtube_id(link)
+        if not vid:
+            raise RuntimeError("no-stream")
+        got = _yt_resolve_id(folder, vid, height)
+        title = got["title"]
+    with _lock:
+        _ytd[link] = got
+        hist = _yt_history.setdefault(link, [])
+        if not hist or hist[-1] != got["vid"]:
+            hist.append(got["vid"])
+            del hist[:-30]
+    return title
+
+
+def yt_direct(link: str) -> dict:
+    with _lock:
+        d = _ytd.get(link)
+    return dict(d) if d else {}
+
+
+def yt_forget(link: str, keep_list: bool = True) -> None:
+    with _lock:
+        _ytd.pop(link, None)
+        if not keep_list:
+            _yt_lists.pop(link, None)
+
+
+def yt_list(link: str) -> dict:
+    """{"index", "count", "next_title", "at_end", "shuffle", "radio"} for a YouTube playlist link; else {}."""
+    with _lock:
+        a = _yt_lists.get(link)
+        if not a:
+            return {}
+        n = len(a["order"])
+        pos = a["pos"] % n
+        nxt = a["order"][(pos + 1) % n]
+        return {"index": pos, "count": n, "next_title": a["titles"][nxt] if nxt < len(a["titles"]) else "",
+                "at_end": pos >= n - 1 and not a["radio"], "shuffle": a["shuffle"], "radio": a["radio"]}
+
+
+def yt_list_step(link: str, step: int) -> bool:
+    """Move a YouTube playlist to the video `step` away in its play order (wrapping). The caller resolves it."""
+    with _lock:
+        a = _yt_lists.get(link)
+        if not a:
+            return False
+        a["pos"] = (a["pos"] + int(step)) % len(a["order"])
+        _ytd.pop(link, None)
+    return True
+
+
+def yt_set_shuffle(link: str, on: bool) -> bool:
+    """Shuffle on: the rest of the playlist in a new random order after the current video. Off: YouTube's order."""
+    with _lock:
+        a = _yt_lists.get(link)
+        if not a:
+            return False
+        cur = a["order"][a["pos"] % len(a["order"])]
+        a["order"] = _shuffled(len(a["ids"]), first=cur) if on else list(range(len(a["ids"])))
+        a["pos"] = 0 if on else cur
+        a["shuffle"] = bool(on)
+    return True
+
+
+def _watch_page_next(vid: str, skip: set) -> tuple:
+    """YouTube's own "Up next" for a video, read from its watch page (the autoplay pick, else the first related
+    video not played lately). Returns (video id, title) or ("", "")."""
+    req = urllib.request.Request(f"https://www.youtube.com/watch?v={vid}",
+                                 headers={"User-Agent": BROWSER_UA, "Accept-Language": "en-US,en;q=0.9",
+                                          "Cookie": "CONSENT=YES+1"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        html = r.read().decode("utf-8", "replace")
+    m = re.search(r"var ytInitialData = (\{.*?\});</script>", html, re.S)
+    if not m:
+        return "", ""
+    import json
+    data = json.loads(m.group(1))
+    two = (data.get("contents") or {}).get("twoColumnWatchNextResults") or {}
+    picks = []
+    try:
+        auto = two["autoplay"]["autoplay"]["sets"][0]["autoplayVideo"]["watchEndpoint"]["videoId"]
+        picks.append(auto)
+    except (KeyError, IndexError, TypeError):
+        pass
+    titles = {}
+
+    def text(t):
+        if isinstance(t, dict):
+            if "simpleText" in t or "content" in t:
+                return str(t.get("simpleText") or t.get("content") or "")
+            return "".join(str(r.get("text", "")) for r in t.get("runs") or [] if isinstance(r, dict))
+        return ""
+
+    def walk(o):  # each related video: its id and the title next to it (never a neighbour's)
+        if isinstance(o, dict):
+            vid_ = o.get("videoId") or (o.get("contentId") if o.get("contentType") in (None, "LOCKUP_CONTENT_TYPE_VIDEO") else None)
+            if isinstance(vid_, str) and re.fullmatch(r"[\w-]{11}", vid_):
+                if vid_ not in picks:
+                    picks.append(vid_)
+                meta = ((o.get("metadata") or {}).get("lockupMetadataViewModel") or {}).get("title")
+                title = text(o.get("title")) or text(meta)
+                if title:
+                    titles.setdefault(vid_, title[:200])
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    walk(two.get("secondaryResults") or {})
+    for p in picks:
+        if p != vid and p not in skip:
+            return p, titles.get(p) or _yt_title(p)
+    return "", ""
+
+
+def _yt_title(vid: str) -> str:
+    """A video's title from YouTube's oEmbed (the autoplay pick often has none on the watch page)."""
+    try:
+        req = urllib.request.Request("https://www.youtube.com/oembed?format=json&url=https://www.youtube.com/watch%3Fv%3D" + vid,
+                                     headers={"User-Agent": BROWSER_UA})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            import json
+            return str(json.loads(r.read().decode("utf-8", "replace")).get("title") or "")[:200]
+    except Exception:
+        return ""
+
+
+def yt_up_next(link: str) -> tuple:
+    """(video id, title) YouTube would play after this link's current video; cached per video. Slow: network."""
+    with _lock:
+        d = _ytd.get(link)
+        vid = d["vid"] if d else youtube_id(link)
+        hit = _up_next.get(vid)
+        skip = set(_yt_history.get(link, []))
+    if not vid:
+        return "", ""
+    if hit and hit[0] not in skip:
+        return hit
+    got = _watch_page_next(vid, skip)
+    if got[0]:
+        with _lock:
+            _up_next[vid] = got
+    return got
+
+
+def cached_up_next(link: str) -> tuple:
+    with _lock:
+        d = _ytd.get(link)
+        vid = d["vid"] if d else youtube_id(link)
+        return _up_next.get(vid, ("", ""))
+
+
 def _ensure_mpv(quality: str = "auto") -> str:
     """Check mpv availability and WebM encoder support; return normalized quality."""
     if not shutil.which(mpv()[0]):
@@ -164,28 +444,16 @@ def _format_fps_list(fps_list) -> str:
 
 
 def adaptive_fps(stream_count: int = 1, video_help: str = "", multi_fps="auto") -> int:
-    """Pick an FPS cap (15-120 when chosen, 30-60 on Auto, or 0 for uncapped) using hardware cores, stream count, and optional multi_fps override."""
+    """The frame-rate cap for converted streams: the chosen one (15-120, or 0 = the source's own), else 30."""
     if isinstance(multi_fps, (int, float)) and not isinstance(multi_fps, bool):
         val = int(multi_fps)
         return 0 if val <= 0 else max(15, min(120, val))
     if isinstance(multi_fps, str) and multi_fps.strip().isdigit():
         val = int(multi_fps.strip())
         return 0 if val <= 0 else max(15, min(120, val))
-    cores = os.cpu_count() or 4
-    heavy = bool(video_help) and not re.search(r"--ovc=libvpx\s", video_help)
-    if stream_count >= 3:
-        cap = 30
-    elif stream_count == 2:
-        cap = 30 if (heavy or cores < 10) else 45
-    elif heavy:
-        cap = 45 if cores >= 12 else 30
-    elif cores >= 8:
-        cap = 60
-    elif cores >= 6:
-        cap = 48
-    else:
-        cap = 30
-    return max(30, min(60, cap))
+    # Measured on an M2 (2026-12-09): re-encoding Twitch's 1080p60 took 1.5-2.9 cores and fell behind the live
+    # stream; at 30 fps it took ~1.3 cores (encoder + browser) and kept up. The blur hides the difference.
+    return 30
 
 
 def effective_note(quality: str = "auto", stream_count: int = 1, multi_fps="auto", fps_list=None) -> str:
@@ -196,10 +464,10 @@ def effective_note(quality: str = "auto", stream_count: int = 1, multi_fps="auto
     measured = _format_fps_list(fps_list)
     q = str(quality) if str(quality) in QUALITY_HEIGHT else "auto"
     if q == "auto":
-        res = "360p" if (heavy or stream_count >= 2) else "480p"
+        res = "360p" if (heavy or stream_count >= 2) else "720p"
         fps_txt = measured or ("uncapped fps" if fps == 0 else ("up to 60 fps" if fps >= 60 else f"up to {fps} fps"))
         return f"Auto: {res}, {fps_txt}"
-    label = "4K" if q == "2160" else f"{q}p"
+    label = "Max" if q == "2160" else f"{q}p"
     if measured:
         return f"{label}, {measured}"
     chosen = str(multi_fps).strip().lower() != "auto"  # the user picked a frame rate
@@ -642,7 +910,7 @@ def pick_codecs(video_help: str, audio_help: str, quality: str = "auto", max_fps
     In auto mode, the heavier AV1 encoder defaults to 360p and VP8 to 480p; explicit choices override both."""
     q = str(quality) if str(quality) in QUALITY_HEIGHT else "auto"
     if re.search(r"--ovc=libvpx\s", video_help):
-        h = QUALITY_HEIGHT.get(q, 480)
+        h = QUALITY_HEIGHT.get(q, 720)
         threads = ",threads=4" if h >= 1080 else ""
         out = [_vf_scale(h, max_fps), "--ovc=libvpx", f"--ovcopts=deadline=realtime,cpu-used=8,lag-in-frames=0,error-resilient=1,g=60{threads},b={BITRATE_VPX[h]}"]
     elif "--ovc=libaom-av1" in video_help:  # measured ~40% of one core at 480p on an M2, so auto uses 360p
@@ -766,12 +1034,27 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")  # lets the backdrop keep a still frame between screens
         self.end_headers()
         read = getattr(proc.stdout, "read1", proc.stdout.read)
+        last = [time.monotonic(), False]  # [last output, page still reading what was sent (backpressure)]
+        done = threading.Event()
+
+        def watchdog():
+            # mpv can freeze without exiting: at a Twitch ad break (a format switch) it waits forever for "old
+            # audio". No output for STALL_SECONDS ends it, which ends this response; the page then reconnects.
+            # (A page that has enough buffered stops reading: that's not a freeze.)
+            while not done.wait(2):
+                if not last[1] and time.monotonic() - last[0] > STALL_SECONDS and proc.poll() is None:
+                    proc.kill()
+                    return
+        threading.Thread(target=watchdog, daemon=True).start()
         try:
             while chunk := read(64 * 1024):
+                last[1] = True
                 self.wfile.write(chunk)
+                last[0], last[1] = time.monotonic(), False
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass  # the page moved on or reloaded
         finally:
+            done.set()
             if proc.poll() is None:
                 proc.kill()
             try:

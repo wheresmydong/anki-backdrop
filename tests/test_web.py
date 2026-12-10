@@ -1186,16 +1186,192 @@ ux_res = _rt_exec("""(() => {
   cmds.length = 0;
   const item0 = document.querySelector("#bd-panel .bd-folder-body .bd-item");
   item0.dispatchEvent(new MouseEvent("click", {bubbles: true, shiftKey: true}));
-  item0.dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, cancelable: true}));
+  // Right-click: a small menu (Play next / Add to queue / Open in Browse), nothing plays by itself.
+  item0.dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, cancelable: true, clientX: 50, clientY: 50}));
+  const menuOpts = Array.from(document.querySelectorAll("#bd-panel .bd-menu button")).map((b) => b.textContent);
+  const pick = (label) => Array.from(document.querySelectorAll("#bd-panel .bd-menu button")).find((b) => b.textContent === label).click();
+  pick("Open in Browse");
+  const menuGone = !document.querySelector("#bd-panel .bd-menu");
+  item0.dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, cancelable: true, clientX: 50, clientY: 50}));
+  pick("Play next");
+  item0.dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, cancelable: true, clientX: 50, clientY: 50}));
+  pick("Add to queue");
   window.pycmd = prevPycmd;
   return {singleHasVol, singleTitleW, volMutedTxt, mainVolSynced, vidVol, unmutedAfterDrag, openBtns4,
           seekCtrlSameRow, volKeptWhileSeek, liveAskedLen: liveAsked.length, liveFirst: liveAsked[0], liveLast: liveAsked[29],
-          browseCmds: cmds};
+          browseCmds: cmds, menuOpts, menuGone};
 })()""")
 assert ux_res["singleHasVol"] is True and ux_res["singleTitleW"] >= 70, ux_res
 assert ux_res["volMutedTxt"] == "Muted" and ux_res["mainVolSynced"] == "75" and ux_res["vidVol"] == 75 and ux_res["unmutedAfterDrag"] == "75%", ux_res
 assert ux_res["openBtns4"] == 4 and ux_res["seekCtrlSameRow"] is True and ux_res["volKeptWhileSeek"] is True, ux_res
 assert ux_res["liveAskedLen"] >= 30 and ux_res["liveFirst"] == "https://streams.example/ch0" and ux_res["liveLast"] == "https://streams.example/ch29", ux_res
-assert ux_res["browseCmds"] == ["backdrop:browse_url:https://streams.example/ch0", "backdrop:browse_url:https://streams.example/ch0"], ux_res
+assert ux_res["menuOpts"] == ["Play next", "Add to queue", "Open in Browse"] and ux_res["menuGone"], ux_res
+q0 = [m for m in ux_res["browseCmds"] if m.startswith("backdrop:set:")]
+assert ux_res["browseCmds"][:2] == ["backdrop:browse_url:https://streams.example/ch0", "backdrop:browse_url:https://streams.example/ch0"], ux_res
+assert [json.loads(m[13:])["queue_add"]["front"] for m in q0] == [True, False] and all(
+    json.loads(m[13:])["queue_add"]["url"] == "https://streams.example/ch0" for m in q0), ux_res
+
+
+# ---- 2026-12-09: YouTube played directly (video + audio files), Up next, Reset, ended/repeat, watchdog ----
+import shutil as _sh, subprocess as _sp, tempfile as _tf, threading as _thr, time as _tm
+from http.server import SimpleHTTPRequestHandler as _SH, ThreadingHTTPServer as _TS
+
+_mpv = next((m for m in ("/Applications/Anki.app/Contents/Resources/app_packages/anki_audio/mpv", _sh.which("mpv") or "")
+             if m and os.path.exists(m)), "")
+if not _mpv:
+    print("web ok (direct-video checks skipped: no mpv to make test media)")
+    sys.exit(0)
+_media = _tf.mkdtemp()
+_sp.run([_mpv, "--no-config", "--really-quiet", "av://lavfi:testsrc=size=640x360:rate=30", "--length=12",
+         f"--o={_media}/v.webm", "--of=webm", "--ovc=libvpx", "--ovcopts=b=500k,g=30", "--no-audio"], check=True, timeout=60)
+_sp.run([_mpv, "--no-config", "--really-quiet", "av://lavfi:sine=frequency=440:sample_rate=48000", "--length=12",
+         f"--o={_media}/a.webm", "--of=webm", "--oac=libopus", "--no-video"], check=True, timeout=60)
+_requests = []
+
+
+class _MH(_SH):
+    def __init__(self, *a, **k):
+        super().__init__(*a, directory=_media, **k)
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        _requests.append(self.path)
+        if self.path.startswith("/stall"):  # sends the first part of the video, then nothing (a frozen stream)
+            data = open(os.path.join(_media, "v.webm"), "rb").read()
+            self.send_response(200)
+            self.send_header("Content-Type", "video/webm")
+            self.send_header("Access-Control-Allow-Origin", "*")  # like Anki's own converter
+            self.end_headers()
+            try:
+                self.wfile.write(data[:120000])
+                self.wfile.flush()
+                _tm.sleep(40)
+            except OSError:
+                pass
+            return
+        path = os.path.join(_media, self.path.lstrip("/").split("?")[0])
+        if not os.path.isfile(path):
+            self.send_error(404)
+            return
+        data = open(path, "rb").read()
+        rng = self.headers.get("Range", "")
+        start, end = 0, len(data) - 1
+        if rng.startswith("bytes="):  # seeking needs byte ranges, like YouTube's own servers give
+            a, _, b = rng[6:].partition("-")
+            start, end = int(a or 0), int(b) if b else len(data) - 1
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+        else:
+            self.send_response(200)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Type", "video/webm" if path.endswith("v.webm") else "audio/webm")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.end_headers()
+        try:
+            self.wfile.write(data[start:end + 1])
+        except OSError:
+            pass
+
+
+_ms = _TS(("127.0.0.1", 0), _MH)
+_ms.daemon_threads = True
+_thr.Thread(target=_ms.serve_forever, daemon=True).start()
+M = f"http://127.0.0.1:{_ms.server_port}"
+
+
+def _wait(ms):
+    lp = QEventLoop()
+    QTimer.singleShot(ms, lp.quit)
+    lp.exec()
+
+
+def _js(code):
+    out = []
+    lp = QEventLoop()
+    page.runJavaScript(code, lambda v: (out.append(v), lp.quit()))
+    lp.exec()
+    return out[0] if out else None
+
+
+Y = "https://www.youtube.com/watch?v=jfKfPfyJRdk"
+base = {"on": True, "plate": True, "lite": False, "picture": True, "panel": True, "strength": 60, "plate_opacity": 70,
+        "true_transparency": False, "side_by_side": False, "side_width": 38, "volume": 40, "paused": False, "quality": "2160",
+        "title": "", "recent": [], "folders": [], "urls": [Y], "url": Y, "muted": [], "held": [], "volumes": {},
+        "break_info": {}, "fps": "auto", "live_status": {}, "end_mode": "upnext", "queue_n": 0,
+        "up_next": {"title": "Next one", "queued": 0, "shuffle": None, "repeat": False}}
+direct = {"url": Y, "title": "A video", "kind": "video", "src": M + "/v.webm", "audio": M + "/a.webm", "yt": True,
+          "start": 0, "height": 360, "duration": 12}
+run_html(f"<!doctype html><html><head><style>{CSS}</style><script>{JS}</script></head><body><div id='qa'>Card</div></body></html>",
+         "(() => { window._c = []; window.pycmd = (m) => window._c.push(m); return true; })()")
+from PyQt6.QtWebEngineCore import QWebEngineSettings as _WS
+page.settings().setAttribute(_WS.WebAttribute.PlaybackRequiresUserGesture, False)  # as Anki's allow_autoplay()
+_js("""(() => { const p = HTMLAudioElement.prototype.play; window._auds = [];
+  HTMLAudioElement.prototype.play = function () { if (!window._auds.includes(this)) window._auds.push(this); return p.call(this); };
+  return 1; })()""")
+_js("backdrop.start(%s)" % json.dumps({**base, "streams": [direct]}))
+_wait(2500)
+r = _js("""(() => { const v = document.querySelector("#bd-layer video");
+  const btns = Array.from(document.querySelectorAll('#bd-panel .bd-buttons .bd-icon')).map((b) => b.dataset.act);
+  const un = document.querySelector('#bd-panel .bd-upnext');
+  return {t: v && v.currentTime, muted: v && v.muted, loop: v && v.loop, btns, unHidden: un.hidden, unText: un.textContent,
+          shuffleBtn: !!un.querySelector('.bd-shuffle'), badge: document.querySelector('#bd-panel .bd-q-badge').textContent}; })()""")
+assert r["t"] > 1 and r["muted"] is True and r["loop"] is False, r  # the picture plays; its sound comes from the audio file
+assert r["btns"][:2] == ["pause", "reset"], r  # Reset sits next to Pause
+assert not r["unHidden"] and "Up next: Next one" in r["unText"] and "Skip" in r["unText"] and not r["shuffleBtn"], r
+assert "Playing 360p" in r["badge"], r
+# Skip and Reset ask Python; a playlist shows ⤨, and clicking it asks Python to shuffle.
+_js("""(() => { window._c.length = 0; document.querySelector('#bd-panel .bd-skip-next').click();
+  document.querySelector('#bd-panel [data-act=reset]').click(); return true; })()""")
+assert _js("window._c") == ["backdrop:skip:" + Y, "backdrop:reset"], _js("window._c")
+_js("backdrop.start(%s)" % json.dumps({**base, "streams": [direct], "up_next": {"title": "T2", "queued": 0, "shuffle": False, "repeat": False}}))
+_js("(() => { window._c.length = 0; document.querySelector('#bd-panel .bd-shuffle').click(); return true; })()")
+assert _js("window._c") == ['backdrop:set:{"shuffle":true}'], _js("window._c")
+# The audio file plays alongside, at the backdrop volume.
+_wait(1500)
+r = _js("""(() => { const v = document.querySelector('#bd-layer video'); const s = performance.getEntriesByType('resource')
+  .filter((e) => e.name.endsWith('/a.webm')).length; return {t: v.currentTime, audioLoaded: s}; })()""")
+assert r["audioLoaded"] >= 1, r
+a_ = _js("""(() => { const a = window._auds[0], v = document.querySelector('#bd-layer video');
+  return a ? {p: a.paused, gap: Math.abs(a.currentTime - v.currentTime), vol: a.volume, t: a.currentTime} : null; })()""")
+assert a_ and not a_["p"] and a_["t"] > 1 and a_["gap"] < 0.5 and abs(a_["vol"] - 0.4) < 0.05, a_  # the sound plays in step
+# At the end: Python decides what's next (Up next); in Repeat it plays again right here.
+_js("(() => { window._c.length = 0; const v = document.querySelector('#bd-layer video'); v.currentTime = 11.5; return true; })()")
+_wait(2500)
+assert ("backdrop:ended:" + Y) in _js("window._c"), (_js("window._c"), _js("""(() => { const v = document.querySelector('#bd-layer video');
+  return {n: document.querySelectorAll('#bd-layer video').length, t: v.currentTime, d: v.duration, p: v.paused, e: v.ended, rs: v.readyState, src: v.src}; })()"""))
+_js("backdrop.start(%s)" % json.dumps({**base, "streams": [direct], "end_mode": "repeat"}))
+_js("(() => { window._c.length = 0; const v = document.querySelector('#bd-layer video'); v.currentTime = 11.5; v.play(); return true; })()")
+_wait(2500)
+r = _js("(() => ({c: window._c.slice(), t: document.querySelector('#bd-layer video').currentTime}))()")
+assert not any(m.startswith("backdrop:ended:") for m in r["c"]) and r["t"] < 5, r
+# Watchdog: a direct video whose stream freezes is looked up again (no click needed).
+stalled = {**direct, "src": M + "/stall-direct.webm"}
+_js("backdrop.start(%s)" % json.dumps({**base, "streams": [stalled], "end_mode": "upnext", "rebuild": True}))
+_js("window._c.length = 0")
+t0 = _tm.monotonic()
+while _tm.monotonic() - t0 < 25 and ("backdrop:error:ytdirect:" + Y) not in (_js("window._c") or []):
+    _wait(1000)
+assert ("backdrop:error:ytdirect:" + Y) in _js("window._c"), (_js("window._c"), _js("""(() => { const v = document.querySelector('#bd-layer video');
+  return {n: document.querySelectorAll('#bd-layer video').length, t: v.currentTime, p: v.paused, rs: v.readyState, ns: v.networkState, src: v.src, err: v.error && v.error.message, hidden: document.hidden, auto: v.autoplay, buf: v.buffered.length && v.buffered.end(0)}; })()"""), _requests)
+print(f"watchdog: direct video stall caught after {_tm.monotonic() - t0:.0f} s")
+# ...and a converted stream that freezes reconnects to the converter (a fresh one starts).
+T = "https://www.twitch.tv/neutralchannel"
+conv = {"url": T, "title": "Live", "kind": "video", "src": M + "/stall-live.webm", "live": True, "start": 0}
+_requests.clear()
+_js("backdrop.start(%s)" % json.dumps({**base, "urls": [T], "url": T, "streams": [conv], "up_next": None, "rebuild": True,
+                                         "muted": [T]}))  # muted: this test page has no click that would allow sound
+_wait(1500)
+_js("document.querySelector('#bd-layer video').play().catch(() => {})")  # it played, then froze (like a Twitch ad break)
+t0 = _tm.monotonic()
+while _tm.monotonic() - t0 < 25 and sum(p.startswith("/stall-live.webm") for p in _requests) < 2:
+    _wait(1000)
+assert sum(p.startswith("/stall-live.webm") for p in _requests) >= 2, (_requests, _js("window._c"), _js("""(() => { const v = document.querySelector('#bd-layer video');
+  return {t: v.currentTime, p: v.paused, rs: v.readyState, err: v.error && v.error.message, buf: v.buffered.length && v.buffered.end(0)}; })()"""))
+assert any(p.startswith("/stall-live.webm?r=") for p in _requests), _requests
+print(f"watchdog: frozen converter reconnected after {_tm.monotonic() - t0:.0f} s")
+_ms.shutdown()
+_sh.rmtree(_media, ignore_errors=True)
 
 print("web ok")

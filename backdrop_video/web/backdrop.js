@@ -67,7 +67,7 @@ window.backdrop = (() => {
       root.classList.add("bd-on");
       root.classList.toggle("bd-side", !!cfg.side_by_side);
       root.style.setProperty("--bd-canvas", night() ? "#2c2c2c" : "#f5f5f5");
-      syncSlots(list, !wasOn);
+      syncSlots(list, !wasOn || !!cfg.rebuild);
       style(cfg.strength);
       setVolume(cfg.volume);
       readPlate();
@@ -88,10 +88,17 @@ window.backdrop = (() => {
   function sameSlot(slot, spec) {
     if (!slot || slot.url !== spec.url || slot.kind !== spec.kind) return false;
     const base = (src) => (src || "").split("?")[0];
+    if (slot.yt || spec.yt) return slot.src === spec.src;
     return !(slot.live || spec.live) || base(slot.src) === base(spec.src);
   }
 
   function unmountSlot(slot) {
+    if (slot.audio) {
+      slot.audio.pause();
+      slot.audio.removeAttribute("src");
+      slot.audio.load();
+      slot.audio = null;
+    }
     if (slot.media && slot.media.tagName === "VIDEO") {
       slot.media.removeAttribute("src");
       slot.media.load();
@@ -118,7 +125,33 @@ window.backdrop = (() => {
     if (spec.kind === "video") {
       media = document.createElement("video");
       const still = cfg.paused || slot.held;
-      Object.assign(media, { autoplay: !still, loop: !spec.live, playsInline: true });
+      // Never loop by itself: when a video ends, endOf() decides (Repeat, the queue, a playlist, YouTube's Up next).
+      Object.assign(media, { autoplay: !still, loop: false, playsInline: true });
+      if (spec.yt && spec.audio) {
+        // YouTube played directly: its picture and its sound are two files; the picture leads, the sound follows.
+        slot.yt = true;
+        slot.height = spec.height || 0;
+        media.muted = true;
+        const au = document.createElement("audio");
+        au.preload = "auto";
+        au.src = spec.audio;
+        slot.audio = au;
+        slot.follow = () => {
+          if (!slot.audio || !media.getAttribute("src")) return;
+          // A hidden Anki window may pause a silent video; the sound keeps going and the picture catches up later.
+          if (document.hidden) return;
+          if (Math.abs(au.currentTime - media.currentTime) > 0.3) au.currentTime = media.currentTime;
+          if (media.paused || media.ended || media.readyState < 3) { if (!au.paused) au.pause(); }
+          else if (au.paused) au.play().catch(() => {});
+        };
+        for (const ev of ["play", "playing", "pause", "waiting", "seeked", "ratechange"]) media.addEventListener(ev, slot.follow);
+        au.addEventListener("error", () => send("backdrop:error:ytdirect:" + slot.url));
+        slot.mountedAt = Date.now();
+        // A slow start never reaches "enough data" for autoplay: start as soon as there is something to show.
+        media.addEventListener("canplay", () => {
+          if (!cfg.paused && !slot.held && media.paused && !media.ended && media.getAttribute("src")) media.play().catch(() => {});
+        }, { once: true });
+      }
       // Anki's own converter allows copying frames, so the last one can be kept across screens (see pagehide).
       if (spec.live) media.crossOrigin = "anonymous";
       // A paused converted stream loads just long enough to show its frame, then lets the converter stop.
@@ -144,7 +177,7 @@ window.backdrop = (() => {
           }
         }
       };
-      media.addEventListener("resize", updateAspect);
+      media.addEventListener("resize", () => { updateAspect(); updateHint(); });
       media.addEventListener("loadedmetadata", () => {
         updateAspect();
         if (!slot.live) {
@@ -174,7 +207,8 @@ window.backdrop = (() => {
           updateSeek();
         }
       });
-      media.addEventListener("error", () => send((slot.live ? "backdrop:error:stream:" : "backdrop:error:video:") + slot.url));
+      media.addEventListener("error", () => send((slot.live ? "backdrop:error:stream:" : slot.yt ? "backdrop:error:ytdirect:" : "backdrop:error:video:") + slot.url));
+      if (!spec.live) media.addEventListener("ended", () => endOf(slot));
       // A finished normal video starts over (like loop); a live stream that ends is looked up again.
       // (A normal video whose connection dropped part-way picks up where it was.)
       if (slot.live) media.addEventListener("ended", () => {
@@ -187,7 +221,7 @@ window.backdrop = (() => {
         }
         slot.lastDropTime = undefined;
         if (slot.album) return albumStep(slot, 1);  // an album plays its next video (after the last: the first)
-        seekSlotTo(slot, 0);
+        endOf(slot);
       });
     } else {
       media = document.createElement("iframe");
@@ -328,7 +362,7 @@ window.backdrop = (() => {
       layer.setAttribute("aria-hidden", "true");  // keep screen readers on the card
       root.appendChild(layer);  // after <body>, so it sits above theme backgrounds but under all content
       timer = setInterval(report, 5000);
-      fpsTimer = setInterval(sampleVideoFps, 2000);
+      fpsTimer = setInterval(() => { sampleVideoFps(); watch(); }, 2000);
       if (typeof ResizeObserver === "function") {
         layerRO = new ResizeObserver(() => layoutSlots());
         layerRO.observe(layer);
@@ -485,7 +519,11 @@ window.backdrop = (() => {
     const base = slots.length > 1 ? Math.round(cfg.volume * slotLevel(slot.url) / 100) : cfg.volume;
     let v = isMuted(slot.url) || zoomPaused.has(slot.url) ? 0 : base;
     if (ducking.size) v = Math.round(v / 4);
-    if (slot.kind === "video") {
+    if (slot.kind === "video" && slot.audio) {
+      slot.media.muted = true;
+      slot.audio.muted = v === 0;
+      slot.audio.volume = v / 100;
+    } else if (slot.kind === "video") {
       slot.media.muted = v === 0;
       slot.media.volume = v / 100;
     } else if (slot.kind === "youtube") {
@@ -552,13 +590,14 @@ window.backdrop = (() => {
   function unload(s) {
     s.media.removeAttribute("src");
     s.media.load();
+    if (s.audio) s.audio.pause();
   }
 
   // A paused converted stream is unloaded, which stops its converter; its last frame stays on screen.
   function pauseSlot(s) {
     if (!s.media) return;
     if (s.live) { holdFrame(s); unload(s); }
-    else if (s.kind === "video") s.media.pause();
+    else if (s.kind === "video") { s.media.pause(); if (s.audio) s.audio.pause(); }
     else if (s.kind === "youtube") ytSend(s, { event: "command", func: "pauseVideo", args: [] });
     else if (s.kind === "page" && s.media.contentWindow) s.media.contentWindow.postMessage({ bdBridge: "pause" }, "*");
   }
@@ -767,16 +806,23 @@ window.backdrop = (() => {
         if (seekOpenSlots.has(slot.url)) update(true); else updateSeek();
       }
     }
+    if (typeof info.playerState === "number") slot.ytState = info.playerState;
+    // YouTube's player stops after about a minute inside Anki (ump.spsrejectfailure): play it directly instead.
+    if (info.videoData && /spsreject/i.test(info.videoData.errorCode || "") && !slot.stallSent) {
+      slot.stallSent = true;
+      send("backdrop:error:ytstall:" + slot.url);
+    }
     // Captions are a distraction behind a card; the player loads them when playback starts.
     if (info.playerState === 1 || info.playerState === 2) revealYT(slot);
     if (info.playerState === 1) {
       ytSend(slot, { event: "command", func: "unloadModule", args: ["captions"] });
       applySlotVolume(slot);
     }
-    if (info.playerState === 0 && !/[?&]list=/.test(slot.src)) {  // ended: start again (playlists loop themselves)
-      ytSend(slot, { event: "command", func: "seekTo", args: [0, true] });
-      ytSend(slot, { event: "command", func: "playVideo", args: [] });
+    if (info.playerState === 0 && !/[?&]list=/.test(slot.src) && !slot.endedSent) {  // ended (playlists go on themselves)
+      slot.endedSent = true;
+      endOf(slot);
     }
+    if (info.playerState === 1) slot.endedSent = false;
   });
 
   function report() {
@@ -849,7 +895,9 @@ window.backdrop = (() => {
     }
     if (qBadge) {
       const m = /(?:up to\s+)?\d+(?:[–-]\d+)?\s*fps|uncapped\s*fps/i.exec(note);
-      qBadge.textContent = m ? m[0] : "";
+      const v0 = slots[0] && slots[0].kind === "video" && slots[0].media;
+      const h = v0 && v0.videoWidth ? Math.min(v0.videoWidth, v0.videoHeight) : 0;  // short edge (vertical videos too)
+      qBadge.textContent = [h ? `Playing ${h}p` : "", m ? m[0] : ""].filter(Boolean).join(" · ");
     }
     if (hintEl) hintEl.textContent = note ? `Hold / 2× P to peek · ${note}` : "Hold / 2× P to peek";
   }
@@ -868,6 +916,7 @@ window.backdrop = (() => {
     volOn: '<path d="M11 5L6 9H2v6h4l5 4V5z M15.5 8.5a5 5 0 0 1 0 7 M18.5 5.5a9 9 0 0 1 0 13"/>',
     volOff: '<path d="M11 5L6 9H2v6h4l5 4V5z M22 9l-6 6 M16 9l6 6"/>',
     close: '<path d="M9 6l6 6-6 6"/>',
+    reset: '<path d="M4 12a8 8 0 1 0 2.4-5.7 M4 4v5h5"/>',
   };
   const svg = (name) => `<svg viewBox="0 0 24 24" aria-hidden="true">${ICON[name]}</svg>`;
 
@@ -945,6 +994,7 @@ window.backdrop = (() => {
         </div>
         <div class="bd-buttons">
           <button class="bd-icon" data-act="pause"></button>
+          <button class="bd-icon" data-act="reset"></button>
           <button class="bd-icon" data-act="picture"></button>
           <button class="bd-icon" data-act="break"></button>
           <button class="bd-icon" data-act="power"></button>
@@ -961,6 +1011,7 @@ window.backdrop = (() => {
               <button type="button" class="bd-sec-btn" data-act="browse" title="Find or add another video">+ Browse</button>
             </div>
             <div class="bd-slots"></div>
+            <div class="bd-upnext" hidden></div>
             <div class="bd-empty-play" hidden>
               <span>No video playing yet.</span>
               <button type="button" class="bd-primary-btn" data-act="browse">${svg("search")}<span>Browse Videos</span></button>
@@ -981,7 +1032,7 @@ window.backdrop = (() => {
             </div>
             <label class="bd-slider"><span class="bd-slider-head"><span>Volume</span><span class="bd-val" data-val="volume"></span></span><input type="range" min="0" max="100" data-key="volume"></label>
           </div>
-          <div class="bd-card bd-quality" title="Applies to live streams (Twitch, YouTube Live, etc.). Regular YouTube videos adjust automatically.">
+          <div class="bd-card bd-quality" title="Highest quality to play. A video never plays above its own quality. Live streams (Twitch) use more battery at higher settings.">
             <div class="bd-card-head"><span class="bd-label">Stream Quality</span><span class="bd-q-badge"></span></div>
             <div class="bd-pills" role="group" aria-label="Stream quality">
               <button type="button" class="bd-pill" data-quality="auto">Auto</button>
@@ -990,7 +1041,7 @@ window.backdrop = (() => {
               <button type="button" class="bd-pill" data-quality="720">720</button>
               <button type="button" class="bd-pill" data-quality="1080">1080</button>
               <button type="button" class="bd-pill" data-quality="1440">1440</button>
-              <button type="button" class="bd-pill" data-quality="2160">4K</button>
+              <button type="button" class="bd-pill" data-quality="2160" title="The video's own best quality (up to 4K). Never above what the video has">Max</button>
             </div>
             <div class="bd-sub-label" title="Lower uses less CPU and battery; the backdrop is blurred, so 24 or 30 usually looks the same.">Frame rate</div>
             <div class="bd-pills" role="group" aria-label="Frame rate">
@@ -1253,6 +1304,14 @@ window.backdrop = (() => {
         }
       }
       if (act === "pause") setPaused(!cfg.paused);
+      if (act === "reset") send("backdrop:reset");
+      if (act === "skip-next" && slots[0]) send("backdrop:skip:" + slots[0].url);
+      if (act === "shuffle" && cfg.up_next) {
+        cfg.up_next.shuffle = !cfg.up_next.shuffle;
+        set({ shuffle: cfg.up_next.shuffle });
+        update();
+      }
+      if (act === "menu-pick") return menuPick(el.dataset.pick);
       if (act === "picture") {
         cfg.picture = cfg.picture === false;
         root.classList.toggle("bd-nopic", !cfg.picture);
@@ -1275,8 +1334,10 @@ window.backdrop = (() => {
       const item = e.target.closest(".bd-item[data-url]");
       if (!item || !item.dataset.url) return;
       e.preventDefault();
-      send("backdrop:browse_url:" + item.dataset.url);
+      openMenu(item, e.clientX, e.clientY);
     });
+    document.addEventListener("mousedown", (e) => { if (menu && !menu.contains(e.target)) closeMenu(); }, true);
+    document.addEventListener("keydown", (e) => { if (menu && e.key === "Escape") closeMenu(); }, true);
     for (const range of panel.querySelectorAll("input[type=range]")) {
       const key = range.dataset.key;
       range.addEventListener("input", () => {
@@ -1350,6 +1411,171 @@ window.backdrop = (() => {
     });
     if (cfg.panel) send("backdrop:clip");
   }
+
+  // A small menu for a saved or Recent link (right-click): queue it, or open it in Browse.
+  let menu = null, menuItem = null;
+  function openMenu(item, x, y) {
+    closeMenu();
+    menuItem = { url: item.dataset.url, title: (item.title || "").split("\n")[0] };
+    menu = document.createElement("div");
+    menu.className = "bd-menu";
+    const opts = [["next", "Play next"], ["queue", "Add to queue"]];
+    if (cfg.queue_n > 0) opts.push(["clear", `Clear queue (${cfg.queue_n})`]);
+    opts.push(["browse", "Open in Browse"]);
+    for (const [k, label] of opts) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.dataset.act = "menu-pick";
+      b.dataset.pick = k;
+      b.textContent = label;
+      menu.appendChild(b);
+    }
+    panel.appendChild(menu);
+    const r = panel.getBoundingClientRect();
+    menu.style.left = Math.max(4, Math.min(x - r.left, r.width - menu.offsetWidth - 4)) + "px";
+    menu.style.top = Math.max(4, Math.min(y - r.top, r.height - menu.offsetHeight - 4)) + "px";
+  }
+  function closeMenu() {
+    if (menu) menu.remove();
+    menu = null;
+  }
+  function menuPick(k) {
+    const it = menuItem;
+    closeMenu();
+    if (!it) return;
+    if (k === "browse") return send("backdrop:browse_url:" + it.url);
+    if (k === "clear") return set({ queue_clear: true });
+    set({ queue_add: { url: it.url, title: it.title === it.url ? "" : it.title, front: k === "next" } });
+  }
+
+  // "Up next: <title> · ⤨ · Skip ›" under Now Playing (the first video): the queue first, then the playlist, then
+  // YouTube's own next video (Settings → When a video ends). Shuffle shows only while a playlist plays.
+  function renderUpNext() {
+    const box = panel.querySelector(".bd-upnext");
+    if (!box) return;
+    const info = cfg.on && slots.length && !replacing ? cfg.up_next : null;
+    box.hidden = !info;
+    box.textContent = "";
+    if (!info) return;
+    const lbl = document.createElement("span");
+    lbl.className = "bd-upnext-lbl";
+    const t = info.title || "";
+    lbl.textContent = (info.repeat ? "Repeats this video" : "Up next: " + (t || "…")) + (info.queued > 1 ? `  (+${info.queued - 1} queued)` : "");
+    lbl.title = info.repeat ? "Settings → When a video ends" : "Up next: " + (t || "looking it up…");
+    box.appendChild(lbl);
+    if (info.shuffle === true || info.shuffle === false) {
+      const sh = document.createElement("button");
+      sh.type = "button";
+      sh.className = "bd-slot-btn bd-shuffle" + (info.shuffle ? " bd-active" : "");
+      sh.dataset.act = "shuffle";
+      sh.textContent = "⤨";
+      sh.title = info.shuffle ? "Shuffle is on (a new order each time). Click for the playlist's order" : "Shuffle this playlist";
+      sh.setAttribute("aria-label", sh.title);
+      sh.setAttribute("aria-pressed", info.shuffle ? "true" : "false");
+      box.appendChild(sh);
+    }
+    const sk = document.createElement("button");
+    sk.type = "button";
+    sk.className = "bd-slot-btn bd-skip-next";
+    sk.dataset.act = "skip-next";
+    sk.textContent = "Skip ›";
+    sk.title = "Play what's up next now";
+    box.appendChild(sk);
+  }
+
+  // A video reached its end: Repeat plays it again here; anything else is Python's choice (queue, playlist, Up next).
+  function endOf(s) {
+    if (!s || !cfg) return;
+    if (cfg.end_mode === "repeat" && !(cfg.queue_n > 0)) return repeat(s.url);
+    send("backdrop:ended:" + s.url);
+  }
+  function repeat(url) {
+    const s = slots.find((x) => x.url === url);
+    if (!s || !s.media) return;
+    if (s.kind === "youtube") {
+      ytSend(s, { event: "command", func: "seekTo", args: [0, true] });
+      ytSend(s, { event: "command", func: "playVideo", args: [] });
+    } else if (s.live && s.vod) restartAt(s, 0);
+    else if (s.kind === "video" && !s.live) {
+      s.media.currentTime = 0;
+      s.media.play().catch(() => {});
+    }
+  }
+
+  // Watchdog: a video whose clock stops while it should be playing gets fixed without a click.
+  // YouTube's own player -> played directly; direct YouTube -> fresh files; a converted stream -> reconnect
+  // (a new converter; Twitch ad breaks freeze the old one), then a fresh lookup if that keeps failing.
+  const STALL_MS = 8000;
+  function watch() {
+    if (!cfg || !cfg.on) return;
+    const now = Date.now();
+    for (const s of slots) {
+      if (s.follow) s.follow();
+      let t = 0, playing = false;
+      if (cfg.paused || s.held || s.priming || zoomPaused.has(s.url) || s.kind === "page" || !s.media) {
+        s.stuckSince = 0;
+        continue;
+      }
+      if (s.kind === "video") {
+        const m = s.media;
+        if (!m.getAttribute("src")) { s.stuckSince = 0; continue; }
+        t = m.currentTime;
+        playing = !m.paused && !m.ended;
+        if (!s.started) {
+          if (m.readyState >= 3 && t > 0) s.started = true;
+          else if (s.yt && s.mountedAt && now - s.mountedAt > 20000) { s.mountedAt = 0; recover(s); continue; }  // never started
+          else continue;  // still starting (a converter needs a few seconds)
+        }
+      } else if (s.kind === "youtube") {
+        if (!/^https:/.test(s.src || "")) continue;  // waiting for a lookup
+        t = s.time || 0;
+        playing = s.ytState === 1 || s.ytState === 3 || (s.started && s.ytState === -1);
+        if (!s.started) {
+          if (s.ytState === 1) s.started = true;
+          else continue;
+        }
+      }
+      if (!playing || s.lastT === undefined || Math.abs(t - s.lastT) > 0.05) {
+        s.lastT = t;
+        s.stuckSince = 0;
+        continue;
+      }
+      if (!s.stuckSince) { s.stuckSince = now; continue; }
+      if (now - s.stuckSince < STALL_MS) continue;
+      s.stuckSince = 0;
+      s.started = false;
+      s.lastT = undefined;
+      recover(s);
+    }
+  }
+  function recover(s) {
+    s.recoveries = (s.recoveries || []).filter((at) => Date.now() - at < 120000);
+    s.recoveries.push(Date.now());
+    if (s.kind === "youtube") return send("backdrop:error:ytstall:" + s.url);
+    if (s.yt) return send("backdrop:error:ytdirect:" + s.url);
+    if (s.live) {
+      if (s.recoveries.length > 2) return send("backdrop:error:stream:" + s.url);  // reconnecting didn't help
+      if (s.vod) return restartAt(s, s.time || 0);
+      holdFrame(s);
+      s.media.src = s.baseSrc + "?r=" + Date.now();  // the local server starts a fresh converter
+      s.media.play().catch(() => {});
+      releaseFrame(s);
+      return;
+    }
+    const at = s.media.currentTime;
+    s.media.load();
+    s.media.currentTime = at;
+    s.media.play().catch(() => {});
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    for (const s of slots) {  // back on screen: the picture catches up with the sound
+      if (s.audio && s.media && !s.audio.paused && Math.abs(s.audio.currentTime - s.media.currentTime) > 0.3) {
+        s.media.currentTime = s.audio.currentTime;
+        s.media.play().catch(() => {});
+      }
+    }
+  });
 
   function saveToFolderLocal(folderName, url, title) {
     cfg.folders = cfg.folders || [];
@@ -1675,6 +1901,7 @@ window.backdrop = (() => {
     }
     nowEl.classList.toggle("bd-live", !!(cfg.on && !cfg.paused));
     button("pause", cfg.paused ? "play" : "pause", cfg.paused ? "Play" : "Pause", cfg.paused ? "Play" : "Pause", !cfg.on);
+    button("reset", "reset", "Reset", "Reset: reload every video where it is (if something looks stuck)", !cfg.on);
     button("picture", cfg.picture === false ? "eyeOff" : "eye", cfg.picture === false ? "Show" : "Hide", cfg.picture === false ? "Show picture" : "Hide picture (keep sound)", !cfg.on);
     const onBreak = !!(cfg.break_info && cfg.break_info.active);
     button("break", "coffee", "Break", onBreak ? "Exit break zone" : "Break zone (pauses timers, watch clearly)", !onBreak && !cfg.on && !cfg.url);
@@ -1979,6 +2206,7 @@ window.backdrop = (() => {
         }
       }
     }
+    renderUpNext();
     updateSeek();
     const activeSet = new Set(slots.map((s) => s.url));
     renderSavePop(force);
@@ -2526,5 +2754,5 @@ window.backdrop = (() => {
     new MutationObserver(schedulePlate).observe(root, { attributes: true, attributeFilter: ["data-rf-theme"] });
   }
 
-  return { start, style, setVolume, duck, offer, peek, peekKey, liveStatus, closePanel, updateBreak, togglePanel: () => panel && panel.querySelector(".bd-tab").click() };
+  return { start, style, setVolume, duck, offer, peek, peekKey, liveStatus, closePanel, updateBreak, repeat, togglePanel: () => panel && panel.querySelector(".bd-tab").click() };
 })();
