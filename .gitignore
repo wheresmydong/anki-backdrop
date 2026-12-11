@@ -9,3 +9,4 @@ __pycache__/
 *.pyo
 .DS_Store
 meta.json
+HANDOFF-windows-test.md

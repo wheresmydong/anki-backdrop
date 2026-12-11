@@ -93,6 +93,7 @@ window.backdrop = (() => {
   }
 
   function unmountSlot(slot) {
+    if (slot.aTimer) clearInterval(slot.aTimer);
     if (slot.audio) {
       slot.audio.pause();
       slot.audio.removeAttribute("src");
@@ -136,14 +137,41 @@ window.backdrop = (() => {
         au.preload = "auto";
         au.src = spec.audio;
         slot.audio = au;
+        // Converted sound (a website's AAC) can't seek: it restarts at a time, so its clock is aOff + currentTime.
+        slot.aconv = !!spec.aconv;
+        slot.aBase = (spec.audio || "").split("?")[0];
+        slot.aOff = slot.aconv ? Math.floor(spec.start || 0) : 0;
         slot.follow = () => {
           if (!slot.audio || !media.getAttribute("src")) return;
           // A hidden Anki window may pause a silent video; the sound keeps going and the picture catches up later.
           if (document.hidden) return;
+          if (slot.aconv) {
+            // Converted sound leads, the picture follows (the sound starts a moment late after every restart).
+            if (media.paused || media.ended) { if (!au.paused) au.pause(); return; }
+            if (slot.aRestart || media.seeking) return;
+            if (au.paused) { au.play().catch(() => {}); return; }
+            const at = slot.aOff + au.currentTime;
+            if (Math.abs(at - media.currentTime) > 0.25) { slot.aSync = true; media.currentTime = at; }
+            return;
+          }
           if (Math.abs(au.currentTime - media.currentTime) > 0.3) au.currentTime = media.currentTime;
           if (media.paused || media.ended || media.readyState < 3) { if (!au.paused) au.pause(); }
           else if (au.paused) au.play().catch(() => {});
         };
+        if (slot.aconv) {
+          // Seeking the picture (the seek bar, -10s/+10s) restarts the sound there at once; follow waits meanwhile
+          // (it would otherwise pull the picture back to the old sound). Our own catch-up moves (aSync) don't count.
+          media.addEventListener("seeking", () => {
+            if (slot.aSync) { slot.aSync = false; return; }
+            if (!slot.audio || Math.abs(slot.aOff + au.currentTime - media.currentTime) < 1.5) return;
+            slot.aRestart = true;
+            slot.aOff = Math.floor(media.currentTime);
+            au.src = slot.aBase + "?start=" + slot.aOff;
+            if (!media.paused) au.play().catch(() => {});
+          });
+          au.addEventListener("playing", () => { slot.aRestart = false; slot.follow(); });
+          slot.aTimer = setInterval(() => { if (slot.audio && !media.paused) slot.follow(); }, 2000);
+        }
         for (const ev of ["play", "playing", "pause", "waiting", "seeked", "ratechange"]) media.addEventListener(ev, slot.follow);
         au.addEventListener("error", () => send("backdrop:error:ytdirect:" + slot.url));
         slot.mountedAt = Date.now();
@@ -1328,6 +1356,7 @@ window.backdrop = (() => {
         send("backdrop:break:" + (nextBreak ? "1" : "0"));
       }
       if (act === "browse") send("backdrop:browse");
+      if (act === "yt-signin") send("backdrop:yt_signin");
       if (act === "offer") set({ url: el.dataset.link });
     });
     panel.addEventListener("contextmenu", (e) => {
@@ -1463,6 +1492,16 @@ window.backdrop = (() => {
     lbl.textContent = (info.repeat ? "Repeats this video" : "Up next: " + (t || "…")) + (info.queued > 1 ? `  (+${info.queued - 1} queued)` : "");
     lbl.title = info.repeat ? "Settings → When a video ends" : "Up next: " + (t || "looking it up…");
     box.appendChild(lbl);
+    if (info.signed_out) {
+      // Quiet: a faint word, no pop-up. YouTube picks a different Up next for you when you're signed in.
+      const so = document.createElement("button");
+      so.type = "button";
+      so.className = "bd-upnext-signin";
+      so.dataset.act = "yt-signin";
+      so.textContent = "(signed out)";
+      so.title = "This is YouTube's pick for everyone. Click to sign in to YouTube once, so its suggestions are picked for you.";
+      box.appendChild(so);
+    }
     if (info.shuffle === true || info.shuffle === false) {
       const sh = document.createElement("button");
       sh.type = "button";
@@ -1570,8 +1609,8 @@ window.backdrop = (() => {
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) return;
     for (const s of slots) {  // back on screen: the picture catches up with the sound
-      if (s.audio && s.media && !s.audio.paused && Math.abs(s.audio.currentTime - s.media.currentTime) > 0.3) {
-        s.media.currentTime = s.audio.currentTime;
+      if (s.audio && s.media && !s.audio.paused && Math.abs((s.aOff || 0) + s.audio.currentTime - s.media.currentTime) > 0.3) {
+        s.media.currentTime = (s.aOff || 0) + s.audio.currentTime;
         s.media.play().catch(() => {});
       }
     }

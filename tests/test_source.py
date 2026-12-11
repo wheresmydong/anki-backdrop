@@ -652,6 +652,7 @@ ns["go_live"] = orig_gl
 yt = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 ns["os"].path.exists = lambda p: True  # helper downloaded
 store.update(convert_links=[yt], urls=[yt], url=yt)
+ns["_yt_embed"].add(yt)  # direct files failed for it (else Backdrop plays YouTube's files directly first)
 spec = ns["_stream_spec"](yt, 0, False)
 assert spec["src"] == "about:blank" and spec.get("convert"), spec
 conv.clear()
@@ -660,6 +661,7 @@ ns["try_live"](ns["state"](True))
 assert conv == [(yt, True)], conv
 ns["remember_convert"](yt, False)
 assert ns["convert_links"]() == [] and not ns["_stream_spec"](yt, 0, False).get("convert")
+ns["_yt_embed"].discard(yt)
 store["convert_links"] = "junk"
 assert ns["convert_links"]() == []
 ns["os"].path.exists = os_path_exists
@@ -861,7 +863,8 @@ try:
         looked.append((link, q, n, shuffle)), live._ytd.__setitem__(link, {
             "video": "https://v.googlevideo.com/videoplayback?itag=248", "audio": "https://v.googlevideo.com/videoplayback?itag=251",
             "height": 1080, "duration": 600.0, "vid": "jfKfPfyJRdk", "title": "A video", "at": 0}), "A video")[-1]
-    live.yt_up_next = lambda link: ("NEXTvid0001", "Next one")
+    _real_up_next = live.yt_up_next
+    live.yt_up_next = lambda link, creator=True: ("NEXTvid0001", "Next one")
     ns["try_live"](ns["state"](True))
     assert looked and looked[0][0] == Y, looked
     spec = ns["state"](True)["streams"][0]
@@ -983,9 +986,90 @@ try:
     live.urllib.request.urlopen = lambda req, timeout=0: _Resp(
         '{"title": "From oEmbed"}' if "oembed" in getattr(req, "full_url", str(req)) else _bare)
     assert live._watch_page_next("CURRENTVID1", set()) == ("AUTOAUTO001", "From oEmbed")
+    # The creator's end-screen videos come first (channel and playlist cards skipped, recently played ones too);
+    # "YouTube's Up next" mode, or a video without cards, uses the autoplay pick.
+    _cards = ('<script>var ytInitialPlayerResponse = ' + _json.dumps({"endscreen": {"endscreenRenderer": {"elements": [
+        {"endscreenElementRenderer": {"style": "CHANNEL", "title": {"simpleText": "A channel"}}},
+        {"endscreenElementRenderer": {"style": "PLAYLIST", "endpoint": {"watchEndpoint": {"videoId": "PLAYLIST001"}}}},
+        {"endscreenElementRenderer": {"style": "VIDEO", "endpoint": {"watchEndpoint": {"videoId": "CREATOR0001"}},
+                                      "title": {"runs": [{"text": "Calm "}, {"text": "one"}]}}},
+        {"endscreenElementRenderer": {"style": "VIDEO", "endpoint": {"watchEndpoint": {"videoId": "CREATOR0002"}},
+                                      "title": {"simpleText": "Calm two"}}}]}}}) + ';var x = 1;</script>' + _page)
+    live.urllib.request.urlopen = lambda req, timeout=0: _Resp(_cards)
+    assert live._watch_page_next("CURRENTVID1", set()) == ("CREATOR0001", "Calm one", True)
+    assert live._watch_page_next("CURRENTVID1", {"CREATOR0001"}) == ("CREATOR0002", "Calm two", True)
+    assert live._watch_page_next("CURRENTVID1", {"CREATOR0001", "CREATOR0002"}) == ("AUTOAUTO001", "Auto pick")
+    assert live._watch_page_next("CURRENTVID1", set(), creator=False) == ("AUTOAUTO001", "Auto pick")
+    live._up_next.clear()
+    _L = "https://www.youtube.com/watch?v=CURRENTVID1"
+    assert _real_up_next(_L) == ("CREATOR0001", "Calm one") and live.up_next_by_creator(_L)
+    assert _real_up_next(_L, False) == ("AUTOAUTO001", "Auto pick") and not live.up_next_by_creator(_L, False)
+    assert live.cached_up_next(_L) == ("CREATOR0001", "Calm one") and live.cached_up_next(_L, False)[0] == "AUTOAUTO001"
+    live._up_next.clear()
 finally:
     live.urllib.request.urlopen = _orig_open
 
+# Bilibili: the English site's /en/ links and tracking are cleaned for yt-dlp; the site goes to the converter.
+assert live.bilibili_link("https://www.bilibili.com/en/video/BV16WfxYbE81/?spm_id_from=333.337.search-card.all.click") == "https://www.bilibili.com/video/BV16WfxYbE81/"
+assert live.bilibili_link("https://www.bilibili.com/video/BV1aB2cD3eF4/?p=3&vd_source=abc") == "https://www.bilibili.com/video/BV1aB2cD3eF4/?p=3"
+assert live.bilibili_link("https://b23.tv/abcd") == "https://b23.tv/abcd"
+assert live.bilibili_link("https://www.bilibili.com/list/watchlater?bvid=BV16WfxYbE81&oid=1") == "https://www.bilibili.com/video/BV16WfxYbE81/"
+assert live.bilibili_link("https://m.bilibili.com/video/BV16WfxYbE81") == "https://www.bilibili.com/video/BV16WfxYbE81/"
+assert live.bilibili_link("https://www.bilibili.com/video/av113869213146673") == "https://www.bilibili.com/video/av113869213146673"
+assert live.bilibili_link("https://www.youtube.com/watch?v=aaaaaaaaaaa") == "https://www.youtube.com/watch?v=aaaaaaaaaaa"
+assert live.is_bilibili("live.bilibili.com/123") and not live.is_bilibili("notbilibili.com")
+for _u in ("https://www.bilibili.com/en/video/BV16WfxYbE81/", "https://b23.tv/x", "https://live.bilibili.com/1"):
+    assert ns["STREAM_SITES"].search(ns["urlparse"](source(_u, 0)["src"]).hostname), _u
+# YouTube login: changing who is signed in forgets Up next picks made for someone else.
+live._up_next[("vid00000000", True)] = ("next0000000", "t")
+live.set_youtube_login("LOGIN_INFO=x; SAPISID=y", True)
+assert live.youtube_signed_in() and not live._up_next and live._yt_cookie.startswith("LOGIN_INFO")
+live.set_youtube_login("PREF=x", False)
+assert not live.youtube_signed_in() and live._yt_cookie == ""
+# Direct play: a website's AV1 file plays in Anki through the local relay, which asks for 2 MB slices (some file
+# servers refuse open-ended requests) and still answers the browser's open-ended or bounded requests correctly.
+import http.server as _hs, threading as _th2, urllib.request as _ur2
+_blob = bytes(range(256)) * 20000  # 5.12 MB
+class _Picky(_hs.BaseHTTPRequestHandler):
+    def do_GET(self):
+        m = re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers.get("Range") or "")
+        if not m or self.headers.get("Referer") != "https://site.example/":
+            return self.send_error(403)
+        a, b = int(m.group(1)), min(int(m.group(2)), len(_blob) - 1)
+        self.send_response(206); self.send_header("Content-Range", f"bytes {a}-{b}/{len(_blob)}")
+        self.send_header("Content-Length", str(b - a + 1)); self.send_header("Content-Type", "video/mp4"); self.end_headers()
+        self.wfile.write(_blob[a:b + 1])
+    def log_message(self, *a): pass
+import re
+_ps = _hs.ThreadingHTTPServer(("127.0.0.1", 0), _Picky); _th2.Thread(target=_ps.serve_forever, daemon=True).start()
+live._relays["rtest"] = (f"http://127.0.0.1:{_ps.server_port}/f.mp4", {"Referer": "https://site.example/", "Accept": "x"})
+_rb = f"http://127.0.0.1:{live._server_port()}/{live._token}/relay/rtest"
+_r = _ur2.urlopen(_ur2.Request(_rb, headers={"Range": "bytes=0-"}), timeout=10)
+assert _r.status == 206 and _r.headers["Content-Range"] == f"bytes 0-{len(_blob) - 1}/{len(_blob)}" and _r.read() == _blob
+_r = _ur2.urlopen(_ur2.Request(_rb, headers={"Range": "bytes=3000000-3000009"}), timeout=10)
+assert _r.status == 206 and _r.read() == _blob[3000000:3000010]
+_r = _ur2.urlopen(_rb, timeout=10)
+assert _r.status == 200 and int(_r.headers["Content-Length"]) == len(_blob) and _r.read() == _blob
+try:
+    _ur2.urlopen(f"http://127.0.0.1:{live._server_port()}/{live._token}/relay/nope", timeout=10); raise AssertionError
+except Exception as e:
+    assert "404" in str(e), e
+_ps.shutdown()
+# ...and Backdrop plays it as picture + (converted) sound; a failure forgets it, and twice gives up on direct play.
+D = "https://www.bilibili.com/video/BV16WfxYbE81/"
+live._dd[D] = {"video": "http://127.0.0.1:1/t/relay/x", "audio": "http://127.0.0.1:1/t/audio/y.webm", "aconv": True,
+               "height": 720, "duration": 700.0}
+_sp = ns["_stream_spec"](D, 42, False)
+assert _sp["kind"] == "video" and _sp["yt"] and _sp["aconv"] and _sp["audio"].endswith("y.webm?start=42") and _sp["start"] == 42, _sp
+live.direct_forget(D); assert not live.direct(D) and D not in live._no_direct
+live._dd[D] = {"video": "v", "audio": "", "aconv": False, "height": 0, "duration": 0.0}
+assert not ns["_stream_spec"](D, 0, False).get("yt")  # no sound track: a plain video
+live.direct_forget(D, give_up=True); assert D in live._no_direct
+try:
+    live.direct_find("x", D); raise AssertionError
+except RuntimeError as e:
+    assert str(e) == "no-direct"
+live._no_direct.discard(D)
 # A converter that freezes (Twitch ad break) is ended after STALL_SECONDS, so it never lingers.
 live.STALL_SECONDS = 2
 live._streams["stall"] = ("https://example.com/v", None, {}, "auto", 0)

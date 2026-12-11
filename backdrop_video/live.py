@@ -120,7 +120,27 @@ YT_MULTI_HEIGHT = 720  # Auto with 2+ videos
 _ytd = {}  # page link -> {"video", "audio", "height", "duration", "vid", "title", "at"}
 _yt_lists = {}  # page link -> {"ids", "titles", "order", "pos", "radio", "shuffle"} for YouTube playlists and Mixes
 _yt_history = {}  # page link -> recently played video ids, so Up next doesn't bounce between two videos
-_up_next = {}  # video id -> (next video id, title)
+_up_next = {}  # (video id, creator first?) -> (next video id, title)
+_from_creator = set()  # _up_next keys whose pick is one of the creator's end-screen videos (sign-in doesn't matter)
+_dd = {}  # page link -> {"video", "audio", "aconv", "height", "duration"}: a website's video Anki plays itself
+_relays = {}  # relay id -> (file url, http headers): passed through the local server (sites that check headers)
+_auds = {}  # audio id -> (file url, http headers): sound only, converted to Opus (Anki's browser has no AAC)
+_no_direct = set()  # links whose direct files failed: the full converter plays them
+_yt_cookie = ""  # your YouTube login from Backdrop's Browse window ("Stay signed in"), sent only to youtube.com
+_yt_signed_in = False
+
+
+def set_youtube_login(cookie_header: str, signed_in: bool) -> None:
+    """Use this YouTube login (a Cookie header) when reading Up next, so YouTube's suggestions are picked for you."""
+    global _yt_cookie, _yt_signed_in
+    with _lock:
+        if bool(signed_in) != _yt_signed_in:
+            _up_next.clear()  # picked for someone else: look again
+        _yt_cookie, _yt_signed_in = cookie_header if signed_in else "", bool(signed_in)
+
+
+def youtube_signed_in() -> bool:
+    return _yt_signed_in
 
 
 def is_youtube(link: str) -> bool:
@@ -300,14 +320,41 @@ def yt_set_shuffle(link: str, on: bool) -> bool:
     return True
 
 
-def _watch_page_next(vid: str, skip: set) -> tuple:
-    """YouTube's own "Up next" for a video, read from its watch page (the autoplay pick, else the first related
-    video not played lately). Returns (video id, title) or ("", "")."""
+def _end_screen(html: str) -> list:
+    """The video cards the creator put at the end of their video, in order: [(video id, title)]."""
+    import json
+    m = re.search(r"var ytInitialPlayerResponse = (\{.*?\});(?:var |</script>)", html, re.S)
+    try:
+        pr = json.loads(m.group(1)) if m else {}
+    except ValueError:
+        return []
+    out = []
+    for e in ((pr.get("endscreen") or {}).get("endscreenRenderer") or {}).get("elements") or []:
+        r = (e or {}).get("endscreenElementRenderer") or {}
+        v = ((r.get("endpoint") or {}).get("watchEndpoint") or {}).get("videoId")
+        if r.get("style") != "VIDEO" or not isinstance(v, str) or not re.fullmatch(r"[\w-]{11}", v):
+            continue  # playlists, channels, links: not a video to play
+        t = r.get("title") or {}
+        title = t.get("simpleText") or "".join(str(x.get("text", "")) for x in t.get("runs") or [] if isinstance(x, dict))
+        out.append((v, str(title)[:200]))
+    return out
+
+
+def _watch_page_next(vid: str, skip: set, creator: bool = True) -> tuple:
+    """What plays after a video, read from its watch page. creator: the first of the creator's own end-screen
+    videos not played lately (fixed choices that keep the mood), else YouTube's autoplay pick (personal, and it
+    can change between page loads), else the first related video not played lately. Returns (id, title) or ("", "")."""
+    with _lock:
+        cookie = _yt_cookie or "CONSENT=YES+1"  # signed in: your own Up next, as in your browser
     req = urllib.request.Request(f"https://www.youtube.com/watch?v={vid}",
                                  headers={"User-Agent": BROWSER_UA, "Accept-Language": "en-US,en;q=0.9",
-                                          "Cookie": "CONSENT=YES+1"})
+                                          "Cookie": cookie})
     with urllib.request.urlopen(req, timeout=15) as r:
         html = r.read().decode("utf-8", "replace")
+    if creator:
+        for v, title in _end_screen(html):
+            if v != vid and v not in skip:
+                return v, title or _yt_title(v), True
     m = re.search(r"var ytInitialData = (\{.*?\});</script>", html, re.S)
     if not m:
         return "", ""
@@ -364,29 +411,38 @@ def _yt_title(vid: str) -> str:
         return ""
 
 
-def yt_up_next(link: str) -> tuple:
-    """(video id, title) YouTube would play after this link's current video; cached per video. Slow: network."""
+def yt_up_next(link: str, creator: bool = True) -> tuple:
+    """(video id, title) to play after this link's current video (see _watch_page_next); cached per video.
+    Slow: network."""
     with _lock:
         d = _ytd.get(link)
         vid = d["vid"] if d else youtube_id(link)
-        hit = _up_next.get(vid)
+        hit = _up_next.get((vid, creator))
         skip = set(_yt_history.get(link, []))
     if not vid:
         return "", ""
     if hit and hit[0] not in skip:
         return hit
-    got = _watch_page_next(vid, skip)
+    got = _watch_page_next(vid, skip, creator)
     if got[0]:
         with _lock:
-            _up_next[vid] = got
-    return got
+            _up_next[(vid, creator)] = got[:2]
+            (_from_creator.add if len(got) > 2 and got[2] else _from_creator.discard)((vid, creator))
+    return got[:2]
 
 
-def cached_up_next(link: str) -> tuple:
+def up_next_by_creator(link: str, creator: bool = True) -> bool:
     with _lock:
         d = _ytd.get(link)
         vid = d["vid"] if d else youtube_id(link)
-        return _up_next.get(vid, ("", ""))
+        return (vid, creator) in _from_creator
+
+
+def cached_up_next(link: str, creator: bool = True) -> tuple:
+    with _lock:
+        d = _ytd.get(link)
+        vid = d["vid"] if d else youtube_id(link)
+        return _up_next.get((vid, creator), ("", ""))
 
 
 def _ensure_mpv(quality: str = "auto") -> str:
@@ -583,12 +639,115 @@ def _is_flat_playlist(info: dict) -> bool:
     return False
 
 
+PLAYABLE_VIDEO = r"^(av01|vp0?9|vp8)"  # what Anki's browser decodes itself (checked: AV1 in MP4, VP9/VP8 in WebM)
+PLAYABLE_AUDIO = ("opus", "vorbis")
+RELAY_SLICE = 2 * 1024 * 1024
+
+
+def direct_find(folder: str, link: str, quality: str = "auto", stream_count: int = 1) -> str:
+    """Any website's normal video (not a live stream) whose picture Anki's browser plays itself (AV1, VP9): play the
+    file directly, nearly free, instead of converting it (a full processor core at 1080p). Only sound that Anki can't
+    play (AAC) is converted, which is cheap. Raises when there is no such file; the full converter then plays it.
+    Returns the title. Slow: network."""
+    if link in _no_direct:
+        raise RuntimeError("no-direct")
+    yt_dlp = _import_yt_dlp(folder)
+    h = QUALITY_HEIGHT.get(str(quality), 360 if stream_count >= 2 else 720)
+    p = "[protocol~='^https?$']"  # one plain file (seekable), not HLS/DASH pieces
+    v = f"[height<=?{h}][vcodec~='{PLAYABLE_VIDEO}']{p}"
+    fmt = f"bv*{v}+ba[acodec=opus]{p}/bv*{v}+ba{p}/b{v}"
+    log = _Silent()
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "format": fmt, "logger": log, "socket_timeout": 20}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(bilibili_link(link), download=False)
+    if not isinstance(info, dict) or info.get("entries") is not None:
+        raise RuntimeError("no-direct")  # nothing playable, or an album (the converter handles albums)
+    if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
+        raise RuntimeError("live")
+    parts = [f for f in (info.get("requested_formats") or [info]) if isinstance(f, dict)]
+    vf = parts[0]
+    af = parts[1] if len(parts) > 1 else (vf if (vf.get("acodec") or "none") != "none" else None)
+    vurl, aurl = vf.get("url"), af.get("url") if af else None
+    if not isinstance(vurl, str) or not WEB_LINK.match(vurl) or (aurl is not None and not (isinstance(aurl, str) and WEB_LINK.match(aurl))):
+        raise RuntimeError("no-direct")
+    vhead = dict(vf.get("http_headers") or info.get("http_headers") or {})
+    ahead = dict((af or {}).get("http_headers") or vhead)
+    aconv = bool(aurl) and not str(af.get("acodec") or "").lower().startswith(PLAYABLE_AUDIO)
+    rid, aid = secrets.token_hex(6), secrets.token_hex(6)
+    port = _server_port()
+    base = f"http://127.0.0.1:{port}/{_token}"
+    with _lock:
+        _relays[rid] = (vurl, vhead)
+        if aurl:
+            _relays[aid] = (aurl, ahead)
+            if aconv:  # mpv reads the sound through the relay too (same slices, same headers)
+                _auds[aid] = (f"{base}/relay/{aid}", {})
+    dur = info.get("duration")
+    with _lock:
+        old = _dd.pop(link, None)
+        _dd[link] = {"video": f"{base}/relay/{rid}",
+                     "audio": (f"{base}/audio/{aid}.webm" if aconv else f"{base}/relay/{aid}") if aurl else "",
+                     "aconv": aconv, "height": vf.get("height") or 0,
+                     "duration": float(dur) if isinstance(dur, (int, float)) and dur > 0 else 0.0}
+        _drop_files(old)
+    return info.get("title") or ""
+
+
+def _drop_files(entry) -> None:
+    for u in ((entry or {}).get("video"), (entry or {}).get("audio")):
+        if u:
+            key = u.rsplit("/", 1)[-1].split(".")[0]
+            _relays.pop(key, None)
+            _auds.pop(key, None)
+
+
+def direct(link: str) -> dict:
+    with _lock:
+        d = _dd.get(link)
+    return dict(d) if d else {}
+
+
+def direct_forget(link: str, give_up: bool = False) -> None:
+    """Its files expired or failed. give_up: they failed twice in a row, so the full converter plays it from now on."""
+    with _lock:
+        _drop_files(_dd.pop(link, None))
+        if give_up:
+            _no_direct.add(link)
+
+
+def is_bilibili(link: str) -> bool:
+    host = (urlparse(link if "://" in (link or "") else f"https://{link}").hostname or "").lower()
+    return host == "b23.tv" or host == "bilibili.com" or host.endswith(".bilibili.com")
+
+
+def bilibili_link(link: str) -> str:
+    """The plain video link yt-dlp's Bilibili reader knows, rebuilt from the video's BV id wherever it sits:
+    the English site (/en/video/…), watch-later and list pages (?bvid=…), the phone site, tracking bits. The part
+    number (?p=2) is kept. Links without a BV id (av numbers, b23.tv, live rooms) and other sites come back unchanged."""
+    if not is_bilibili(link) or "://" not in link:
+        return link
+    u = urlparse(link)
+    if u.hostname and u.hostname.lower() == "b23.tv":
+        return link
+    m = re.search(r"\b(BV[0-9A-Za-z]{10})\b", u.path + "?" + u.query)
+    if not m or (u.hostname or "").lower().startswith("live."):
+        return link
+    part = parse_qs(u.query).get("p", [""])[0]
+    return f"https://www.bilibili.com/video/{m.group(1)}/" + (f"?p={part}" if part.isdigit() else "")
+
+
 def _extract_single_info(folder: str, url: str, q: str, flat_playlist: bool = False) -> dict:
     """Run yt-dlp extraction for a URL (optionally keeping multi-entry websites flat)."""
     yt_dlp = _import_yt_dlp(folder)
 
-    h = QUALITY_HEIGHT.get(q, 480)
-    fmt = f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+    if is_bilibili(url):
+        # Auto: 720p (Bilibili's files are small). H.264 first: Macs decode it in hardware, AV1 only on newer chips.
+        h = QUALITY_HEIGHT.get(q, 720)
+        fmt = (f"bestvideo[height<={h}][vcodec^=avc1]+bestaudio/bestvideo[height<={h}]+bestaudio/"
+               f"best[height<={h}]/best")
+    else:
+        h = QUALITY_HEIGHT.get(q, 480)
+        fmt = f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
     log = _Silent()
     opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "format": fmt, "logger": log}
     if flat_playlist:
@@ -670,7 +829,7 @@ def find(folder: str, link: str, quality: str = "auto", stream_count: int = 1, c
         if len(flat_urls) > 1:
             return _start_lazy_playlist(folder, link, flat_urls, flat_ids, vid_id, flat_info, q, fps_cap, explicit_fps)
 
-    info = _extract_single_info(folder, link, q, flat_playlist=not bool(pl_id))
+    info = _extract_single_info(folder, bilibili_link(link), q, flat_playlist=not bool(pl_id))
     if _is_flat_playlist(info):
         flat_urls, flat_ids = _collect_flat_entries(info)
         if len(flat_urls) > 1:
@@ -858,15 +1017,20 @@ def check_status(folder: str, link: str) -> str:
     return value
 
 
-def address(link: str) -> str:
+def _server_port() -> int:
     global _server
     with _lock:
         if _server is None:
             _server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
             _server.daemon_threads = True
             threading.Thread(target=_server.serve_forever, daemon=True).start()
+        return _server.server_port
+
+
+def address(link: str) -> str:
+    port = _server_port()
+    with _lock:
         sid = _links[link]
-        port = _server.server_port
     return f"http://127.0.0.1:{port}/{_token}/{sid}.webm"
 
 
@@ -971,19 +1135,38 @@ def convert_cmd(video: str, audio, headers: dict = None, quality: str = "auto", 
     if start and start > 0:
         cmd.append(f"--start=+{float(start):.1f}")  # a normal video restarted at a time (seeking); live streams ignore it
         cmd.append("--hr-seek=no")  # from the nearest keyframe: ~1 s sooner on every screen change (measured)
+    cmd += _header_args(headers)
+    if audio:
+        cmd.append(f"--audio-file={audio}")
+    return cmd
+
+
+def _header_args(headers) -> list:
+    out = []
     for k, v in (headers or {}).items():
         if not isinstance(k, str) or not isinstance(v, str) or "\n" in v or "\r" in v:
             continue
         lk = k.lower()
         if lk == "user-agent":
-            cmd.append(f"--user-agent={v}")
+            out.append(f"--user-agent={v}")
         elif lk == "referer":
-            cmd.append(f"--referrer={v}")
+            out.append(f"--referrer={v}")
         elif lk in ("cookie", "origin", "accept-language"):
-            cmd.append(f"--http-header-fields-append={k}: {v}")
-    if audio:
-        cmd.append(f"--audio-file={audio}")
-    return cmd
+            out.append(f"--http-header-fields-append={k}: {v}")
+    return out
+
+
+def audio_cmd(audio: str, headers: dict = None, start: float = 0) -> list:
+    """Sound only, as Opus (Vorbis where mpv has no Opus) in WebM: a few % of one core."""
+    codecs("auto")  # reads which encoders this mpv has
+    help_a = (_codec_help or ("", ""))[1]
+    oac = (["--oac=libopus", "--oacopts=frame_duration=20,b=128k"] if "--oac=libopus" in help_a
+           else ["--oac=vorbis", "--oacopts=strict=-2", "--audio-channels=stereo"])
+    cmd = mpv() + ["--no-config", "--really-quiet", "--no-terminal", "--no-ocopy-metadata", "--vid=no", audio,
+                   "--o=-", "--of=webm", "--ofopts=live=1,cluster_time_limit=1000,fflags=+flush_packets"] + oac
+    if start and start > 0:
+        cmd.append(f"--start=+{float(start):.1f}")
+    return cmd + _header_args(headers)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -998,6 +1181,14 @@ class _Handler(BaseHTTPRequestHandler):
                     start = max(0.0, min(float(value), 864000.0))
                 except ValueError:
                     start = 0.0
+        if len(parts) == 3 and parts[0] == _token and parts[1] == "relay":
+            return self._relay(parts[2])
+        if len(parts) == 3 and parts[0] == _token and parts[1] == "audio":
+            with _lock:
+                got = _auds.get(os.path.splitext(parts[2])[0])
+            if not got:
+                return self.send_error(404)
+            return self._pipe(audio_cmd(got[0], got[1], start), "audio/webm")
         sid, ext = os.path.splitext(parts[1]) if len(parts) == 2 and parts[0] == _token else ("", "")
         with _lock:
             stream = _streams.get(sid) if ext in (".webm", ".m3u8") else None
@@ -1023,13 +1214,77 @@ class _Handler(BaseHTTPRequestHandler):
         quality = stream[3] if len(stream) > 3 else "auto"
         raw_fps = stream[4] if len(stream) > 4 else 0
         max_fps = (30 if raw_fps is True else (0 if raw_fps is False else int(raw_fps)))
+        return self._pipe(convert_cmd(video, audio, headers, quality, max_fps=max_fps, start=start), "video/webm")
+
+    def _relay(self, rid: str):
+        """A website's video file, passed through (with the headers the site wants; seeking works). Fetched in 2 MB
+        slices: some file servers (Bilibili's Akamai mirrors) refuse open-ended requests, which browsers and mpv send."""
+        with _lock:
+            got = _relays.get(rid)
+        if not got:
+            return self.send_error(404)
+        url, headers = got
+        h = {k: v for k, v in headers.items() if isinstance(k, str) and isinstance(v, str) and "\n" not in v
+             and k.lower() in ("user-agent", "referer", "cookie", "origin", "accept-language")}
+        h["Accept-Encoding"] = "identity"
+        m = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range") or "")
+        ranged = bool(m and m.group(1))
+        pos = int(m.group(1)) if ranged else 0
+        last = int(m.group(2)) if ranged and m.group(2) else None
+        sent_head = False
+        try:
+            while True:
+                stop = pos + RELAY_SLICE - 1 if last is None else min(last, pos + RELAY_SLICE - 1)
+                try:
+                    up = urllib.request.urlopen(urllib.request.Request(url, headers={**h, "Range": f"bytes={pos}-{stop}"}),
+                                                timeout=20)
+                except urllib.error.HTTPError as e:
+                    if not sent_head:
+                        self.send_error(e.code if e.code in (403, 404, 410, 416) else 502)
+                    return
+                except OSError:  # no answer (offline, timeout): say so, so the page can retry or give up
+                    if not sent_head:
+                        self.send_error(502)
+                    return
+                with up:
+                    cr = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", up.headers.get("Content-Range") or "")
+                    if not sent_head:
+                        total = int(cr.group(3)) if cr else None
+                        end = min(last, total - 1) if (total and last is not None) else ((total - 1) if total else None)
+                        if up.status == 200 or not cr:  # the server sent the whole file: pass it through as is
+                            self.send_response(200)
+                            if up.headers.get("Content-Length"):
+                                self.send_header("Content-Length", up.headers["Content-Length"])
+                            end = None
+                        else:
+                            self.send_response(206 if ranged else 200)
+                            self.send_header("Content-Length", str(end - pos + 1))
+                            if ranged:
+                                self.send_header("Content-Range", f"bytes {pos}-{end}/{total}")
+                            self.send_header("Accept-Ranges", "bytes")
+                        if up.headers.get("Content-Type"):
+                            self.send_header("Content-Type", up.headers["Content-Type"])
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Access-Control-Allow-Origin", "*")
+                        self.end_headers()
+                        sent_head = True
+                        last = end
+                    while chunk := up.read(64 * 1024):
+                        self.wfile.write(chunk)
+                    if last is None or not cr or int(cr.group(2)) >= last:
+                        return
+                    pos = int(cr.group(2)) + 1
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass  # the page seeked or moved on
+
+    def _pipe(self, cmd: list, ctype: str):
         _, env = _mpv_cmd_env()
-        proc = subprocess.Popen(convert_cmd(video, audio, headers, quality, max_fps=max_fps, start=start), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 stdin=subprocess.DEVNULL, env=env, creationflags=NO_WINDOW)
         with _lock:
             _procs.add(proc)
         self.send_response(200)
-        self.send_header("Content-Type", "video/webm")
+        self.send_header("Content-Type", ctype)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Access-Control-Allow-Origin", "*")  # lets the backdrop keep a still frame between screens
         self.end_headers()

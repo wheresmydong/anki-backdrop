@@ -1311,6 +1311,8 @@
 #bd-panel .bd-upnext .bd-shuffle { font-size: 13px; }
 #bd-panel .bd-upnext .bd-shuffle.bd-active { color: var(--bd-accent); background: var(--bd-accent-soft); }
 #bd-panel .bd-upnext .bd-skip-next { font-weight: 600; color: var(--bd-fg); }
+#bd-panel .bd-upnext .bd-upnext-signin { flex: none; border: 0; background: none; padding: 0 2px; font: inherit; font-size: 10.5px; color: var(--bd-dim); opacity: .55; cursor: pointer; }
+#bd-panel .bd-upnext .bd-upnext-signin:hover { opacity: 1; text-decoration: underline; }
 
 /* Right-click menu on a saved or Recent link. */
 #bd-panel .bd-menu { position: absolute; z-index: 20; display: flex; flex-direction: column; min-width: 140px; padding: 4px; border-radius: 8px; background: var(--bd-bg); border: 1px solid var(--bd-line); box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25); }

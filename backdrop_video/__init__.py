@@ -22,7 +22,8 @@ PKG = mw.addonManager.addonFromModule(__name__)
 mw.addonManager.setWebExports(__name__, r"web/.*")
 VIDEO_FILE = re.compile(r"\.(mp4|webm|m4v|mov|ogv)(\?|$)", re.I)
 LIVE_MEDIA = re.compile(r"\.(m3u8|mpd)(\?|$)", re.I)
-STREAM_SITES = re.compile(r"(^|\.)(youtube\.com|twitch\.tv|kick\.com)$")  # worth offering the helper for
+STREAM_SITES = re.compile(r"(^|\.)(youtube\.com|twitch\.tv|kick\.com|bilibili\.com|b23\.tv)$")  # worth offering the helper for
+H264_ONLY = re.compile(r"(^|\.)(twitch\.tv|kick\.com|tiktok\.com)$")  # no AV1/VP9 files: straight to the converter
 YT_ID = re.compile(r"(?:youtu\.be/|/embed/|/shorts/|/live/|[?&]v=)([\w-]{11})")
 TIKTOK_ID = re.compile(r"tiktok\.com/@[^/]+/video/(\d+)", re.I)
 
@@ -44,7 +45,11 @@ DEFAULTS = {"url": "", "urls": [], "muted": [], "on": False, "strength": 30, "pl
             "convert_links": [],  # YouTube links that play only on YouTube: next time they go straight to the converter
             "end_mode": "upnext", "queue": [], "shuffle": {}}
 # When a video ends: YouTube's own next video, the next of your queued and saved links, or the same video again.
-END_MODES = [("YouTube's Up next", "upnext"), ("My queue && saved links", "saved"), ("Repeat", "repeat")]
+# "upnext" (the default) plays the creator's own end-screen video first: YouTube's autoplay follows your whole watch
+# history (a calming video can lead to a lecture), the creator's picks keep the mood. "youtube" is autoplay only.
+END_MODES = [("Creator's picks, then YouTube's", "upnext"), ("YouTube's Up next", "youtube"),
+             ("My queue && saved links", "saved"), ("Repeat", "repeat")]
+UP_NEXT_MODES = ("upnext", "youtube")
 VALID_END_MODES = {v for _, v in END_MODES}
 MAX_QUEUE = 50
 # "2160" is stored for Max (it was 4K): the video's own best, never above it.
@@ -194,9 +199,58 @@ def forget_logins() -> None:
         except Exception:
             pass
     shutil.rmtree(_signin_dir(), ignore_errors=True)
+    live.set_youtube_login("", False)
     # The browser engine finishes some writes a moment later, so delete again then (and at every start while it's off).
     from aqt.qt import QTimer
     QTimer.singleShot(3000, lambda: conf().get("stay_signed_in") or shutil.rmtree(_signin_dir(), ignore_errors=True))
+
+
+_yt_login_at = 0.0  # when the Browse window's YouTube login was last read
+
+
+def _read_youtube_login() -> tuple:
+    """(Cookie header, signed in?) from the Browse window's saved youtube.com cookies ("Stay signed in"), read-only.
+    Qt's own cookie store doesn't report cookies saved in earlier sessions, so its file is read directly."""
+    import sqlite3
+    from urllib.request import pathname2url
+    if not conf().get("stay_signed_in"):
+        return "", False
+    path = os.path.join(_signin_dir(), "Cookies")
+    if not os.path.exists(path):
+        return "", False
+    now = (time.time() + 11644473600) * 1_000_000  # Chromium counts microseconds from 1601
+    try:
+        con = sqlite3.connect(f"file:{pathname2url(path)}?mode=ro&immutable=1", uri=True, timeout=2)
+        try:
+            rows = con.execute("SELECT name, value, has_expires, expires_utc FROM cookies "
+                               "WHERE host_key = '.youtube.com' OR host_key LIKE '%.youtube.com' OR host_key = 'youtube.com'").fetchall()
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001  being written, or a different format: try again next time
+        return "", False
+    jar = {n: v for n, v, has_exp, exp in rows
+           if n and v and not re.search(r"[;\s]", n + v) and not (has_exp and exp and exp < now)}  # encrypted ones have no value
+    return "; ".join(f"{n}={v}" for n, v in jar.items()), any(n in jar for n in ("LOGIN_INFO", "SAPISID"))
+
+
+def _check_youtube_login(force: bool = False) -> None:
+    """Keep live.py's copy of your YouTube login current (at most once a minute), so YouTube's Up next is picked for
+    you, as in your own browser. Only youtube.com cookies, only sent to YouTube."""
+    global _yt_login_at
+    if not force and time.time() - _yt_login_at < 60:
+        return
+    _yt_login_at = time.time()
+    live.set_youtube_login(*_read_youtube_login())
+
+
+def youtube_sign_in() -> None:
+    """The "(signed out)" note: sign in to YouTube in the Browse window, kept so Up next can use it."""
+    global _yt_login_at
+    if not conf().get("stay_signed_in"):
+        save(stay_signed_in=True)
+    _yt_login_at = 0.0  # look again soon after signing in
+    open_browse("https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F")
+    tooltip("Sign in to YouTube here once. YouTube's suggestions in Up next will then be picked for you.", period=6000)
 
 
 def on_profile_did_open() -> None:
@@ -495,6 +549,13 @@ def _stream_spec(url: str, start: int, paused: bool, title: str = "") -> dict:
         album = live.album(url)
         if album:  # several videos behind one link (a photo/video album, a multi-video post): the panel can switch
             spec["album"] = album
+    elif live.direct(url):
+        # A website's own AV1/VP9 file, played by Anki's browser itself; only AAC sound goes through the converter.
+        d = live.direct(url)
+        spec.update(kind="video", src=d["video"], start=int(start), duration=d["duration"])
+        if d["audio"]:
+            aud = d["audio"] + (f"?start={int(start)}" if d["aconv"] and start >= 1 else "")
+            spec.update(audio=aud, yt=True, aconv=d["aconv"], height=d["height"])
     elif live.yt_direct(url):
         d = live.yt_direct(url)
         spec.update(kind="video", src=d["video"], audio=d["audio"], yt=True, start=int(start), height=d["height"],
@@ -571,12 +632,15 @@ def _up_next_info(c: dict, url: str):
             return None if info["shuffle"] is None else {**info, "repeat": True}
         info["title"] = nxt["title"] or nxt["url"]
     else:
-        vid, title = live.cached_up_next(url)
+        _check_youtube_login()  # first: a changed login forgets Up next picks made for someone else
+        vid, title = live.cached_up_next(url, mode == "upnext")
         if not vid and live.yt_direct(url):
             _prefetch_up_next(url)
         if not vid and not live.yt_direct(url):
             return None
         info["title"] = title or ("YouTube's next video" if vid else "")
+        # The quiet "(signed out)" note only when the pick is YouTube's own (personal); a creator's pick is the same for all.
+        info["signed_out"] = bool(vid) and not live.youtube_signed_in() and not live.up_next_by_creator(url, mode == "upnext")
     return info
 
 
@@ -584,6 +648,7 @@ def _prefetch_up_next(url: str) -> None:
     """Read YouTube's Up next for the playing video in the background, then redraw the panel line."""
     if url in _upnext_looking:
         return
+    _check_youtube_login()
     _upnext_looking.add(url)
 
     def done(fut):
@@ -595,7 +660,8 @@ def _prefetch_up_next(url: str) -> None:
         if got[0] and url in active_urls() and conf()["on"]:
             refresh()
 
-    mw.taskman.run_in_background(lambda: live.yt_up_next(url), done)
+    creator = _end_mode() == "upnext"
+    mw.taskman.run_in_background(lambda: live.yt_up_next(url, creator), done)
 
 
 def _pomodoro_state() -> dict:
@@ -825,6 +891,15 @@ def on_js_message(handled, message, context):
         elif code == "live":
             if slot_url:
                 go_live(slot_url)
+        elif code in ("ytdirect", "video") and live.direct(slot_url):
+            # A website's direct file failed or expired: look it up again; twice in 2 minutes, convert it instead.
+            if slot_url in active_urls():
+                again = time.time() - _yt_retried.get(slot_url, 0) < 120
+                _yt_retried[slot_url] = time.time()
+                live.direct_forget(slot_url, give_up=again)
+                _not_live.discard(slot_url)
+                refresh()
+                go_live(slot_url, quiet=True)
         elif code == "ytdirect":
             # A directly played YouTube video stopped or failed: its file links expire after ~6 hours, so look them
             # up again (once per 2 minutes); if that keeps failing, YouTube's own player tries.
@@ -922,6 +997,9 @@ def on_js_message(handled, message, context):
     if message == "backdrop:browse":
         open_browse()
         return True, None
+    if message == "backdrop:yt_signin":
+        youtube_sign_in()
+        return True, None
     if message.startswith("backdrop:browse_url:"):
         target = message.split(":", 2)[2].strip()
         if target and "://" not in target and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target) and "." in target:
@@ -982,6 +1060,8 @@ def _helper_reason(url: str) -> str:
                 "from start to finish (it plays them directly, with no extra load on your computer).")
     if url in _blocked:
         return f"This video only plays on {_site(url)} itself, so Backdrop needs a helper to show it in Anki."
+    if live.is_bilibili(url):
+        return f"To play videos from {_site(url)} in Anki, Backdrop needs a helper."
     if STREAM_SITES.search(urlparse(source(url, 0)["src"]).hostname or "") or LIVE_MEDIA.search(url):
         return f"To play live streams from {_site(url)}, Backdrop needs a helper."
     return "To play just the video or live stream from this page (instead of the whole website), Backdrop needs a helper."
@@ -1060,8 +1140,9 @@ def _ask_later(url: str, quiet: bool) -> None:
 
 
 def go_live(url: str, quiet: bool = False, direct: bool = False, asked: bool = False) -> None:
-    """Live streams and HLS/H.264 URLs convert via mpv (plus yt-dlp when extracting from a webpage)."""
-    if url in _looking or live.ready(url):
+    """Live streams and HLS/H.264 URLs convert via mpv (plus yt-dlp when extracting from a webpage). A website's
+    normal video is first looked for as a file Anki plays itself (live.direct_find), which costs almost nothing."""
+    if url in _looking or live.ready(url) or live.direct(url):
         return
     parsed_src = source(url, 0)["src"]
     use_direct = direct or (url in _direct_urls) or bool(LIVE_MEDIA.search(urlparse(parsed_src).path))
@@ -1093,7 +1174,7 @@ def go_live(url: str, quiet: bool = False, direct: bool = False, asked: bool = F
         elif url in _blocked:
             tooltip(f"This video only plays on {_site(url)}, so Backdrop is loading it another way…", period=5000)
         else:
-            tooltip("Starting the stream…")
+            tooltip("Loading the video…" if live.is_bilibili(url) else "Starting the stream…")
 
     def task():
         if use_direct:
@@ -1105,6 +1186,12 @@ def go_live(url: str, quiet: bool = False, direct: bool = False, asked: bool = F
             live.download_helper(ADDON_DIR, if_missing=True)
         except Exception:
             raise RuntimeError("no-download")
+        if source(url, 0)["kind"] != "youtube" and not H264_ONLY.search(urlparse(parsed_src).hostname or ""):
+            # YouTube has its own direct path (go_yt); sites with only H.264 (live streams too) skip a lookup.
+            try:
+                return live.direct_find(ADDON_DIR, url, raw_quality, stream_count=stream_count)
+            except Exception:  # noqa: BLE001  no AV1/VP9 file, a live stream, an album: convert it as before
+                pass
         try:
             return live.find(ADDON_DIR, url, quality, stream_count=stream_count, cap_fps=cap_fps, multi_fps=multi_fps)
         except Exception as e:
@@ -1187,7 +1274,7 @@ def go_yt(url: str) -> None:
             if title and not live.yt_list(url):
                 set_title(title, url)
             refresh()
-            if _end_mode(c) == "upnext":
+            if _end_mode(c) in UP_NEXT_MODES:
                 _prefetch_up_next(url)
 
     mw.taskman.run_in_background(
@@ -1221,7 +1308,9 @@ def advance(url: str, natural: bool = True) -> None:
     lst = live.yt_list(url)
     if lst and lst["count"] > 1 and (not lst["at_end"] or mode == "repeat"):
         return switch_album(url, 1)
-    if mode == "upnext" and live.is_youtube(url):
+    if mode in UP_NEXT_MODES and live.is_youtube(url):
+        _check_youtube_login()
+
         def done(fut):
             try:
                 vid, title = fut.result()
@@ -1233,7 +1322,8 @@ def advance(url: str, natural: bool = True) -> None:
                 _js_repeat(url)  # no Up next (offline?): play it again rather than stop
             else:
                 tooltip("Couldn't find YouTube's next video.", period=4000)
-        mw.taskman.run_in_background(lambda: live.yt_up_next(url), done)
+        creator = mode == "upnext"
+        mw.taskman.run_in_background(lambda: live.yt_up_next(url, creator), done)
         return
     nxt = _next_saved(c, url) if mode == "saved" or not natural else {}
     if nxt:
@@ -1956,7 +2046,9 @@ class BackdropDialog(QDialog):
         for label, value in END_MODES:
             self.end_mode.addItem(label.replace("&&", "&"), value)
         self.end_mode.setCurrentIndex(max(0, self.end_mode.findData(_end_mode(c))))
-        self.end_mode.setToolTip("What plays when a video ends. Your queue (right-click a saved link) always plays first.")
+        self.end_mode.setToolTip("What plays when a video ends. Your queue (right-click a saved link) always plays first.\n"
+                                 "Creator's picks: the videos the creator shows at the end of theirs (they keep the mood),\n"
+                                 "else YouTube's Up next, which follows your whole watch history.")
         self.end_mode.currentIndexChanged.connect(lambda _i: (save(end_mode=self.end_mode.currentData()), refresh()))
 
         has_helper = os.path.exists(live.helper_path(ADDON_DIR))
@@ -1964,7 +2056,8 @@ class BackdropDialog(QDialog):
         self.helper_btn.setAutoDefault(False)
         self.helper_btn.setToolTip("Free helper for Twitch, Kick, YouTube Live, and videos that only play on their own site")
         self.helper_btn.clicked.connect(self.download_helper)
-        helper_note = QLabel("Plays Twitch, Kick, YouTube Live, and videos that won't show inside Anki. Regular YouTube videos work without it.")
+        helper_note = QLabel("Plays Twitch, Kick, Bilibili, YouTube Live, and videos that won't show inside Anki, and keeps "
+                             "YouTube videos playing past their first minute.")
         helper_note.setWordWrap(True)
         helper_note.setStyleSheet("color: gray; font-size: 11px;")
 
