@@ -1374,4 +1374,8 @@ print(f"watchdog: frozen converter reconnected after {_tm.monotonic() - t0:.0f} 
 _ms.shutdown()
 _sh.rmtree(_media, ignore_errors=True)
 
-print("web ok")
+print("web ok", flush=True)
+# Leave without PyQt's exit-time cleanup: tearing down a WebEngine page at interpreter exit
+# can segfault in sip (cleanup_on_exit) after every check has passed. Test-only; Anki itself is unaffected.
+sys.stdout.flush(); sys.stderr.flush()
+os._exit(0)
