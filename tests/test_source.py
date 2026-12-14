@@ -14,10 +14,16 @@ sys.modules["aqt.utils"].askUser = lambda *a, **k: False
 for n in "QCheckBox QComboBox QDialog QFormLayout QHBoxLayout QLabel QLineEdit QPushButton QSlider Qt QVBoxLayout".split():
     setattr(sys.modules["aqt.qt"], n, object)
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backdrop_video"))
+pkg_dir = os.path.join(os.path.dirname(__file__), "..", "backdrop_video")
+sys.path.insert(0, pkg_dir)
 import live
-sys.modules["backdrop_video"] = types.ModuleType("backdrop_video")
-sys.modules["backdrop_video"].live = sys.modules["backdrop_video.live"] = live
+pkg = types.ModuleType("backdrop_video")
+pkg.__path__ = [pkg_dir]
+pkg.live = live
+sys.modules["backdrop_video"] = pkg
+sys.modules["backdrop_video.live"] = live
+import backdrop_video.spotify as spotify
+pkg.spotify = spotify
 code = open(os.path.join(os.path.dirname(__file__), "..", "backdrop_video", "__init__.py")).read()
 ns = {"__name__": "backdrop_video", "__package__": "backdrop_video", "__file__": "x/__init__.py"}
 exec(code.split("class BackdropDialog")[0], ns)
@@ -1357,6 +1363,353 @@ try:
         if "related" in getattr(req, "full_url", str(req)) else _Resp("{}")
     )
     assert live.bili_up_next("https://www.bilibili.com/video/BV1Cur000003/") == ("https://www.bilibili.com/video/BV1Oldest001/", "Oldest")
+
+    # ---- Spotify URL parsing, embed __NEXT_DATA__ + RGB colors, candidate scoring, ducking, and install gate ----
+    assert ns["source"]("spotify:app", 0) == {"kind": "spotify", "src": "", "app": True}
+    assert ns["source"]("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT", 0)["kind"] == "spotify"
+    assert ns["source"]("https://open.spotify.com/intl-es/playlist/37i9dQZF1DXcBWIGoYBM5M", 0)["kind"] == "spotify"
+    assert spotify.parse_spotify_url("https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy?si=1") == ("album", "4aawyAB9vmqN3uQ7FjRGTy")
+    assert spotify.parse_spotify_url("https://open.spotify.com/collection/tracks") == ("liked", "tracks")
+
+    # Parse Spotify embed __NEXT_DATA__ for both track and playlist + RGB album colors
+    sample_track_html = '<script id="__NEXT_DATA__" type="application/json">' + _json.dumps({
+        "props": {"pageProps": {"state": {"data": {"entity": {
+            "type": "track", "id": "4cOdK2wGLETKBW3PvgPWqT", "name": "Never Gonna Give You Up",
+            "duration": 213560, "artists": [{"name": "Rick Astley"}],
+            "visualIdentity": {
+                "backgroundBase": {"red": 0, "green": 89, "blue": 119},
+                "backgroundTintedBase": {"red": 0, "green": 53, "blue": 81},
+                "image": [{"url": "https://i.scdn.co/small", "maxWidth": 64, "maxHeight": 64},
+                          {"url": "https://i.scdn.co/big", "maxWidth": 640, "maxHeight": 640}],
+            },
+        }}}}}
+    }) + "</script>"
+    parsed_t = spotify.parse_embed_html(sample_track_html, "track", "4cOdK2wGLETKBW3PvgPWqT")
+    assert parsed_t["cover"] == "https://i.scdn.co/big", parsed_t
+    assert parsed_t["bg"] == "rgb(0, 89, 119)" and parsed_t["bg_tint"] == "rgb(0, 53, 81)", parsed_t
+    assert parsed_t["tracks"][0]["artist"] == "Rick Astley" and abs(parsed_t["tracks"][0]["duration"] - 213.56) < 0.01
+
+    sample_pl_html = '<script id="__NEXT_DATA__" type="application/json">' + _json.dumps({
+        "props": {"pageProps": {"state": {"data": {"entity": {
+            "type": "playlist", "id": "PL1", "name": "Study Mix",
+            "coverArt": {"sources": [{"url": "https://i.scdn.co/pl"}]},
+            "trackList": [
+                {"uri": "spotify:track:T1", "title": "Song One", "subtitle": "Artist\u00a0A", "duration": 180000},
+                {"uri": "spotify:track:T2", "title": "Song Two", "subtitle": "Artist\u00a0B", "duration": 200000},
+            ],
+        }}}}}
+    }) + "</script>"
+    parsed_pl = spotify.parse_embed_html(sample_pl_html, "playlist", "PL1")
+    assert len(parsed_pl["tracks"]) == 2 and parsed_pl["tracks"][0]["artist"] == "Artist A"
+
+    # Candidate scoring prefers Topic studio audio & matching duration over live/remix
+    s_topic = spotify._score_yt_candidate({"id": "a", "title": "Song One", "channel": "Artist A - Topic", "duration": 180}, "Song One", "Artist A", 180)
+    s_live = spotify._score_yt_candidate({"id": "b", "title": "Song One (Live Remix)", "channel": "Random", "duration": 250}, "Song One", "Artist A", 180)
+    assert s_topic > s_live
+
+    # _remember_recent skips spotify:app; show_spotify_button defaults True and toggles cleanly
+    store.clear()
+    assert ns["conf"]()["show_spotify_button"] is True
+    ns["apply"]({"show_spotify_button": False})
+    assert store["show_spotify_button"] is False and ns["state"](True)["show_spotify_button"] is False
+    ns["apply"]({"show_spotify_button": True})
+    ns["play_url"]("spotify:app")
+    assert store["url"] == "spotify:app" and store["recent"] == [], store
+
+    # App install gate: when app_installed() is False, handle_spotify_button refuses connection & clears spotify_connected
+    orig_app_installed = spotify.app_installed
+    orig_app_cmd = spotify.app_cmd
+    orig_app_poll = spotify.app_poll
+    try:
+        store["spotify_connected"] = True
+        spotify.app_installed = lambda: False
+        ns["handle_spotify_button"]()
+        assert store["spotify_connected"] is False, store
+
+        # Ducking saves and restores Spotify app volume without pausing Spotify on Off
+        cmds = []
+        spotify.app_installed = lambda: True
+        spotify.app_cmd = lambda cmd, val=None: (cmds.append((cmd, val)), True)[1]
+        with spotify._lock:
+            spotify._app_state.clear()
+            spotify._app_state.update({"running": True, "state": "playing", "playing": True, "volume": 80})
+        aqt.mw.taskman = types.SimpleNamespace(run_in_background=lambda fn, done: done(_DoneFut(fn())))
+        ns["play_url"]("spotify:app")
+        ns["duck"](True)
+        assert ("volume", 20) in cmds and ns["_spotify_ducked"] is True, cmds
+        ns["duck"](False)
+        assert ("volume", 80) in cmds and ns["_spotify_ducked"] is False, cmds
+        ns["duck"](True)
+        cmds.clear()
+        ns["apply"]({"on": False})
+        assert ("volume", 80) in cmds and not any(c[0] == "pause" for c in cmds), cmds
+
+        # app_cached_state merges cached visual colors without flash
+        with spotify._lock:
+            spotify._visual_cache["TRK_CACHE"] = {"cover": "https://img/c", "bg": "rgb(11, 22, 33)", "bg_tint": "rgb(5, 10, 15)"}
+            spotify._app_state.clear()
+            spotify._app_state.update({"running": True, "state": "playing", "playing": True, "track_id": "TRK_CACHE", "volume": 60})
+        merged = spotify.app_cached_state()
+        assert merged["bg"] == "rgb(11, 22, 33)" and merged["cover"] == "https://img/c", merged
+
+        # on_state_will_change to deckBrowser restores ducked Spotify volume without pausing Spotify
+        ns["play_url"]("spotify:app")
+        ns["duck"](True)
+        cmds.clear()
+        ns["on_state_will_change"]("deckBrowser", "review")
+        assert ("volume", 60) in cmds and not any(c[0] == "pause" for c in cmds), cmds
+
+        # show_mini_bar defaults True and toggles via apply
+        assert ns["conf"]()["show_mini_bar"] is True
+        ns["apply"]({"show_mini_bar": False})
+        assert store["show_mini_bar"] is False and ns["state"](True)["show_mini_bar"] is False
+        ns["apply"]({"show_mini_bar": True})
+
+        # _sp_failed prevents repeated go_spotify lookups until re-played or reset
+        sp_calls = []
+        orig_web_res = spotify.web_resolve
+        orig_exists = ns["os"].path.exists
+        class _ErrFut:
+            def __init__(self, exc): self._e = exc
+            def result(self): raise self._e
+        def _run_bg(fn, done):
+            try:
+                done(_DoneFut(fn()))
+            except Exception as exc:
+                done(_ErrFut(exc))
+        try:
+            aqt.mw.taskman = types.SimpleNamespace(run_in_background=_run_bg)
+            ns["os"].path.exists = lambda _p: True
+            spotify.web_resolve = lambda *a, **k: (sp_calls.append(1), (_ for _ in ()).throw(RuntimeError("empty-spotify")))[1]
+            bad_sp = "https://open.spotify.com/playlist/PRIVATE123"
+            ns["play_url"](bad_sp)
+            ns["go_spotify"](bad_sp)
+            ns["go_spotify"](bad_sp)  # skipped because in _sp_failed
+            assert len(sp_calls) == 1 and bad_sp in ns["_sp_failed"], (sp_calls, ns["_sp_failed"])
+            ns["play_url"](bad_sp)  # explicit replay clears _sp_failed
+            assert bad_sp not in ns["_sp_failed"]
+        finally:
+            spotify.web_resolve = orig_web_res
+            ns["os"].path.exists = orig_exists
+            ns["_sp_failed"].clear()
+
+        # go_prev steps back through _play_history for single videos, and calls switch_album(-1) for playlists
+        ns["_play_history"].clear()
+        ns["play_url"]("https://www.youtube.com/watch?v=VID_OLD_111")
+        ns["_swap_to"]("https://www.youtube.com/watch?v=VID_OLD_111", "https://www.youtube.com/watch?v=VID_NEW_222", "New")
+        assert store["url"] == "https://www.youtube.com/watch?v=VID_NEW_222"
+        ns["go_prev"]("https://www.youtube.com/watch?v=VID_NEW_222")
+        assert store["url"] == "https://www.youtube.com/watch?v=VID_OLD_111", store
+        cmds.clear()
+        # _activate_spotify_app replaces an active video instead of opening a side-by-side split
+        ns["play_url"]("https://www.youtube.com/watch?v=VID_SINGLE_999")
+        assert store["urls"] == ["https://www.youtube.com/watch?v=VID_SINGLE_999"], store
+        ns["_activate_spotify_app"]()
+        assert store["urls"] == ["spotify:app"], store
+        ns["set_shuffle"](True)
+        assert ("shuffle", True) in cmds, cmds
+        ns["go_prev"]("spotify:app")
+        assert ("prev", None) in cmds, cmds
+
+        # Mini queue popover: YouTube playlist, Spotify web playlist, and manual Up Next queue reorder/remove/jump
+        yt_link = "https://www.youtube.com/watch?v=YT_LIST_0&list=PL_TEST_123"
+        with live._lock:
+            live._yt_lists[yt_link] = {
+                "list_id": "PL_TEST_123",
+                "ids": ["A0", "B1", "C2", "D3"],
+                "titles": ["Track A", "Track B", "Track C", "Track D"],
+                "order": [0, 1, 2, 3],
+                "pos": 0,
+                "shuffled": False,
+            }
+        try:
+            assert [x["title"] for x in live.yt_list_upcoming(yt_link)] == ["Track B", "Track C", "Track D"]
+            assert live.yt_list_move(yt_link, 2, 0) is True
+            assert [x["title"] for x in live.yt_list_upcoming(yt_link)] == ["Track D", "Track B", "Track C"]
+            assert live.yt_list_remove(yt_link, 1) is True
+            assert [x["title"] for x in live.yt_list_upcoming(yt_link)] == ["Track D", "Track C"]
+            assert live.yt_list_jump(yt_link, 1) is True
+            assert [x["title"] for x in live.yt_list_upcoming(yt_link)] == []
+            assert live.yt_list_move(yt_link, 0, 5) is False
+        finally:
+            with live._lock:
+                live._yt_lists.pop(yt_link, None)
+
+        sp_pl = "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
+        with spotify._lock:
+            spotify._web_slots[sp_pl] = {
+                "list_id": "37i9dQZF1DXcBWIGoYBM5M",
+                "tracks": [
+                    {"title": "Song 0", "artist": "Art"},
+                    {"title": "Song 1", "artist": "Art"},
+                    {"title": "Song 2", "artist": "Art"},
+                ],
+                "order": [0, 1, 2],
+                "index": 0,
+                "shuffled": False,
+            }
+        try:
+            assert [x["title"] for x in spotify.web_upcoming(sp_pl)] == ["Song 1 — Art", "Song 2 — Art"]
+            assert spotify.web_move(sp_pl, 0, 1) is True
+            assert [x["title"] for x in spotify.web_upcoming(sp_pl)] == ["Song 2 — Art", "Song 1 — Art"]
+            assert spotify.web_remove(sp_pl, 0) is True
+            assert [x["title"] for x in spotify.web_upcoming(sp_pl)] == ["Song 1 — Art"]
+        finally:
+            with spotify._lock:
+                spotify._web_slots.pop(sp_pl, None)
+
+        store["queue"] = [
+            {"url": "https://example.com/q1.mp4", "title": "Q1"},
+            {"url": "https://example.com/q2.mp4", "title": "Q2"},
+            {"url": "https://example.com/q3.mp4", "title": "Q3"},
+        ]
+        ns["play_url"]("https://www.youtube.com/watch?v=VID_BASE_1")
+        ns["apply"]({"queue_move": {"source": "queue", "from": 0, "to": 2}})
+        assert [x["title"] for x in store["queue"]] == ["Q2", "Q3", "Q1"], store["queue"]
+        ns["apply"]({"queue_remove": {"source": "queue", "index": 1}})
+        assert [x["title"] for x in store["queue"]] == ["Q2", "Q1"], store["queue"]
+        ns["apply"]({"queue_jump": {"source": "queue", "index": 1}})
+        assert store["url"] == "https://example.com/q1.mp4", store
+        assert [x["title"] for x in store["queue"]] == ["Q2"], store["queue"]
+
+        # Spotify Web API PKCE + live queue + jump + error/security audit
+        assert spotify.validate_client_id("  AbCdEf0123456789aBcDeF0123456789  ") == "abcdef0123456789abcdef0123456789"
+        assert spotify.validate_client_id("not-a-valid-id") == ""
+        v1, c1 = spotify.api_make_pkce()
+        v2, _ = spotify.api_make_pkce()
+        assert len(v1) >= 43 and v1 != v2 and "=" not in c1
+        auth_url = spotify.api_authorize_url("abcdef0123456789abcdef0123456789", spotify.OAUTH_REDIRECT_URI, c1, "st123")
+        assert auth_url.startswith("https://accounts.spotify.com/authorize?")
+        assert "127.0.0.1" in auth_url and "localhost" not in auth_url and "code_challenge_method=S256" in auth_url
+
+        # Callback server CSRF rejection + valid code acceptance + /favicon.ico ignore
+        import http.client as _hc, urllib.error as urllib_error
+        cb_res1 = []
+        srv1, uri1, stop1 = spotify.api_start_callback_server("expected_state", cb_res1.append)
+        conn1 = _hc.HTTPConnection("127.0.0.1", srv1.server_port, timeout=3)
+        conn1.request("GET", "/favicon.ico")
+        assert conn1.getresponse().status == 404
+        conn1.request("GET", "/spotify/callback?code=abc&state=wrong")
+        assert conn1.getresponse().status == 400
+        conn1.close()
+        stop1()
+        assert cb_res1 and cb_res1[0]["error"] == "state_mismatch", cb_res1
+
+        cb_res2 = []
+        srv2, uri2, stop2 = spotify.api_start_callback_server("good_state", cb_res2.append)
+        conn2 = _hc.HTTPConnection("127.0.0.1", srv2.server_port, timeout=3)
+        conn2.request("GET", "/spotify/callback?code=authcode99&state=good_state")
+        r2 = conn2.getresponse()
+        body2 = r2.read()
+        conn2.close()
+        stop2()
+        assert r2.status == 200 and b"Spotify Queue Connected" in body2
+        assert cb_res2 == [{"code": "authcode99"}], cb_res2
+
+        # Token exchange, refresh, queue parsing (tracks/episodes/null/local), 429/401/403, and queue jump
+        import tempfile, io, json as _json, stat as _stat
+        orig_sp_open = spotify.urllib.request.urlopen
+        orig_addon_dir = ns["ADDON_DIR"]
+        api_calls = []
+
+        class _FakeResp:
+            def __init__(self, status, body_dict, headers=None):
+                self.status = status
+                self._raw = _json.dumps(body_dict).encode("utf-8") if body_dict is not None else b""
+                self.headers = headers or {}
+            def read(self): return self._raw
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        with tempfile.TemporaryDirectory() as tmp_addon:
+            ns["ADDON_DIR"] = tmp_addon
+            try:
+                api_mode = {"step": 0}
+                def fake_sp_open(req, timeout=10):
+                    url = req.full_url
+                    method = req.get_method()
+                    api_calls.append((method, url))
+                    if url.endswith("/api/token"):
+                        body = req.data.decode("utf-8")
+                        if "authorization_code" in body:
+                            return _FakeResp(200, {"access_token": "tok_1", "refresh_token": "ref_1", "expires_in": 3600})
+                        if api_mode.get("expire_refresh"):
+                            raise urllib_error.HTTPError(url, 400, "Bad", {}, io.BytesIO(b'{"error":"invalid_grant"}'))
+                        return _FakeResp(200, {"access_token": "tok_refreshed", "expires_in": 3600})
+                    if url.endswith("/me/player/queue"):
+                        if api_mode.get("q_status") == 429:
+                            raise urllib_error.HTTPError(url, 429, "Rate", {"Retry-After": "6"}, io.BytesIO(b"{}"))
+                        if api_mode.get("q_status") == 403:
+                            raise urllib_error.HTTPError(url, 403, "Premium", {}, io.BytesIO(b'{"error":{"message":"Player command failed: Premium required"}}'))
+                        return _FakeResp(200, {
+                            "queue": [
+                                None,
+                                {"is_local": True, "uri": "spotify:local:a:b:1", "name": "Local"},
+                                {"uri": "spotify:track:1111111111111111111111", "name": "First Track", "artists": [{"name": "Artist A"}]},
+                                {"uri": "spotify:episode:2222222222222222222222", "name": "Pod Ep", "show": {"name": "Med Show"}},
+                            ]
+                        })
+                    if url.endswith("/me/player"):
+                        return _FakeResp(200, {"device": {"id": "dev_mac"}, "context": {"uri": "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"}})
+                    if "/me/player/play" in url:
+                        payload = _json.loads(req.data.decode("utf-8"))
+                        if "context_uri" in payload and api_mode.get("fail_context_play"):
+                            raise urllib_error.HTTPError(url, 404, "Not in context", {}, io.BytesIO(b"{}"))
+                        api_calls.append(("PLAY_BODY", payload))
+                        return _FakeResp(204, None)
+                    raise AssertionError("Unexpected URL: " + url)
+
+                spotify.urllib.request.urlopen = fake_sp_open
+                ex = spotify.api_exchange_code(tmp_addon, "abcdef0123456789abcdef0123456789", "code1", uri2, v1)
+                assert ex["ok"] is True and spotify.api_is_connected(tmp_addon) is True
+                if os.name != "nt":
+                    mode_bits = os.stat(spotify._auth_path(tmp_addon)).st_mode & 0o777
+                    assert mode_bits == 0o600, oct(mode_bits)
+
+                # Refresh preserves existing refresh_token when Spotify omits it
+                assert spotify.api_access_token(tmp_addon, force_refresh=True) == "tok_refreshed"
+                assert spotify.api_load_auth(tmp_addon)["refresh_token"] == "ref_1"
+
+                # Queue fetch filters local/null, formats tracks & episodes
+                q_res = spotify.api_fetch_queue(tmp_addon, force=True)
+                assert [x["title"] for x in q_res["items"]] == ["First Track — Artist A", "Pod Ep — Med Show"], q_res
+                assert q_res["error"] == ""
+
+                # _queue_view + _up_next_info surface live Spotify queue
+                store["queue"] = []
+                ns["play_url"]("spotify:app")
+                qv = ns["_queue_view"](store, "spotify:app")
+                assert qv["is_spotify_app"] is True and qv["spotify_api_connected"] is True
+                assert [x["source"] for x in qv["items"]] == ["spotify_api", "spotify_api"]
+                up_sp = ns["_up_next_info"](store, "spotify:app")
+                assert up_sp["title"] == "First Track — Artist A", up_sp
+
+                # Jump index 0 uses instant AppleScript `next`; index 1 uses context_uri + offset, falling back to `uris`
+                cmds.clear()
+                assert spotify.api_jump_queue(tmp_addon, 0, q_res["items"][0]["uri"]) is True
+                assert ("next", None) in cmds
+                api_mode["fail_context_play"] = True
+                assert spotify.api_jump_queue(tmp_addon, 1, q_res["items"][1]["uri"]) is True
+                assert ("PLAY_BODY", {"uris": ["spotify:episode:2222222222222222222222"]}) in api_calls
+                # Reject malformed injection URI cleanly
+                assert spotify.api_jump_queue(tmp_addon, 2, 'spotify:track:bad" & do shell script "id') is False
+
+                # 403 -> premium error; 429 -> rate_limit backoff; invalid_grant -> logout + expired
+                api_mode["q_status"] = 403
+                assert spotify.api_fetch_queue(tmp_addon, force=True)["error"] == "premium"
+                api_mode["q_status"] = 429
+                assert spotify.api_fetch_queue(tmp_addon, force=True)["error"] == "rate_limit"
+                api_mode["expire_refresh"] = True
+                assert spotify.api_access_token(tmp_addon, force_refresh=True) == ""
+                assert spotify.api_is_connected(tmp_addon) is False and spotify.api_cached_queue()["error"] == "expired"
+            finally:
+                spotify.api_logout(tmp_addon)
+                spotify.urllib.request.urlopen = orig_sp_open
+                ns["ADDON_DIR"] = orig_addon_dir
+    finally:
+        spotify.app_installed = orig_app_installed
+        spotify.app_cmd = orig_app_cmd
+        spotify.app_poll = orig_app_poll
 finally:
     live.urllib.request.urlopen = _orig_open_audit
     aqt.mw.taskman = _orig_tm_audit

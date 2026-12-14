@@ -8,7 +8,7 @@ import shutil
 import sys
 import threading
 import time
-from urllib.parse import parse_qs, quote_plus, urlparse
+from urllib.parse import parse_qs, quote, quote_plus, urlparse
 
 from aqt import gui_hooks, mw
 from aqt.overview import Overview
@@ -17,7 +17,7 @@ from aqt.qt import (QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout, QLa
 from aqt.reviewer import Reviewer
 from aqt.utils import askUser, tooltip
 
-from . import live
+from . import live, spotify
 
 PKG = mw.addonManager.addonFromModule(__name__)
 mw.addonManager.setWebExports(__name__, r"web/.*")
@@ -47,7 +47,9 @@ DEFAULTS = {"url": "", "urls": [], "muted": [], "on": False, "strength": 30, "pl
             "side_by_side": False, "side_position": "right",
             "side_width": 38, "peek_key": "P", "dialog_shortcut": "Ctrl+Shift+B", "volume": 50, "time": 0,
             "paused": False, "picture": True, "panel": False, "quality": "auto", "multi_fps": "auto",
-            "suppress_ytdlp_prompt": False, "title": "", "recent": [], "folders": [], "album_pos": {},
+            "suppress_ytdlp_prompt": False, "spotify_connected": False, "spotify_client_id": "",
+            "show_spotify_button": True, "show_mini_bar": True, "mini_position": "right",
+            "title": "", "recent": [], "folders": [], "album_pos": {},
             "held": [], "volumes": {}, "speeds": {}, "quick_links": [], "break_minutes": 0, "stay_signed_in": False,
             "convert_links": [],  # YouTube links that play only on YouTube: next time they go straight to the converter
             "end_mode": "upnext", "queue": [], "shuffle": {}, "yt_recent": []}
@@ -150,6 +152,22 @@ _yt_live = set()  # YouTube links that turned out to be live streams (the conver
 _yt_retried = {}  # link -> when its direct files were last looked up again after an error
 _upnext_looking = set()  # links whose YouTube "Up next" is being read
 _advancing = set()  # links currently looking up their next video in advance()
+_sp_looking = set()  # Spotify web links currently resolving track audio/art
+_sp_failed = set()  # Spotify web links that failed lookup this session (cleared on replay/reset)
+_sp_retried = {}  # Spotify web link -> last error retry timestamp
+_play_history = []  # [(url, title)] stack for Previous (‹) on single videos/streams
+_spotify_timer = None
+_spotify_polling = False
+_spotify_last_sig = None
+_spotify_last_pos = -1.0
+_spotify_last_at = 0.0
+_spotify_visual_inflight = set()
+_spotify_queue_inflight = False
+_spotify_queue_last_at = 0.0
+_spotify_last_queue_sig = None
+_spotify_queue_dialog = None
+_spotify_ducked = False
+_spotify_pre_duck_vol = None
 _yt_recent_seeded = False
 NEED_HELPER = "To play it in Anki, download the free yt-dlp helper in Tools → Backdrop Video…"
 
@@ -237,7 +255,7 @@ AD_DOMAINS = frozenset({
 })
 ALLOWED_AUTH_POPUP_HOSTS = frozenset({
     "accounts.google.com", "login.live.com", "appleid.apple.com", "passport.bilibili.com",
-    "passport.twitch.tv", "id.twitch.tv", "github.com", "apple.com",
+    "passport.twitch.tv", "id.twitch.tv", "github.com", "apple.com", "accounts.spotify.com",
 })
 _TWO_PART_TLDS = frozenset({"co.uk", "org.uk", "ac.uk", "com.cn", "net.cn", "org.cn", "co.jp", "com.au", "com.br", "co.kr"})
 _MEDIA_URL_RE = re.compile(r"\.(m3u8|mpd|mp4|webm|flv)(?:$|[?#&])", re.I)
@@ -521,10 +539,14 @@ def quick_links() -> list:
 
 
 def source(url: str, start: int, paused: bool = False) -> dict:
-    """What to play for a link: a YouTube embed, a plain video file, or the page itself."""
+    """What to play for a link: a YouTube embed, Spotify (app or web), a plain video file, or the page itself."""
     url = url.strip()
+    if spotify.is_spotify_app(url):
+        return {"kind": "spotify", "src": "", "app": True}
     if not url.lower().startswith(("http://", "https://")):
         url = "https://" + url  # also defuses javascript: and file: links
+    if spotify.is_spotify(url):
+        return {"kind": "spotify", "src": ""}
     query = parse_qs(urlparse(url).query)
     playlist = query.get("list", [""])[0]
     video = YT_ID.search(url)
@@ -607,6 +629,10 @@ def _sanitize_folders(raw) -> list:
 
 
 def _recent_title(c: dict, url: str) -> str:
+    if spotify.is_spotify_app(url):
+        st = spotify.app_cached_state()
+        t, a = st.get("title") or "", st.get("artist") or ""
+        return f"{t} — {a}" if (t and a) else (t or "Spotify")
     if url == c.get("url") and c.get("title"):
         return c["title"]
     for r in c.get("recent") or []:
@@ -620,7 +646,9 @@ def _recent_title(c: dict, url: str) -> str:
 
 
 def _remember_recent(c: dict, url: str, title: str = "") -> list:
-    current = [{"url": c["url"], "title": c["title"]}] if c.get("url") else []  # may predate the recent list
+    if spotify.is_spotify_app(url):
+        return list(c.get("recent") or [])
+    current = [{"url": c["url"], "title": c["title"]}] if c.get("url") and not spotify.is_spotify_app(c["url"]) else []  # may predate the recent list
     known = [r for r in c.get("recent", []) + current if r.get("url") == url]
     title = title or (known[0].get("title", "") if known else "") or _recent_title(c, url)
     rest, seen = [], {url}
@@ -788,6 +816,43 @@ def _browse_start_url(c: dict = None) -> str:
 
 def _stream_spec(url: str, start: int, paused: bool, title: str = "") -> dict:
     spec = {"url": url, "title": title, **source(url, start, paused)}
+    if spec["kind"] == "spotify":
+        if spec.get("app"):
+            st = spotify.app_cached_state()
+            t, a = st.get("title") or "", st.get("artist") or ""
+            track_title = f"{t} — {a}" if (t and a) else (t or ("Spotify — Open Spotify to play" if not st.get("running") else "Spotify"))
+            spec.update(
+                cover=st.get("cover") or "",
+                bg=st.get("bg") or "",
+                bg_tint=st.get("bg_tint") or "",
+                title=track_title,
+                duration=float(st.get("duration") or 0),
+                start=float(st.get("position") or 0),
+                playing=bool(st.get("playing")),
+                running=bool(st.get("running")),
+                shuffling=bool(st.get("shuffling")),
+                album={"index": 0, "count": 2, "app": True},
+            )
+            return spec
+        sp = spotify.web_state(url)
+        if sp:
+            aud = sp["audio"] + (f"?start={int(start)}" if sp.get("aconv") and start >= 1 else "")
+            spec.update(
+                audio=aud,
+                aconv=bool(sp.get("aconv")),
+                cover=sp.get("cover") or "",
+                bg=sp.get("bg") or "",
+                bg_tint=sp.get("bg_tint") or "",
+                duration=float(sp.get("duration") or 0),
+                start=int(start),
+                title=sp.get("title") or title,
+            )
+            lst = spotify.web_list(url)
+            if lst and lst["count"] > 1:
+                spec["album"] = {"index": lst["index"], "count": lst["count"]}
+        else:
+            spec["spwait"] = True
+        return spec
     if live.ready(url):
         spec.update(kind="video", src=live.address(url), start=0, live=True)
         clip = live.vod(url)
@@ -863,12 +928,55 @@ def _next_saved(c: dict, url: str) -> dict:
     return {}
 
 
+def _queue_view(c: dict, primary_url: str) -> dict:
+    items = [
+        {"source": "queue", "index": i, "title": it["title"] or it["url"], "url": it["url"]}
+        for i, it in enumerate(_queue(c))
+    ]
+    is_sp_app = spotify.is_spotify_app(primary_url)
+    sp_api_conn = spotify.api_is_connected(ADDON_DIR) if is_sp_app else False
+    sp_api_err = ""
+    if is_sp_app:
+        cached = spotify.api_cached_queue()
+        sp_api_err = cached.get("error") or ""
+        for i, it in enumerate(cached.get("items") or []):
+            items.append({
+                "source": "spotify_api",
+                "index": i,
+                "title": it.get("title") or it.get("uri") or "",
+                "uri": it.get("uri") or "",
+            })
+    elif spotify.is_spotify(primary_url):
+        for it in spotify.web_upcoming(primary_url):
+            items.append({"source": "playlist", "index": it["index"], "title": it["title"]})
+    elif live.is_youtube(primary_url):
+        for it in live.yt_list_upcoming(primary_url):
+            items.append({"source": "playlist", "index": it["index"], "title": it["title"]})
+    out = {"items": items, "is_spotify_app": is_sp_app}
+    if is_sp_app:
+        out["spotify_api_connected"] = sp_api_conn
+        out["spotify_api_error"] = sp_api_err
+    return out
+
+
 def _up_next_info(c: dict, url: str):
     """What plays after the first video, for the "Up next" line: {"title", "queued", "shuffle", "repeat"} or None."""
     q = _queue(c)
-    lst = live.yt_list(url)
+    if spotify.is_spotify_app(url):
+        sp_q = spotify.api_cached_queue().get("items") or [] if spotify.api_is_connected(ADDON_DIR) else []
+        title = (q[0]["title"] or q[0]["url"]) if q else ((sp_q[0].get("title") or "") if sp_q else "Next track in Spotify")
+        return {
+            "queued": len(q),
+            "shuffle": bool(spotify.app_cached_state().get("shuffling")),
+            "title": title,
+            "repeat": False,
+            "spotify_app": True,
+        }
+    sp_lst = spotify.web_list(url) if spotify.is_spotify(url) else None
+    lst = sp_lst or live.yt_list(url)
     alb = live.album(url)
-    info = {"queued": len(q), "shuffle": lst["shuffle"] if lst and lst["count"] > 1 else None, "title": "", "repeat": False}
+    shuf = lst["shuffle"] if lst and lst["count"] > 1 else (False if len(q) >= 2 else None)
+    info = {"queued": len(q), "shuffle": shuf, "title": "", "repeat": False}
     mode = _end_mode(c)
     if q:
         info["title"] = q[0]["title"] or q[0]["url"]
@@ -1105,7 +1213,13 @@ def state(plate: bool) -> dict:
     s.update(on=bool(c["on"] and urls), plate=plate, lite=software_rendering(), streams=[])
     s["end_mode"] = _end_mode(c)
     s["queue_n"] = len(_queue(c))
+    s["queue_view"] = _queue_view(c, urls[0]) if s["on"] else {"items": [], "is_spotify_app": False}
     s["up_next"] = _up_next_info(c, urls[0]) if s["on"] else None
+    s["spotify_connected"] = bool(c.get("spotify_connected")) and spotify.app_installed()
+    s["show_spotify_button"] = bool(c.get("show_spotify_button", True))
+    s["show_mini_bar"] = bool(c.get("show_mini_bar", True))
+    s["mini_position"] = _norm_side_pos(c.get("mini_position"))
+    s["spotify_app_available"] = spotify.app_installed()
     if s["on"]:
         streams = [
             _stream_spec(
@@ -1120,6 +1234,7 @@ def state(plate: bool) -> dict:
         s.update(kind=streams[0]["kind"], src=streams[0]["src"], start=streams[0].get("start", 0))
         if streams[0].get("live"):
             s["live"] = True
+    _sync_spotify_poller(bool(s["on"] and any(spotify.is_spotify_app(u) for u in urls)))
     return s
 
 
@@ -1209,6 +1324,15 @@ def on_js_message(handled, message, context):
                 else:
                     tooltip(f"This video stopped loading. It may have ended, or {_site(slot_url)} may be blocking it. "
                             "Try again later, or another link.", period=7000)
+        elif code == "spotify":
+            if slot_url in active_urls():
+                spotify.web_forget(slot_url, keep_list=True)
+                if time.time() - _sp_retried.get(slot_url, 0) > 120:
+                    _sp_retried[slot_url] = time.time()
+                    refresh()
+                    go_spotify(slot_url, prompt_if_missing=False)
+                else:
+                    tooltip("Couldn't stream this Spotify track right now. Try skipping to the next track.", period=6000)
         elif code == "video":
             # Anki's browser lacks H.264, which most .mp4 files use; fall back once through mpv -> WebM before giving up.
             if slot_url and not live.ready(slot_url) and slot_url not in _not_live:
@@ -1265,6 +1389,9 @@ def on_js_message(handled, message, context):
     if message.startswith(("backdrop:ended:", "backdrop:skip:")):
         advance(message.split(":", 2)[2], natural=message.startswith("backdrop:ended:"))
         return True, None
+    if message.startswith("backdrop:prev:"):
+        go_prev(message.split(":", 2)[2])
+        return True, None
     if message == "backdrop:reset":
         reset_all()
         return True, None
@@ -1276,6 +1403,29 @@ def on_js_message(handled, message, context):
         return True, None
     if message == "backdrop:yt_signin":
         youtube_sign_in()
+        return True, None
+    if message == "backdrop:spotify_btn":
+        handle_spotify_button()
+        return True, None
+    if message == "backdrop:spotify_disconnect":
+        disconnect_spotify()
+        return True, None
+    if message == "backdrop:spotify_queue_auth":
+        open_spotify_queue_setup()
+        return True, None
+    if message == "backdrop:spotify_queue_disconnect":
+        disconnect_spotify_queue()
+        return True, None
+    if message == "backdrop:spotify_queue_refresh":
+        _fetch_spotify_api_queue(force=True)
+        return True, None
+    if message.startswith("backdrop:spotify_cmd:"):
+        try:
+            payload = json.loads(message.split(":", 2)[2])
+            if isinstance(payload, dict) and isinstance(payload.get("cmd"), str):
+                _handle_spotify_cmd(payload["cmd"], payload.get("val"))
+        except (ValueError, TypeError):
+            pass
         return True, None
     if message.startswith("backdrop:browse_url:"):
         target = message.split(":", 2)[2].strip()
@@ -1332,6 +1482,8 @@ def on_js_message(handled, message, context):
 
 
 def _helper_reason(url: str) -> str:
+    if spotify.is_spotify(url):
+        return "To play Spotify links inside Anki, Backdrop needs a helper to stream the song audio."
     if source(url, 0)["kind"] == "youtube" and url not in _blocked:
         return ("YouTube stops videos after about a minute inside Anki. Backdrop needs a helper to play them "
                 "from start to finish (it plays them directly, with no extra load on your computer).")
@@ -1387,7 +1539,7 @@ def _ask_later(url: str, quiet: bool) -> None:
         if url not in active_urls() or live.ready(url) or url in _looking:
             return
         if os.path.exists(live.helper_path(ADDON_DIR)):
-            if source(url, 0)["kind"] == "youtube" and url not in _blocked:
+            if (source(url, 0)["kind"] == "youtube" and url not in _blocked) or spotify.is_spotify(url):
                 return refresh()  # downloaded meanwhile: plays directly
             return go_live(url, quiet)  # downloaded meanwhile (from the settings window)
         accepted, dont_show = _ask_download_helper(_helper_reason(url))
@@ -1398,7 +1550,7 @@ def _ask_later(url: str, quiet: bool) -> None:
             if not quiet:
                 tooltip("No problem. " + NEED_HELPER, period=7000)
             return
-        if source(url, 0)["kind"] == "youtube" and url not in _blocked:
+        if (source(url, 0)["kind"] == "youtube" and url not in _blocked) or spotify.is_spotify(url):
             tooltip("Downloading the helper (3 MB), then starting…", period=6000)
 
             def got(fut):
@@ -1584,12 +1736,684 @@ def go_yt(url: str) -> None:
         lambda: live.yt_resolve(ADDON_DIR, url, quality, count, shuffle=shuffle, start_pos=start_pos), done)
 
 
+def go_spotify(url: str, prompt_if_missing: bool = False) -> None:
+    """Resolve a Spotify web link's metadata, album cover/colors, and audio stream in the background."""
+    if url in _sp_looking or url in _sp_failed or spotify.web_state(url):
+        return
+    if not os.path.exists(live.helper_path(ADDON_DIR)):
+        if not conf().get("suppress_ytdlp_prompt") and url not in _declined_urls:
+            _ask_later(url, quiet=not prompt_if_missing)
+        elif prompt_if_missing:
+            tooltip("To play Spotify links in Anki, " + NEED_HELPER, period=7000)
+        return
+    _sp_looking.add(url)
+    c = conf()
+    kind, item_id = spotify.parse_spotify_url(url)
+    pl_key = f"{kind}:{item_id}" if kind and item_id else ""
+    shuffle = bool(pl_key and (c.get("shuffle") or {}).get(pl_key))
+    start_pos = (c.get("album_pos") or {}).get(url)
+
+    def done(fut):
+        _sp_looking.discard(url)
+        try:
+            cur = fut.result()
+        except Exception as e:
+            _sp_failed.add(url)
+            if str(e) == "empty-spotify":
+                tooltip("Couldn't read tracks from this Spotify link. For private playlists or Liked Songs, open them in Browse while signed in.", period=7000)
+            else:
+                tooltip("Couldn't play audio for this Spotify link right now.", period=5000)
+            return
+        c2 = conf()
+        if c2["on"] and url in active_urls(c2):
+            lst = spotify.web_list(url)
+            if cur.get("title") and not (lst and lst["count"] > 1):
+                set_title(cur["title"], url)
+            refresh()
+
+    mw.taskman.run_in_background(
+        lambda: spotify.web_resolve(ADDON_DIR, url, shuffle=shuffle, start_pos=start_pos), done)
+
+
+def _push_spotify_state(st: dict) -> None:
+    if mw.state not in ("review", "overview") or not getattr(mw, "web", None):
+        return
+    c = conf()
+    if not c.get("on") or not any(spotify.is_spotify_app(u) for u in active_urls(c)):
+        return
+    t = st.get("title") or ""
+    a = st.get("artist") or ""
+    track_title = f"{t} — {a}" if (t and a) else (t or ("Spotify — Open Spotify to play" if not st.get("running") else "Spotify"))
+    qv = _queue_view(c, spotify.APP_URL)
+    up = _up_next_info(c, spotify.APP_URL) or {}
+    payload = {
+        "url": spotify.APP_URL,
+        "cover": st.get("cover") or "",
+        "bg": st.get("bg") or "",
+        "bg_tint": st.get("bg_tint") or "",
+        "title": track_title,
+        "duration": float(st.get("duration") or 0),
+        "time": float(st.get("position") or 0),
+        "playing": bool(st.get("playing")),
+        "running": bool(st.get("running")),
+        "shuffling": bool(st.get("shuffling")),
+        "queue_view": qv,
+        "up_next_title": up.get("title") or "",
+    }
+    mw.web.eval("window.backdrop && backdrop.spotifyState(%s)" % json.dumps(payload).replace("</", "<\\/"))
+
+
+def _fetch_spotify_api_queue(force: bool = False) -> None:
+    global _spotify_queue_inflight, _spotify_queue_last_at, _spotify_last_queue_sig
+    if _spotify_queue_inflight or not spotify.api_is_connected(ADDON_DIR):
+        return
+    c = conf()
+    if not c.get("on") or not any(spotify.is_spotify_app(u) for u in active_urls(c)):
+        return
+    now = time.monotonic()
+    if not force and _spotify_queue_last_at > 0 and (now - _spotify_queue_last_at) < 4.0:
+        return
+    _spotify_queue_inflight = True
+    _spotify_queue_last_at = now
+
+    def done(fut):
+        global _spotify_queue_inflight, _spotify_last_queue_sig
+        _spotify_queue_inflight = False
+        try:
+            res = fut.result()
+        except Exception:
+            return
+        if not isinstance(res, dict):
+            return
+        sig = (tuple((it.get("uri"), it.get("title")) for it in (res.get("items") or [])), res.get("error") or "")
+        if force or sig != _spotify_last_queue_sig:
+            _spotify_last_queue_sig = sig
+            _push_spotify_state(spotify.app_cached_state())
+
+    mw.taskman.run_in_background(lambda f=force: spotify.api_fetch_queue(ADDON_DIR, force=f), done)
+
+
+def _fetch_spotify_app_visual(track_id: str) -> None:
+    if not track_id or track_id in _spotify_visual_inflight:
+        return
+    _spotify_visual_inflight.add(track_id)
+
+    def done(fut):
+        _spotify_visual_inflight.discard(track_id)
+        try:
+            vis = fut.result()
+        except Exception:
+            return
+        if not vis:
+            return
+        st = spotify.app_cached_state()
+        if st.get("track_id") == track_id:
+            if vis.get("bg"):
+                st["bg"] = vis["bg"]
+            if vis.get("bg_tint"):
+                st["bg_tint"] = vis["bg_tint"]
+            if not st.get("cover") and vis.get("cover"):
+                st["cover"] = vis["cover"]
+            _push_spotify_state(st)
+
+    mw.taskman.run_in_background(lambda: spotify.fetch_track_visual(track_id), done)
+
+
+def _poll_spotify_once() -> None:
+    global _spotify_polling, _spotify_last_sig, _spotify_last_pos, _spotify_last_at
+    if _spotify_polling:
+        return
+    if not conf().get("on") or not any(spotify.is_spotify_app(u) for u in active_urls()):
+        _sync_spotify_poller(False)
+        return
+    _spotify_polling = True
+
+    def done(fut):
+        global _spotify_polling, _spotify_last_sig, _spotify_last_pos, _spotify_last_at
+        _spotify_polling = False
+        try:
+            st = fut.result()
+        except Exception:
+            return
+        if not isinstance(st, dict):
+            return
+        if st.get("denied"):
+            _sync_spotify_poller(False)
+            tooltip("Allow Anki to control Spotify in System Settings → Privacy & Security → Automation.", period=7000)
+            return
+        tid = st.get("track_id") or ""
+        if st.get("running") and tid and not st.get("bg"):
+            _fetch_spotify_app_visual(tid)
+        now = time.monotonic()
+        pos = float(st.get("position") or 0)
+        sig = (bool(st.get("running")), st.get("state"), tid, st.get("cover") or "", st.get("bg") or "", st.get("bg_tint") or "", bool(st.get("shuffling")))
+        sig_changed = sig != _spotify_last_sig
+        expected = _spotify_last_pos + (now - _spotify_last_at if sig[1] == "playing" else 0.0)
+        if sig_changed or abs(pos - expected) > 2.2:
+            _spotify_last_sig = sig
+            _spotify_last_pos = pos
+            _spotify_last_at = now
+            _push_spotify_state(st)
+        if st.get("running") and spotify.api_is_connected(ADDON_DIR):
+            interval = 12.0 if sig[1] == "playing" else 30.0
+            if sig_changed or (now - _spotify_queue_last_at) >= interval:
+                _fetch_spotify_api_queue(force=sig_changed)
+
+    mw.taskman.run_in_background(spotify.app_poll, done)
+
+
+def _sync_spotify_poller(want_on: bool) -> None:
+    global _spotify_timer
+    if not want_on:
+        if _spotify_timer is not None:
+            try:
+                _spotify_timer.stop()
+            except Exception:
+                pass
+        return
+    try:
+        from aqt.qt import QTimer
+    except Exception:
+        return
+    if _spotify_timer is None:
+        try:
+            _spotify_timer = QTimer(mw)
+            _spotify_timer.setInterval(1500)
+            _spotify_timer.timeout.connect(_poll_spotify_once)
+        except Exception:
+            _spotify_timer = None
+            return
+    if not _spotify_timer.isActive():
+        _spotify_timer.start()
+    _poll_spotify_once()
+
+
+def _restore_spotify_duck(blocking: bool = False) -> None:
+    global _spotify_ducked, _spotify_pre_duck_vol
+    if not _spotify_ducked or _spotify_pre_duck_vol is None:
+        _spotify_ducked = False
+        _spotify_pre_duck_vol = None
+        return
+    vol = _spotify_pre_duck_vol
+    _spotify_ducked = False
+    _spotify_pre_duck_vol = None
+    if blocking:
+        spotify.app_cmd("volume", vol)
+    else:
+        mw.taskman.run_in_background(lambda v=vol: spotify.app_cmd("volume", v), lambda _f: None)
+
+
+def _handle_spotify_cmd(cmd: str, val=None) -> None:
+    if cmd not in ("play", "pause", "toggle", "next", "prev", "seek", "volume", "shuffle"):
+        return
+
+    def done(_fut):
+        try:
+            from aqt.qt import QTimer
+            QTimer.singleShot(250, _poll_spotify_once)
+        except Exception:
+            pass
+
+    mw.taskman.run_in_background(lambda: spotify.app_cmd(cmd, val), done)
+
+
+def _activate_spotify_app() -> None:
+    c = conf()
+    cur = active_urls(c) if c["on"] else []
+    if cur == [spotify.APP_URL]:
+        _poll_spotify_once()
+        return
+    play_url(spotify.APP_URL)
+    refresh()
+
+
+def handle_spotify_button() -> None:
+    """Connect to the native Spotify app (requiring installation first), or open Spotify when connected."""
+    if not spotify.app_installed():
+        if conf().get("spotify_connected"):
+            save(spotify_connected=False)
+            refresh()
+        try:
+            from aqt.qt import QMessageBox
+            box = QMessageBox(mw)
+            box.setWindowTitle("Spotify App Required")
+            box.setText(
+                "To connect Spotify to Backdrop Video, download and install the Spotify desktop app first.\n\n"
+                "Once it's installed, click the Spotify button again to connect. "
+                "(You can also open open.spotify.com inside Browse anytime.)"
+            )
+            dl_btn = box.addButton("Download Spotify", QMessageBox.ButtonRole.AcceptRole)
+            web_btn = box.addButton("Use Spotify Website", QMessageBox.ButtonRole.ActionRole)
+            box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(dl_btn)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is dl_btn:
+                _open_link(spotify.DOWNLOAD_URL)
+            elif clicked is web_btn:
+                open_browse("https://open.spotify.com")
+        except Exception:
+            tooltip("Download the Spotify desktop app first to connect Spotify.", period=5000)
+        return
+
+    if not conf().get("spotify_connected"):
+        try:
+            from aqt.qt import QMessageBox
+            box = QMessageBox(mw)
+            box.setWindowTitle("Connect Spotify")
+            box.setText(
+                "Connect your Spotify app to show the live album cover and album colors behind your cards, "
+                "with playback controls and auto-ducking in the sidebar.\n\n"
+                "macOS may ask once for permission to let Anki control Spotify."
+            )
+            conn_btn = box.addButton("Connect Spotify App", QMessageBox.ButtonRole.AcceptRole)
+            web_btn = box.addButton("Use Spotify Website", QMessageBox.ButtonRole.ActionRole)
+            box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(conn_btn)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is web_btn:
+                open_browse("https://open.spotify.com")
+                return
+            if clicked is not conn_btn:
+                return
+        except Exception:
+            pass
+        spotify.app_open()
+
+        def done(fut):
+            try:
+                st = fut.result()
+            except Exception:
+                st = {}
+            if isinstance(st, dict) and st.get("denied"):
+                tooltip("Allow Anki to control Spotify in System Settings → Privacy & Security → Automation.", period=7000)
+                return
+            save(spotify_connected=True)
+            _activate_spotify_app()
+
+        mw.taskman.run_in_background(spotify.app_connect_probe, done)
+        return
+
+    spotify.app_open()
+    _activate_spotify_app()
+
+
+def disconnect_spotify() -> None:
+    save(spotify_connected=False)
+    if spotify.APP_URL in active_urls():
+        remove_url(spotify.APP_URL)
+    _restore_spotify_duck()
+    refresh()
+
+
+def disconnect_spotify_queue() -> None:
+    """Sign out of Spotify Web API live queue without disconnecting the desktop app mirror."""
+    global _spotify_last_queue_sig, _spotify_queue_last_at
+    spotify.api_logout(ADDON_DIR)
+    _spotify_last_queue_sig = None
+    _spotify_queue_last_at = 0.0
+    if _dialog is not None and hasattr(_dialog, "_sync_spotify_queue_btn"):
+        try:
+            _dialog._sync_spotify_queue_btn()
+        except Exception:
+            pass
+    _push_spotify_state(spotify.app_cached_state())
+    refresh()
+
+
+class SpotifyQueueSetupDialog(QDialog):
+    """Guided 1-time PKCE setup to show the live Spotify Desktop App & phone Up Next queue."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Connect Spotify Live Queue")
+        self.setMinimumWidth(470)
+        self._stop_server = None
+        self._timeout_timer = None
+        self._poll_cb_timer = None
+        self._copy_timer = None
+        self._cb_lock = threading.Lock()
+        self._pending_cb = None
+        self._cb_handler = None
+        self._auth_in_progress = False
+        self._closed = False
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+
+        intro = QLabel(
+            "Spotify blocks desktop apps from reading your queue automatically, so syncing your live "
+            "Up Next queue (from your Mac or phone) takes a quick 2-minute free Spotify setup:"
+        )
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+
+        step1_row = QHBoxLayout()
+        step1_lbl = QLabel("<b>1.</b> Create a free app on the Spotify Developer Dashboard (any name):")
+        step1_lbl.setWordWrap(True)
+        self.dash_btn = QPushButton("Open Spotify Dashboard ↗")
+        self.dash_btn.setAutoDefault(False)
+        self.dash_btn.clicked.connect(lambda: _open_link(spotify.DEVELOPER_DASHBOARD_URL))
+        step1_row.addWidget(step1_lbl, 1)
+        step1_row.addWidget(self.dash_btn)
+        lay.addLayout(step1_row)
+
+        step2_lbl = QLabel(
+            "<b>2.</b> Under <b>Redirect URIs</b>, paste this exact address, click <b>Add</b>, "
+            "tick <b>Web API</b>, and click <b>Save</b>:"
+        )
+        step2_lbl.setWordWrap(True)
+        lay.addWidget(step2_lbl)
+
+        uri_row = QHBoxLayout()
+        self.uri_edit = QLineEdit(spotify.OAUTH_REDIRECT_URI)
+        self.uri_edit.setReadOnly(True)
+        self.copy_uri_btn = QPushButton("Copy Redirect URI")
+        self.copy_uri_btn.setAutoDefault(False)
+        self.copy_uri_btn.clicked.connect(self._copy_uri)
+        uri_row.addWidget(self.uri_edit, 1)
+        uri_row.addWidget(self.copy_uri_btn)
+        lay.addLayout(uri_row)
+
+        step3_lbl = QLabel("<b>3.</b> Open your app's <b>Settings</b>, copy its <b>Client ID</b>, and paste it below:")
+        step3_lbl.setWordWrap(True)
+        lay.addWidget(step3_lbl)
+
+        self.cid_edit = QLineEdit((conf().get("spotify_client_id") or "").strip())
+        self.cid_edit.setPlaceholderText("32-character Client ID (e.g. a1b2c3d4e5f6...)")
+        self.cid_edit.setClearButtonEnabled(True)
+        lay.addWidget(self.cid_edit)
+
+        self.status_lbl = QLabel("")
+        self.status_lbl.setWordWrap(True)
+        lay.addWidget(self.status_lbl)
+
+        btn_row = QHBoxLayout()
+        self.signout_btn = QPushButton("Sign Out")
+        self.signout_btn.setAutoDefault(False)
+        self.signout_btn.clicked.connect(self._sign_out)
+        btn_row.addWidget(self.signout_btn)
+        btn_row.addStretch()
+        self.cancel_btn = QPushButton("Close")
+        self.cancel_btn.setAutoDefault(False)
+        self.cancel_btn.clicked.connect(self.reject)
+        self.signin_btn = QPushButton("Sign in with Spotify")
+        self.signin_btn.setDefault(True)
+        self.signin_btn.setStyleSheet(
+            "QPushButton { background: #1DB954; color: #052e16; font-weight: 700; "
+            "padding: 6px 14px; border-radius: 6px; }"
+            "QPushButton:disabled { opacity: 0.55; }"
+        )
+        self.signin_btn.clicked.connect(self._start_auth)
+        btn_row.addWidget(self.cancel_btn)
+        btn_row.addWidget(self.signin_btn)
+        lay.addLayout(btn_row)
+
+        self._sync_status()
+
+    def _sync_status(self) -> None:
+        connected = spotify.api_is_connected(ADDON_DIR)
+        self.signout_btn.setVisible(connected)
+        if connected:
+            self.status_lbl.setStyleSheet("color: #16a34a; font-weight: 600;")
+            self.status_lbl.setText("✓ Spotify live queue is connected (synced with Spotify Desktop App & phone).")
+            self.signin_btn.setText("Reconnect Account")
+        else:
+            err = spotify.api_cached_queue().get("error") or ""
+            if err == "expired":
+                self.status_lbl.setStyleSheet("color: #dc2626;")
+                self.status_lbl.setText("Session expired — click Sign in with Spotify to reconnect.")
+            else:
+                self.status_lbl.setStyleSheet("color: gray; font-size: 11px;")
+                self.status_lbl.setText("No Client Secret needed. Tokens stay local on your computer only.")
+            self.signin_btn.setText("Sign in with Spotify")
+
+    def _copy_uri(self) -> None:
+        try:
+            mw.app.clipboard().setText(spotify.OAUTH_REDIRECT_URI)
+        except Exception:
+            pass
+        self.copy_uri_btn.setText("Copied ✓")
+        try:
+            from aqt.qt import QTimer
+            if self._copy_timer is not None:
+                self._copy_timer.stop()
+            self._copy_timer = QTimer(self)
+            self._copy_timer.setSingleShot(True)
+            self._copy_timer.timeout.connect(lambda: self.copy_uri_btn.setText("Copy Redirect URI"))
+            self._copy_timer.start(1800)
+        except Exception:
+            pass
+
+    def _cleanup_auth(self) -> None:
+        self._auth_in_progress = False
+        if self._poll_cb_timer is not None:
+            try:
+                self._poll_cb_timer.stop()
+            except Exception:
+                pass
+            self._poll_cb_timer = None
+        with self._cb_lock:
+            self._pending_cb = None
+            self._cb_handler = None
+        if self._timeout_timer is not None:
+            try:
+                self._timeout_timer.stop()
+            except Exception:
+                pass
+            self._timeout_timer = None
+        if self._stop_server is not None:
+            try:
+                self._stop_server()
+            except Exception:
+                pass
+            self._stop_server = None
+
+    def _consume_cb(self) -> None:
+        with self._cb_lock:
+            res = self._pending_cb
+            handler = self._cb_handler
+            if res is None:
+                return
+            self._pending_cb = None
+            self._cb_handler = None
+        if self._poll_cb_timer is not None:
+            try:
+                self._poll_cb_timer.stop()
+            except Exception:
+                pass
+            self._poll_cb_timer = None
+        if callable(handler):
+            handler(res)
+
+    def _sign_out(self) -> None:
+        self._cleanup_auth()
+        disconnect_spotify_queue()
+        self._sync_status()
+        tooltip("Signed out of Spotify live queue.")
+
+    def _start_auth(self) -> None:
+        cid = spotify.validate_client_id(self.cid_edit.text())
+        if not cid:
+            self.status_lbl.setStyleSheet("color: #dc2626;")
+            self.status_lbl.setText("Paste your 32-character Client ID from your Spotify app Settings (no spaces, not Client Secret).")
+            self.cid_edit.setFocus()
+            return
+        save(spotify_client_id=cid)
+        self._cleanup_auth()
+        import secrets as _secrets
+        state = _secrets.token_urlsafe(24)
+        verifier, challenge = spotify.api_make_pkce()
+        self._auth_in_progress = True
+        self.signin_btn.setEnabled(False)
+        self.status_lbl.setStyleSheet("color: #2563eb;")
+        self.status_lbl.setText("Waiting for approval in your browser…")
+
+        def finish_on_ui(res: dict) -> None:
+            if self._closed:
+                return
+            if res.get("error"):
+                self._cleanup_auth()
+                self.signin_btn.setEnabled(True)
+                self.status_lbl.setStyleSheet("color: #dc2626;")
+                self.status_lbl.setText(f"Spotify sign-in failed: {res['error']}")
+                return
+            code = res.get("code") or ""
+            self.status_lbl.setStyleSheet("color: #2563eb;")
+            self.status_lbl.setText("Finishing sign-in…")
+
+            def done_ex(fut) -> None:
+                self._cleanup_auth()
+                if self._closed:
+                    return
+                self.signin_btn.setEnabled(True)
+                try:
+                    ex = fut.result()
+                except Exception as e:
+                    ex = {"ok": False, "error": str(e)}
+                if not ex.get("ok"):
+                    self.status_lbl.setStyleSheet("color: #dc2626;")
+                    self.status_lbl.setText(f"Could not finish sign-in: {ex.get('error') or 'unknown error'}")
+                    return
+                global _spotify_last_queue_sig, _spotify_queue_last_at
+                _spotify_last_queue_sig = None
+                _spotify_queue_last_at = 0.0
+                self._sync_status()
+                if _dialog is not None and hasattr(_dialog, "_sync_spotify_queue_btn"):
+                    try:
+                        _dialog._sync_spotify_queue_btn()
+                    except Exception:
+                        pass
+                _fetch_spotify_api_queue(force=True)
+                refresh()
+                tooltip("Spotify live queue connected!")
+                self.accept()
+
+            mw.taskman.run_in_background(
+                lambda: spotify.api_exchange_code(ADDON_DIR, cid, code, redirect_uri, verifier),
+                done_ex,
+            )
+
+        with self._cb_lock:
+            self._pending_cb = None
+            self._cb_handler = finish_on_ui
+
+        def on_cb(res: dict) -> None:
+            with self._cb_lock:
+                self._pending_cb = res
+            tm = getattr(mw, "taskman", None)
+            if tm is not None and hasattr(tm, "run_on_main"):
+                try:
+                    tm.run_on_main(self._consume_cb)
+                except Exception:
+                    pass
+
+        try:
+            _srv, redirect_uri, stop_fn = spotify.api_start_callback_server(state, on_cb)
+        except Exception as e:
+            self._cleanup_auth()
+            self.signin_btn.setEnabled(True)
+            self.status_lbl.setStyleSheet("color: #dc2626;")
+            self.status_lbl.setText(f"Could not start local sign-in listener: {e}")
+            return
+
+        self._stop_server = stop_fn
+        try:
+            from aqt.qt import QTimer
+            self._poll_cb_timer = QTimer(self)
+            self._poll_cb_timer.setInterval(150)
+            self._poll_cb_timer.timeout.connect(self._consume_cb)
+            self._poll_cb_timer.start()
+
+            self._timeout_timer = QTimer(self)
+            self._timeout_timer.setSingleShot(True)
+
+            def on_timeout() -> None:
+                if self._auth_in_progress:
+                    self._cleanup_auth()
+                    self.signin_btn.setEnabled(True)
+                    self.status_lbl.setStyleSheet("color: #dc2626;")
+                    self.status_lbl.setText("Timed out waiting for browser approval. Click Sign in with Spotify to try again.")
+
+            self._timeout_timer.timeout.connect(on_timeout)
+            self._timeout_timer.start(180_000)
+        except Exception:
+            pass
+        _open_link(spotify.api_authorize_url(cid, redirect_uri, challenge, state))
+
+    def done(self, result: int) -> None:
+        self._closed = True
+        self._cleanup_auth()
+        if self._copy_timer is not None:
+            try:
+                self._copy_timer.stop()
+            except Exception:
+                pass
+        global _spotify_queue_dialog
+        if _spotify_queue_dialog is self:
+            _spotify_queue_dialog = None
+        super().done(result)
+
+
+def open_spotify_queue_setup() -> None:
+    global _spotify_queue_dialog
+    if _spotify_queue_dialog is not None:
+        try:
+            _spotify_queue_dialog.raise_()
+            _spotify_queue_dialog.activateWindow()
+            return
+        except Exception:
+            _spotify_queue_dialog = None
+    _spotify_queue_dialog = SpotifyQueueSetupDialog(mw)
+    _spotify_queue_dialog.show()
+    _spotify_queue_dialog.raise_()
+    _spotify_queue_dialog.activateWindow()
+
+
+def _record_history(url: str, title: str = "") -> None:
+    u = (url or "").strip()
+    if not u or spotify.is_spotify_app(u):
+        return
+    if _play_history and _play_history[-1][0] == u:
+        return
+    _play_history.append((u, title or ""))
+    if len(_play_history) > 30:
+        del _play_history[:-30]
+
+
 def _swap_to(old: str, new: str, title: str = "", remember: bool = True) -> None:
     """Play `new` in `old`'s spot (a video ended or was skipped)."""
+    _record_history(old, _recent_title(conf(), old))
     if replace_url(old, new, remember=remember):
         if title:
             set_title(title, new)
         refresh(ask_live=True, only_url=new)
+
+
+def go_prev(url: str) -> None:
+    """Step back in a playlist/album/Spotify, or return to the previous single video/song (else restart from 0:00)."""
+    c = conf()
+    active = active_urls(c)
+    if not c["on"] or url not in active:
+        return
+    if spotify.is_spotify_app(url):
+        return _handle_spotify_cmd("prev")
+    sp_lst = spotify.web_list(url) if spotify.is_spotify(url) else None
+    yt_lst = live.yt_list(url)
+    alb = live.album(url)
+    if (sp_lst and sp_lst["count"] > 1) or (yt_lst and yt_lst["count"] > 1) or (alb and alb["count"] > 1):
+        return switch_album(url, -1)
+    active_set = set(active)
+    while _play_history:
+        prev_u, prev_t = _play_history.pop()
+        if prev_u and prev_u != url and prev_u not in active_set:
+            if replace_url(url, prev_u, remember=False):
+                if prev_t:
+                    set_title(prev_t, prev_u)
+                refresh(ask_live=True, only_url=prev_u)
+                return
+    _js_repeat(url)
 
 
 def advance(url: str, natural: bool = True) -> None:
@@ -1609,9 +2433,14 @@ def advance(url: str, natural: bool = True) -> None:
             return advance(url, natural) if q[1:] else None
         return _swap_to(url, nxt["url"], nxt["title"])
     mode = _end_mode(c)
+    if spotify.is_spotify_app(url):
+        if natural and mode == "repeat":
+            return _js_repeat(url)
+        return _handle_spotify_cmd("next")
     if natural and mode == "repeat":
         return _js_repeat(url)
-    lst = live.yt_list(url)
+    sp_lst = spotify.web_list(url) if spotify.is_spotify(url) else None
+    lst = sp_lst or live.yt_list(url)
     if lst and lst["count"] > 1 and (not lst["at_end"] or mode == "repeat"):
         return switch_album(url, 1)
     alb = live.album(url)
@@ -1694,19 +2523,41 @@ def queue_add(url: str, title: str = "", front: bool = False) -> bool:
 
 
 def set_shuffle(on: bool) -> None:
-    """Shuffle the playlist the first video is playing (remembered per playlist)."""
+    """Shuffle the active playlist, Spotify app, or queued links."""
     urls = active_urls()
     if not urls:
         return
-    pl_id, _ = live._yt_playlist_info(urls[0])
+    u0 = urls[0]
+    if spotify.is_spotify_app(u0):
+        _handle_spotify_cmd("shuffle", bool(on))
+        return
+    if spotify.is_spotify(u0):
+        lst = spotify.web_list(u0)
+        pl_id = (lst or {}).get("id") or ""
+        if not pl_id:
+            return
+        c = conf()
+        kept = {k: v for k, v in (c.get("shuffle") or {}).items() if isinstance(k, str) and v is True and k != pl_id}
+        if on:
+            kept[pl_id] = True
+        save(shuffle=dict(list(kept.items())[-100:]))
+        spotify.web_set_shuffle(u0, on)
+        return
+    pl_id, _ = live._yt_playlist_info(u0)
     if not pl_id:
+        c = conf()
+        q = _queue(c)
+        if on and len(q) >= 2:
+            import random
+            random.shuffle(q)
+            save(queue=q)
         return
     c = conf()
     kept = {k: v for k, v in (c.get("shuffle") or {}).items() if isinstance(k, str) and v is True and k != pl_id}
     if on:
         kept[pl_id] = True
     save(shuffle=dict(list(kept.items())[-100:]))
-    live.yt_set_shuffle(urls[0], on)
+    live.yt_set_shuffle(u0, on)
 
 
 def reset_all() -> None:
@@ -1716,9 +2567,11 @@ def reset_all() -> None:
         if live.ready(u):
             live.forget(u)
         live.yt_forget(u)
-        for d in (_retried, _yt_retried, _blocked):
+        if spotify.is_spotify(u):
+            spotify.web_forget(u, keep_list=True)
+        for d in (_retried, _yt_retried, _sp_retried, _blocked):
             d.pop(u, None)
-        for st in (_not_live, _yt_embed, _yt_live, _declined_urls, _looking, _yt_looking):
+        for st in (_not_live, _yt_embed, _yt_live, _declined_urls, _looking, _yt_looking, _sp_looking, _sp_failed):
             st.discard(u)
     live.stop_all()
     tooltip("Reloading…", period=2000)
@@ -1729,6 +2582,36 @@ def switch_album(url: str, step: int) -> None:
     """Play the next (step 1) or previous (-1) video of an album link; a finished one moves on by itself."""
     global position
     if url in _switching:
+        return
+    if spotify.is_spotify_app(url):
+        _handle_spotify_cmd("next" if step > 0 else "prev")
+        return
+    if spotify.is_spotify(url) and spotify.web_list(url) and url in active_urls():
+        _sp_failed.discard(url)
+        _switching.add(url)
+
+        def done_sp(fut):
+            global position
+            _switching.discard(url)
+            try:
+                fut.result()
+            except Exception:
+                tooltip("Couldn't switch Spotify track.", period=4000)
+                refresh()
+                return
+            _positions[url] = 0.0
+            c = conf()
+            if url == c.get("url"):
+                position = 0.0
+                save_position()
+            lst = spotify.web_list(url)
+            if lst:
+                playing = set(active_urls(c))
+                kept = {u: i for u, i in (c["album_pos"] or {}).items() if u in playing}
+                save(album_pos={**kept, url: lst.get("index", 0)})
+            refresh()
+
+        mw.taskman.run_in_background(lambda: spotify.web_step(ADDON_DIR, url, step), done_sp)
         return
     if live.yt_list(url) and url in active_urls():
         live.yt_list_step(url, step)
@@ -1800,6 +2683,9 @@ def try_live(s: dict, prompt_if_missing: bool = False, only_url: str = None) -> 
             continue
         if slot.get("ytwait"):
             go_yt(url)
+            continue
+        if slot.get("spwait"):
+            go_spotify(url, prompt_if_missing=prompt_if_missing)
             continue
         if slot.get("convert"):
             go_live(url, quiet=True)
@@ -1900,18 +2786,25 @@ def play_url(url: str) -> None:
     url = url.strip()
     _not_live.discard(url)
     _declined_urls.discard(url)
+    _sp_failed.discard(url)
     live.forget(url)
     _note_played(url)
     c = conf()
+    if c.get("on") and c.get("url") and c["url"] != url:
+        _record_history(c["url"], c.get("title") or "")
     for prev in active_urls(c):
         if prev != url:
             live.forget(prev)
+            if spotify.is_spotify(prev):
+                spotify.web_forget(prev)
+            if spotify.is_spotify_app(prev):
+                _restore_spotify_duck()
             _positions.pop(prev, None)
     if url != c["url"]:
         position = 0.0
         _positions.pop(url, None)
     recent = _remember_recent(c, url)
-    title = recent[0]["title"]
+    title = _recent_title(c, url) if spotify.is_spotify_app(url) else (recent[0]["title"] if recent else "")
     save(url=url, urls=[url], muted=[], held=[], on=True, paused=False, title=title, recent=recent)
 
 
@@ -1938,11 +2831,16 @@ def play_urls(urls: list) -> bool:
     for prev in active_urls(c):
         if prev not in keep:
             live.forget(prev)
+            if spotify.is_spotify(prev):
+                spotify.web_forget(prev)
+            if spotify.is_spotify_app(prev):
+                _restore_spotify_duck()
             _positions.pop(prev, None)
     recent = list(c.get("recent") or [])
     for u in reversed(cleaned):
         _not_live.discard(u)
         _declined_urls.discard(u)
+        _sp_failed.discard(u)
         recent = _remember_recent({**c, "recent": recent}, u)
     position = float(_positions.get(cleaned[0], 0.0))
     primary = cleaned[0]
@@ -1964,6 +2862,7 @@ def add_url(url: str) -> bool:
         return False
     _not_live.discard(url)
     _declined_urls.discard(url)
+    _sp_failed.discard(url)
     live.forget(url)
     _note_played(url)
     _positions.pop(url, None)
@@ -1992,9 +2891,14 @@ def replace_url(old: str, new: str, remember: bool = True) -> bool:
         return False
     for u in (old, new):
         live.forget(u)
+        if spotify.is_spotify(u):
+            spotify.web_forget(u)
         _positions.pop(u, None)
+    if spotify.is_spotify_app(old) and not spotify.is_spotify_app(new):
+        _restore_spotify_duck()
     _not_live.discard(new)
     _declined_urls.discard(new)
+    _sp_failed.discard(new)
     _note_played(new)
     new_urls = [new if u == old else u for u in cur]
     keep = lambda key: [u for u in (c.get(key) or []) if u in new_urls and u != new]
@@ -2012,6 +2916,10 @@ def remove_url(url: str) -> None:
     c = conf()
     cur = active_urls(c)
     live.forget(url)
+    if spotify.is_spotify(url):
+        spotify.web_forget(url)
+    if spotify.is_spotify_app(url):
+        _restore_spotify_duck()
     _positions.pop(url, None)
     new_urls = [u for u in cur if u != url]
     muted = [u for u in (c.get("muted") or []) if u in new_urls]
@@ -2108,6 +3016,98 @@ def apply(changes: dict) -> None:
     if changes.get("queue_clear") is True:
         save(queue=[])
         refresh()
+    qm = changes.get("queue_move")
+    if (isinstance(qm, dict) and isinstance(qm.get("source"), str)
+            and isinstance(qm.get("from"), int) and not isinstance(qm.get("from"), bool)
+            and isinstance(qm.get("to"), int) and not isinstance(qm.get("to"), bool)):
+        src, f_i, t_i = qm["source"], qm["from"], qm["to"]
+        c0 = conf()
+        u0 = (active_urls(c0) or [""])[0]
+        moved = False
+        if src == "queue":
+            q = _queue(c0)
+            if 0 <= f_i < len(q) and 0 <= t_i < len(q) and f_i != t_i:
+                q.insert(t_i, q.pop(f_i))
+                save(queue=q)
+                moved = True
+        elif src == "playlist" and u0:
+            if spotify.is_spotify(u0):
+                moved = spotify.web_move(u0, f_i, t_i)
+            elif live.is_youtube(u0):
+                moved = live.yt_list_move(u0, f_i, t_i)
+        if moved:
+            refresh()
+    qr = changes.get("queue_remove")
+    if (isinstance(qr, dict) and isinstance(qr.get("source"), str)
+            and isinstance(qr.get("index"), int) and not isinstance(qr.get("index"), bool)):
+        src, idx = qr["source"], qr["index"]
+        c0 = conf()
+        u0 = (active_urls(c0) or [""])[0]
+        removed = False
+        if src == "queue":
+            q = _queue(c0)
+            if 0 <= idx < len(q):
+                q.pop(idx)
+                save(queue=q)
+                removed = True
+        elif src == "playlist" and u0:
+            if spotify.is_spotify(u0):
+                removed = spotify.web_remove(u0, idx)
+            elif live.is_youtube(u0):
+                removed = live.yt_list_remove(u0, idx)
+        if removed:
+            refresh()
+    qj = changes.get("queue_jump")
+    if (isinstance(qj, dict) and isinstance(qj.get("source"), str)
+            and isinstance(qj.get("index"), int) and not isinstance(qj.get("index"), bool)):
+        src, idx = qj["source"], qj["index"]
+        c0 = conf()
+        u0 = (active_urls(c0) or [""])[0]
+        if u0 and src == "queue":
+            q = _queue(c0)
+            if 0 <= idx < len(q):
+                picked = q.pop(idx)
+                save(queue=q)
+                _swap_to(u0, picked["url"], picked["title"])
+        elif u0 and src == "spotify_api" and spotify.is_spotify_app(u0):
+            uri = qj.get("uri") if isinstance(qj.get("uri"), str) else ""
+
+            def done_sp_jump(fut) -> None:
+                try:
+                    ok = fut.result()
+                except Exception:
+                    ok = False
+                if not ok:
+                    tooltip("Couldn't jump to that Spotify track.", period=3500)
+                    return
+                try:
+                    from aqt.qt import QTimer
+                    QTimer.singleShot(350, lambda: (_poll_spotify_once(), _fetch_spotify_api_queue(force=True)))
+                except Exception:
+                    pass
+
+            mw.taskman.run_in_background(lambda i=idx, u=uri: spotify.api_jump_queue(ADDON_DIR, i, u), done_sp_jump)
+        elif u0 and src == "playlist":
+            if spotify.is_spotify(u0) and spotify.web_list(u0):
+                _sp_failed.discard(u0)
+                if u0 not in _switching:
+                    _switching.add(u0)
+
+                    def done_jump(fut, u=u0):
+                        _switching.discard(u)
+                        try:
+                            fut.result()
+                        except Exception:
+                            tooltip("Couldn't switch Spotify track.", period=4000)
+                        refresh()
+
+                    mw.taskman.run_in_background(lambda u=u0, i=idx: spotify.web_jump(ADDON_DIR, u, i), done_jump)
+            elif live.is_youtube(u0) and live.yt_list_jump(u0, idx):
+                _positions[u0] = 0.0
+                if u0 == c0.get("url"):
+                    position = 0.0
+                    save_position()
+                refresh()
     if isinstance(changes.get("shuffle"), bool):
         set_shuffle(changes["shuffle"])
         refresh()
@@ -2141,9 +3141,12 @@ def apply(changes: dict) -> None:
             unsave_item.get("folder", ""), unsave_item.get("url", "")
         ) or folder_changed
     flags = {k: v for k, v in changes.items()
-             if k in ("on", "paused", "picture", "panel", "true_transparency", "auto_scale", "fill_screen", "side_by_side") and isinstance(v, bool)}
+             if k in ("on", "paused", "picture", "panel", "true_transparency", "auto_scale",
+                      "fill_screen", "side_by_side", "show_spotify_button", "show_mini_bar") and isinstance(v, bool)}
     if flags.get("on"):
         flags["paused"] = False
+    if flags.get("on") is False:
+        _restore_spotify_duck()
     numbers = {k: max(0, min(100, int(v))) for k, v in changes.items()
                if k in ("strength", "plate_opacity", "volume") and isinstance(v, (int, float))
                and not isinstance(v, bool) and math.isfinite(v)}
@@ -2189,6 +3192,8 @@ def apply(changes: dict) -> None:
             extra["speeds"] = dict(list({**kept_s, **got_s}.items())[-50:])
     if "side_position" in changes and isinstance(changes["side_position"], str) and changes["side_position"] in ("left", "right"):
         extra["side_position"] = changes["side_position"]
+    if "mini_position" in changes and isinstance(changes["mini_position"], str) and changes["mini_position"] in ("left", "right"):
+        extra["mini_position"] = changes["mini_position"]
     if "peek_key" in changes and isinstance(changes["peek_key"], str):
         extra["peek_key"] = _norm_peek_key(changes["peek_key"])
     if "dialog_shortcut" in changes and isinstance(changes["dialog_shortcut"], str):
@@ -2216,7 +3221,7 @@ def apply(changes: dict) -> None:
         extra["held"] = [u for u in changes["held"] if isinstance(u, str) and u in active][:MAX_STREAMS]
     save(**flags, **numbers, **extra)
     if _dialog is not None:
-        for key in ("true_transparency", "side_by_side", "auto_scale", "fill_screen"):
+        for key in ("true_transparency", "side_by_side", "auto_scale", "fill_screen", "show_spotify_button", "show_mini_bar"):
             if key in flags:
                 cb = getattr(_dialog, key)
                 cb.blockSignals(True)
@@ -2224,10 +3229,12 @@ def apply(changes: dict) -> None:
                 cb.blockSignals(False)
         if "auto_scale" in flags or "card_scale" in extra:
             _dialog._sync_card_scale_ui(conf())
+        if "show_mini_bar" in flags and hasattr(_dialog, "mini_position"):
+            _dialog.mini_position.setEnabled(flags["show_mini_bar"])
     target_new = url or added_url
     if (target_new or played_multi or removed_url or forgot_recent or folder_changed
-            or "on" in flags or "side_by_side" in flags or "urls" in extra
-            or "side_position" in extra or "peek_key" in extra):
+            or "on" in flags or "side_by_side" in flags or "show_spotify_button" in flags or "show_mini_bar" in flags
+            or "urls" in extra or "side_position" in extra or "mini_position" in extra or "peek_key" in extra):
         refresh(ask_live=bool(target_new or played_multi), only_url=None if played_multi else (target_new or None))
     quality = changes.get("quality")
     if isinstance(quality, str) and quality in VALID_QUALITIES:
@@ -2271,6 +3278,9 @@ def on_state_will_change(new_state: str, old_state: str) -> None:
         _peek_locked = False
         if getattr(mw, "web", None):
             mw.web.eval("window.backdrop && backdrop.peek(false)")
+    if new_state not in ("review", "overview"):
+        _sync_spotify_poller(False)
+        _restore_spotify_duck()
     if _break_mode:  # leaving the screen ends the break
         if _break_from_review:
             _review_chrome(False)
@@ -2286,6 +3296,8 @@ def on_profile_will_close() -> None:
         except Exception:
             pass
     _stop_break_timer()
+    _sync_spotify_poller(False)
+    _restore_spotify_duck(blocking=True)
     save_position()
     live.stop_all()
     global _live_pool
@@ -2297,8 +3309,21 @@ def on_profile_will_close() -> None:
 
 def duck(on: bool) -> None:
     """Card audio (sound files, Anki's text-to-speech) is easier to hear with the backdrop turned down meanwhile."""
-    if conf()["on"] and mw.state in ("review", "overview"):
+    global _spotify_ducked, _spotify_pre_duck_vol
+    c = conf()
+    if c["on"] and mw.state in ("review", "overview"):
         mw.web.eval("window.backdrop && backdrop.duck(%s)" % ("true" if on else "false"))
+    if c["on"] and spotify.APP_URL in active_urls(c):
+        if on and not _spotify_ducked:
+            st = spotify.app_cached_state()
+            vol = st.get("volume")
+            if st.get("running") and isinstance(vol, int) and not isinstance(vol, bool):
+                _spotify_pre_duck_vol = max(0, min(100, vol))
+                _spotify_ducked = True
+                target = max(0, round(_spotify_pre_duck_vol / 4))
+                mw.taskman.run_in_background(lambda v=target: spotify.app_cmd("volume", v), lambda _f: None)
+        elif not on and _spotify_ducked:
+            _restore_spotify_duck()
 
 
 def clipboard_link() -> str:
@@ -2443,6 +3468,27 @@ class BackdropDialog(QDialog):
         cs_lay.addWidget(self.card_scale, 1)
         cs_lay.addWidget(self.card_scale_lbl)
         cs_lay.addWidget(self.card_scale_reset)
+        self.show_spotify_button = QCheckBox("Show Spotify button in sidebar")
+        self.show_spotify_button.setChecked(bool(c.get("show_spotify_button", True)))
+        self.show_spotify_button.setToolTip("Show the Spotify quick button in the side controls panel. Uncheck to hide it.")
+        self.show_spotify_button.toggled.connect(lambda v: self.live(show_spotify_button=bool(v)))
+        self.show_mini_bar = QCheckBox("Show mini scrubber bar")
+        self.show_mini_bar.setChecked(bool(c.get("show_mini_bar", True)))
+        self.show_mini_bar.setToolTip("Show the compact scrubber bar and queue popup while studying.")
+        self.mini_position = QComboBox()
+        self.mini_position.addItem("Bottom right", "right")
+        self.mini_position.addItem("Bottom left", "left")
+        mp_idx = self.mini_position.findData(_norm_side_pos(c.get("mini_position")))
+        self.mini_position.setCurrentIndex(max(0, mp_idx))
+        self.mini_position.setToolTip("Corner for the mini scrubber bar and queue popup.")
+        self.mini_position.setEnabled(self.show_mini_bar.isChecked())
+        self.mini_position.currentIndexChanged.connect(lambda _i: self.live(mini_position=self.mini_position.currentData()))
+        self.show_mini_bar.toggled.connect(lambda v: (self.mini_position.setEnabled(bool(v)), self.live(show_mini_bar=bool(v))))
+        self.spotify_queue_btn = QPushButton()
+        self.spotify_queue_btn.setAutoDefault(False)
+        self.spotify_queue_btn.setToolTip("Sync your live Spotify Desktop App & phone Up Next queue into Backdrop Video.")
+        self.spotify_queue_btn.clicked.connect(open_spotify_queue_setup)
+        self._sync_spotify_queue_btn()
         self.peek_key = QComboBox()
         for label, value in PEEK_KEY_CHOICES:
             self.peek_key.addItem(label, value)
@@ -2518,6 +3564,10 @@ class BackdropDialog(QDialog):
         form.addRow("Side position", self.side_position)
         form.addRow("", self.auto_scale)
         form.addRow("", self.card_scale_box)
+        form.addRow("", self.show_spotify_button)
+        form.addRow("", self.show_mini_bar)
+        form.addRow("Scrubber position", self.mini_position)
+        form.addRow("Spotify queue", self.spotify_queue_btn)
         form.addRow("Volume", self.volume)
         form.addRow("Stream quality", self.quality)
         form.addRow("Frame rate", self.fps)
@@ -2630,6 +3680,10 @@ class BackdropDialog(QDialog):
             return
         set_quality(self.quality.currentData())
 
+    def _sync_spotify_queue_btn(self) -> None:
+        conn = spotify.api_is_connected(ADDON_DIR)
+        self.spotify_queue_btn.setText("Live Queue Connected ✓" if conn else "Connect Live Queue (optional)…")
+
     def _current_folder_name(self) -> str:
         return self.folder_combo.currentData() or ""
 
@@ -2656,13 +3710,14 @@ class BackdropDialog(QDialog):
                     widget.blockSignals(True)
                     widget.setValue(val)
                     widget.blockSignals(False)
-            for attr in ("true_transparency", "fill_screen", "side_by_side", "auto_scale"):
+            for attr in ("true_transparency", "fill_screen", "side_by_side", "auto_scale", "show_spotify_button", "show_mini_bar"):
                 cb = getattr(self, attr)
-                want = bool(c.get(attr))
+                want = bool(c.get(attr, True if attr in ("show_spotify_button", "show_mini_bar") else False))
                 if cb.isChecked() != want:
                     cb.blockSignals(True)
                     cb.setChecked(want)
                     cb.blockSignals(False)
+            self._sync_spotify_queue_btn()
             self._sync_card_scale_ui(c)
             q_idx = self.quality.findData(c["quality"])
             if q_idx >= 0 and self.quality.currentIndex() != q_idx:
@@ -2684,6 +3739,12 @@ class BackdropDialog(QDialog):
                 self.side_position.blockSignals(True)
                 self.side_position.setCurrentIndex(sp_idx)
                 self.side_position.blockSignals(False)
+            mp_idx = self.mini_position.findData(_norm_side_pos(c.get("mini_position")))
+            if mp_idx >= 0 and self.mini_position.currentIndex() != mp_idx:
+                self.mini_position.blockSignals(True)
+                self.mini_position.setCurrentIndex(mp_idx)
+                self.mini_position.blockSignals(False)
+            self.mini_position.setEnabled(self.show_mini_bar.isChecked())
             pk = _norm_peek_key(c.get("peek_key", "P"))
             pk_idx = self.peek_key.findData(pk)
             if pk_idx < 0:
@@ -2892,6 +3953,7 @@ class BackdropDialog(QDialog):
         mw.taskman.run_in_background(lambda: live.download_helper(ADDON_DIR), done)
 
     def turn_off(self) -> None:
+        _restore_spotify_duck()
         save(on=False)
         self.off.setEnabled(False)
         refresh()
@@ -3181,7 +4243,7 @@ def open_browse(url: str = None) -> None:
             if w is not None:
                 w.deleteLater()
         for label, site_url in (("YouTube", "https://www.youtube.com"), ("Twitch", "https://www.twitch.tv"),
-                                ("Google", "https://www.google.com")):
+                                ("Spotify", "https://open.spotify.com"), ("Google", "https://www.google.com")):
             btn = QPushButton(label)
             btn.setAutoDefault(False)
             btn.clicked.connect(lambda _c=False, u=site_url: jump(u))
@@ -3327,6 +4389,8 @@ def open_browse(url: str = None) -> None:
                 url = f"https://www.tiktok.com/search?q={q}"
             elif "kick.com" in host:
                 url = f"https://kick.com/search?query={q}"
+            elif "spotify.com" in host:
+                url = f"https://open.spotify.com/search/{quote(txt)}"
             else:
                 url = f"https://www.google.com/search?q={q}"
         v.setUrl(QUrl(url))
@@ -3373,27 +4437,43 @@ def open_browse(url: str = None) -> None:
         new_act.triggered.connect(prompt_new)
         menu.exec(save_b.mapToGlobal(save_b.rect().topLeft()))
 
+    def _with_spotify_scrape(v, url: str, finish) -> None:
+        if spotify.is_spotify(url):
+            try:
+                v.page().runJavaScript(
+                    spotify.BROWSE_SCRAPE_JS,
+                    lambda data: (spotify.remember_page_tracks(url, data), finish()),
+                )
+                return
+            except Exception:
+                pass
+        finish()
+
     def pick(replace: bool):
         v = current_view()
         url, _ = _current_page_info()
         if not v or not url:
             return
         _silence_view(v)
-        cap = max_streams(conf())
-        if replace:
-            play_url(url)
-            refresh(ask_live=True)
-            sync_buttons()
-            if tabs.count() <= 1:
-                dlg.accept()
+
+        def finish():
+            cap = max_streams(conf())
+            if replace:
+                play_url(url)
+                refresh(ask_live=True)
+                sync_buttons()
+                if tabs.count() <= 1:
+                    dlg.accept()
+                else:
+                    tooltip("Now playing this page in backdrop.", period=3000)
+            elif add_url(url):
+                refresh(ask_live=True, only_url=url)
+                sync_buttons()
+                tooltip(f"Added to backdrop ({len(active_urls())}/{cap})", period=3000)
             else:
-                tooltip("Now playing this page in backdrop.", period=3000)
-        elif add_url(url):
-            refresh(ask_live=True, only_url=url)
-            sync_buttons()
-            tooltip(f"Added to backdrop ({len(active_urls())}/{cap})", period=3000)
-        else:
-            tooltip(f"Already playing {cap} videos (or this link is already active).", period=4000)
+                tooltip(f"Already playing {cap} videos (or this link is already active).", period=4000)
+
+        _with_spotify_scrape(v, url, finish)
 
     def on_tab_changed(_idx: int) -> None:
         v = current_view()
@@ -3426,12 +4506,16 @@ def open_browse(url: str = None) -> None:
         if not v or not url:
             return
         _silence_view(v)
-        if replace_url(old, url):
-            refresh(ask_live=True, only_url=url)
-            sync_buttons()
-            tooltip("Swapped in this page; the other streams keep playing.", period=3000)
-        else:
-            tooltip("This page is already playing.", period=3000)
+
+        def finish():
+            if replace_url(old, url):
+                refresh(ask_live=True, only_url=url)
+                sync_buttons()
+                tooltip("Swapped in this page; the other streams keep playing.", period=3000)
+            else:
+                tooltip("This page is already playing.", period=3000)
+
+        _with_spotify_scrape(v, url, finish)
 
     replace_b.clicked.connect(replace_menu)
     add_b.clicked.connect(lambda: pick(False))

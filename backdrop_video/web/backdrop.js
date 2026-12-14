@@ -2,7 +2,7 @@
 // and adds a hideable quick-controls panel on the right edge.
 window.backdrop = (() => {
   const root = document.documentElement;
-  let cfg = null, layer = null, slots = [], time = 0, duration = 0, seeking = false, timer = null, fpsTimer = null, panel = null, breakPill = null, splitHandle = null;
+  let cfg = null, layer = null, slots = [], time = 0, duration = 0, seeking = false, timer = null, fpsTimer = null, panel = null, breakPill = null, splitHandle = null, miniBar = null, miniQueuePop = null, miniQueueOpen = false, qDrag = null;
   let openFolder = null, selectMode = false, savingItem = null, addingFolder = false, confirmDeleteFolder = null, activeTab = null;
   let renaming = null;  // {folder, url} of the saved link being renamed in the panel
   let replacing = null;  // {url, title}: max streams playing, picking which one this link replaces
@@ -11,6 +11,7 @@ window.backdrop = (() => {
   const maxSlots = () => (cfg && cfg.side_by_side ? 3 : 4);
   const guessAspect = (url) => {
     const u = (url || "").toLowerCase();
+    if (u === "spotify:app" || u.includes("open.spotify.com/")) return 1;
     if (/\/shorts\/|tiktok\.com|instagram\.com\/reels?\//.test(u)) return 9 / 16;
     return 16 / 9;
   };
@@ -93,12 +94,42 @@ window.backdrop = (() => {
   function sameSlot(slot, spec) {
     if (!slot || slot.url !== spec.url || slot.kind !== spec.kind) return false;
     const base = (src) => (src || "").split("?")[0];
+    if (slot.kind === "spotify") return !!slot.spApp === !!spec.app && (slot.spApp || (slot.audioSrc || "") === (spec.audio || ""));
     if (slot.yt || spec.yt) return slot.src === spec.src;
     return !(slot.live || spec.live) || base(slot.src) === base(spec.src);
   }
 
+  function applySpotifyVisuals(slot, spec) {
+    if (!slot || !slot.stage) return;
+    const cover = spec.cover || "";
+    const bg = spec.bg || "";
+    const tint = spec.bg_tint || "";
+    slot.cover = cover;
+    slot.bg = bg;
+    slot.bg_tint = tint;
+    if (bg) slot.stage.style.setProperty("--bd-sp-bg", bg);
+    else slot.stage.style.removeProperty("--bd-sp-bg");
+    if (tint) slot.stage.style.setProperty("--bd-sp-tint", tint);
+    else slot.stage.style.removeProperty("--bd-sp-tint");
+    if (slot.glow) {
+      slot.glow.style.backgroundImage = cover ? `url("${cover.replace(/"/g, '\\"')}")` : "";
+      slot.glow.hidden = !cover;
+    }
+    if (slot.artImg) {
+      if (cover) {
+        if (slot.artImg.getAttribute("src") !== cover) slot.artImg.src = cover;
+        slot.artImg.hidden = false;
+      } else {
+        slot.artImg.removeAttribute("src");
+        slot.artImg.hidden = true;
+      }
+    }
+    if (slot.spPlaceholder) slot.spPlaceholder.hidden = !!cover;
+  }
+
   function unmountSlot(slot) {
     if (slot.aTimer) clearInterval(slot.aTimer);
+    if (slot.spTimer) clearInterval(slot.spTimer);
     if (slot.audio) {
       slot.audio.pause();
       slot.audio.removeAttribute("src");
@@ -125,10 +156,89 @@ window.backdrop = (() => {
       // Several videos behind one link: {index, count}; YouTube playlists fill it in from the player.
       album: spec.album && spec.album.count > 1 ? spec.album : null,
       aspect: guessAspect(spec.url),
+      spwait: !!spec.spwait,
     };
     if (slot.vod && spec.duration > 0) slot.duration = spec.duration;
     let media;
-    if (spec.kind === "video") {
+    if (spec.kind === "spotify") {
+      const stage = document.createElement("div");
+      stage.className = "bd-spotify-stage";
+      const glow = document.createElement("div");
+      glow.className = "bd-spotify-glow";
+      glow.hidden = true;
+      const art = document.createElement("img");
+      art.className = "bd-spotify-art";
+      art.alt = "";
+      art.referrerPolicy = "no-referrer";
+      art.hidden = true;
+      const ph = document.createElement("div");
+      ph.className = "bd-spotify-placeholder";
+      ph.innerHTML = svg("spotify");
+      stage.append(glow, art, ph);
+      slot.stage = stage;
+      slot.glow = glow;
+      slot.artImg = art;
+      slot.spPlaceholder = ph;
+      slot.spApp = !!spec.app;
+      slot.audioSrc = spec.audio || "";
+      applySpotifyVisuals(slot, spec);
+      media = stage;
+      if (slot.spApp) {
+        slot.spPlaying = !!spec.playing;
+        slot.spRunning = !!spec.running;
+        slot.duration = spec.duration || 0;
+        slot.time = spec.start || 0;
+        slot.spTimer = setInterval(() => {
+          if (!cfg || !cfg.on || cfg.paused || slot.held || !slot.spPlaying || slot.seeking) return;
+          if (slot.duration > 0 && slot.time >= slot.duration) return;
+          slot.time += 1;
+          if (slots[0] === slot) time = slot.time;
+          updateSeek();
+        }, 1000);
+      } else if (spec.audio) {
+        const still = cfg.paused || slot.held;
+        const au = document.createElement("audio");
+        au.preload = "auto";
+        au.autoplay = !still;
+        slot.aconv = !!spec.aconv;
+        slot.aBase = (spec.audio || "").split("?")[0];
+        slot.aOff = slot.aconv ? Math.floor(spec.start || 0) : 0;
+        slot.speed = slotSpeed(slot.url);
+        slot.duration = spec.duration || 0;
+        au.src = (slot.aconv && slot.speed !== 1)
+          ? spec.audio + (spec.audio.includes("?") ? "&" : "?") + "speed=" + slot.speed
+          : spec.audio;
+        slot.audio = au;
+        au.addEventListener("loadedmetadata", () => {
+          if (!slot.aconv && Number.isFinite(au.duration) && au.duration > 0) {
+            slot.duration = au.duration;
+            if (slots[0] === slot) duration = slot.duration;
+            if (slot.start > 0 && slot.start < au.duration) au.currentTime = slot.start;
+            updateSeek();
+          }
+          if (!slot.aconv && slot.speed && Math.abs(au.playbackRate - slot.speed) > 0.01) au.playbackRate = slot.speed;
+          applySlotVolume(slot);
+          if (!cfg.paused && !slot.held && au.paused) au.play().catch(() => {});
+        });
+        au.addEventListener("timeupdate", () => {
+          if (!au.getAttribute("src") || slot.seeking || (slots[0] === slot && seeking)) return;
+          slot.time = slot.aconv ? (slot.aOff + au.currentTime * (slot.speed || 1)) : au.currentTime;
+          if (slots[0] === slot) time = slot.time;
+          updateSeek();
+        });
+        au.addEventListener("ended", () => {
+          if (slot.aconv && slot.duration > 0 && slot.time > 5 && slot.time < slot.duration - 15
+              && Math.abs(slot.time - (slot.lastDropTime ?? -999)) > 15) {
+            slot.lastDropTime = slot.time;
+            return seekSlotTo(slot, slot.time);
+          }
+          slot.lastDropTime = undefined;
+          endOf(slot);
+        });
+        au.addEventListener("error", () => send("backdrop:error:spotify:" + slot.url));
+        if (!still) au.play().catch(() => {});
+      }
+    } else if (spec.kind === "video") {
       media = document.createElement("video");
       const still = cfg.paused || slot.held;
       // Never loop by itself: when a video ends, endOf() decides (Repeat, the queue, a playlist, YouTube's Up next).
@@ -470,6 +580,16 @@ window.backdrop = (() => {
           existing.album = spec.album && spec.album.count > 1 ? spec.album : null;
           existing.albumBusy = false;  // a switch that failed leaves the same video: its picker works again
         }
+        if (existing.kind === "spotify") {
+          existing.spwait = !!spec.spwait;
+          applySpotifyVisuals(existing, spec);
+          if (existing.spApp) {
+            existing.spPlaying = !!spec.playing;
+            existing.spRunning = !!spec.running;
+            if (typeof spec.duration === "number") existing.duration = spec.duration;
+            if (typeof spec.start === "number") existing.time = spec.start;
+          }
+        }
         nextSlots.push(existing);
       } else {
         nextSlots.push(mountSlot(spec));
@@ -510,6 +630,7 @@ window.backdrop = (() => {
   }
 
   function stop() {
+    if (spVolTimer) { clearTimeout(spVolTimer); spVolTimer = null; }
     for (const s of slots) unmountSlot(s);
     slots = [];
     seekOpenSlots.clear();
@@ -525,6 +646,9 @@ window.backdrop = (() => {
     peekLocked = false;
     lastTapAt = 0;
     skipNextRelease = false;
+    miniQueueOpen = false;
+    if (miniQueuePop) miniQueuePop.hidden = true;
+    updateMini();
     if (lastReportedLock) {
       lastReportedLock = false;
       send("backdrop:peek_locked:0");
@@ -699,17 +823,47 @@ window.backdrop = (() => {
       }
     } else if (slot.kind === "youtube") {
       ytSend(slot, { event: "command", func: "setPlaybackRate", args: [rate] });
+    } else if (slot.kind === "spotify" && !slot.spApp && slot.audio) {
+      if (slot.aconv) {
+        if (restartConv && changed) {
+          slot.aOff = Math.floor(slot.time || 0);
+          const spd = Math.abs(rate - 1) > 0.01 ? "&speed=" + rate : "";
+          slot.audio.src = slot.aBase + "?start=" + slot.aOff + spd;
+          if (!cfg.paused && !slot.held) slot.audio.play().catch(() => {});
+        }
+      } else {
+        slot.audio.playbackRate = rate;
+      }
     } else if (slot.kind === "page" && slot.media.contentWindow) {
       try { slot.media.contentWindow.postMessage({ bdBridge: "rate", r: rate }, "*"); } catch (_) {}
     }
   }
 
-  function applySlotVolume(slot) {
+  let spVolTimer = null;
+  function sendSpotifyVol(v, immediate = false) {
+    if (spVolTimer) { clearTimeout(spVolTimer); spVolTimer = null; }
+    if (immediate) return send("backdrop:spotify_cmd:" + JSON.stringify({ cmd: "volume", val: v }));
+    spVolTimer = setTimeout(() => {
+      spVolTimer = null;
+      send("backdrop:spotify_cmd:" + JSON.stringify({ cmd: "volume", val: v }));
+    }, 140);
+  }
+
+  function applySlotVolume(slot, fromUser = false, immediate = false) {
     if (!slot || !slot.media || !cfg) return;
-    const base = slots.length > 1 ? Math.round(cfg.volume * slotLevel(slot.url) / 100) : cfg.volume;
+    const volPct = (typeof cfg.volume === "number" && Number.isFinite(cfg.volume)) ? cfg.volume : 50;
+    const base = slots.length > 1 ? Math.round(volPct * slotLevel(slot.url) / 100) : volPct;
     let v = isMuted(slot.url) || zoomPaused.has(slot.url) ? 0 : base;
     if (ducking.size) v = Math.round(v / 4);
-    if (slot.kind === "video" && slot.audio) {
+    v = Math.max(0, Math.min(100, Number.isFinite(v) ? v : 50));
+    if (slot.kind === "spotify") {
+      if (slot.spApp) {
+        if (fromUser) sendSpotifyVol(v, immediate);
+      } else if (slot.audio) {
+        slot.audio.muted = v === 0;
+        slot.audio.volume = v / 100;
+      }
+    } else if (slot.kind === "video" && slot.audio) {
       slot.media.muted = true;
       slot.audio.muted = v === 0;
       slot.audio.volume = v / 100;
@@ -724,9 +878,9 @@ window.backdrop = (() => {
     }
   }
 
-  function setVolume(v) {
+  function setVolume(v, fromUser = false, immediate = false) {
     if (cfg) cfg.volume = v;
-    for (const s of slots) applySlotVolume(s);
+    for (const s of slots) applySlotVolume(s, fromUser, immediate);
   }
 
   function setPaused(paused) {
@@ -758,8 +912,12 @@ window.backdrop = (() => {
 
   // A video's own Pause/Play (its row in Now Playing, or its tile during a break). With one video, or when it's the
   // last one still playing, this is the main Pause, so the main button and the break bar always agree.
-  const isStopped = (s) => !!(cfg.paused || s.held);
+  const isStopped = (s) => (s && s.spApp && s.spRunning) ? !s.spPlaying : !!(cfg.paused || (s && s.held));
   function toggleOne(s) {
+    if (slots.length === 1 && s.spApp && s.spRunning) {
+      setPaused(!!s.spPlaying);
+      return;
+    }
     const others = slots.filter((x) => x !== s);
     if (!isStopped(s)) {
       if (others.every(isStopped)) setPaused(true);  // the last one playing: same as the main Pause (Play resumes all)
@@ -787,6 +945,14 @@ window.backdrop = (() => {
   function pauseSlot(s) {
     if (!s.media) return;
     if (s.live) { holdFrame(s); unload(s); }
+    else if (s.kind === "spotify") {
+      if (s.spApp) {
+        s.spPlaying = false;
+        send("backdrop:spotify_cmd:" + JSON.stringify({ cmd: "pause" }));
+      } else if (s.audio) {
+        s.audio.pause();
+      }
+    }
     else if (s.kind === "video") { s.media.pause(); if (s.audio) s.audio.pause(); }
     else if (s.kind === "youtube") ytSend(s, { event: "command", func: "pauseVideo", args: [] });
     else if (s.kind === "page" && s.media.contentWindow) s.media.contentWindow.postMessage({ bdBridge: "pause" }, "*");
@@ -796,6 +962,14 @@ window.backdrop = (() => {
     if (!s.media) return;
     if (s.live && s.vod) restartAt(s, s.time || 0);  // picks up where it was
     else if (s.live) { s.media.src = s.src; releaseFrame(s); }  // a live stream rejoins where it is now
+    else if (s.kind === "spotify") {
+      if (s.spApp) {
+        s.spPlaying = true;
+        send("backdrop:spotify_cmd:" + JSON.stringify({ cmd: "play" }));
+      } else if (s.audio) {
+        s.audio.play().catch(() => {});
+      }
+    }
     else if (s.kind === "video") s.media.play().catch(() => {});
     else if (s.kind === "youtube") ytSend(s, { event: "command", func: "playVideo", args: [] });
     else if (s.kind === "page" && s.media.contentWindow) s.media.contentWindow.postMessage({ bdBridge: "play" }, "*");
@@ -1032,6 +1206,8 @@ window.backdrop = (() => {
       if (s.kind === "youtube" && s.album && s.album.index !== s.firstIndex) continue;
       if (s.kind === "video" && s.media && s.media.getAttribute("src") && !s.priming) {
         s.time = s.offset + s.media.currentTime * (s.vod ? (s.speed || 1) : 1);
+      } else if (s.kind === "spotify" && !s.spApp && s.audio && s.audio.getAttribute("src")) {
+        s.time = s.aconv ? (s.aOff + s.audio.currentTime * (s.speed || 1)) : s.audio.currentTime;
       }
       if (i === 0) time = s.time;
       if (s.time > 0) {
@@ -1121,6 +1297,7 @@ window.backdrop = (() => {
     volOff: '<path d="M11 5L6 9H2v6h4l5 4V5z M22 9l-6 6 M16 9l6 6"/>',
     close: '<path d="M9 6l6 6-6 6"/>',
     reset: '<path d="M4 12a8 8 0 1 0 2.4-5.7 M4 4v5h5"/>',
+    spotify: '<circle cx="12" cy="12" r="9"/><path d="M7.8 9.8c2.9-.8 6.1-.6 8.6.7 M8.4 13c2.3-.6 4.9-.4 7 .6 M9.1 16c1.7-.4 3.6-.3 5.2.4"/>',
   };
   const svg = (name) => `<svg viewBox="0 0 24 24" aria-hidden="true">${ICON[name]}</svg>`;
 
@@ -1188,6 +1365,163 @@ window.backdrop = (() => {
       });
       root.appendChild(splitHandle);
     }
+    if (!miniBar) {
+      miniBar = document.createElement("div");
+      miniBar.id = "bd-mini";
+      miniBar.hidden = true;
+      miniBar.innerHTML = `<div class="bd-mini-head">`
+        + `<span class="bd-mini-title"></span>`
+        + `<button type="button" class="bd-mini-qbtn" data-act="mini-queue" aria-label="Show queue" title="Show queue">▲</button>`
+        + `</div>`
+        + `<div class="bd-mini-ctrl">`
+        + `<button type="button" class="bd-mini-ico" data-act="mini-prev" aria-label="Previous video or song" title="Previous">⏮</button>`
+        + `<button type="button" class="bd-mini-skip" data-act="mini-back10" aria-label="Back 10 seconds" title="Back 10s">-10</button>`
+        + `<button type="button" class="bd-mini-pause" data-act="mini-pause" aria-label="Pause" title="Pause">${svg("pause")}</button>`
+        + `<span class="bd-mini-live" hidden><span class="bd-mini-dot"></span><span class="bd-mini-live-txt">Live</span></span>`
+        + `<input type="range" class="bd-mini-range" min="0" max="100" value="0" aria-label="Scrub position">`
+        + `<button type="button" class="bd-mini-skip" data-act="mini-fwd10" aria-label="Forward 10 seconds" title="Forward 10s">+10</button>`
+        + `<button type="button" class="bd-mini-ico" data-act="mini-next" aria-label="Next video or song" title="Next">⏭</button>`
+        + `</div>`;
+      miniBar.addEventListener("mousedown", (e) => {
+        if (!e.target.closest("input[type=range]")) e.preventDefault();
+      });
+      miniBar.addEventListener("click", (e) => {
+        const b = e.target.closest("[data-act]");
+        if (!b || !slots.length) return;
+        const s0 = slots[0];
+        const act = b.dataset.act;
+        if (act === "mini-prev") {
+          if (s0.album) albumStep(s0, -1);
+          else send("backdrop:prev:" + s0.url);
+        } else if (act === "mini-back10") {
+          if (canSlotSeek(s0)) seekSlotTo(s0, (s0.time || 0) - 10);
+        } else if (act === "mini-pause") {
+          toggleOne(s0);
+        } else if (act === "mini-fwd10") {
+          if (canSlotSeek(s0)) seekSlotTo(s0, (s0.time || 0) + 10);
+        } else if (act === "mini-next") {
+          if (s0.album) albumStep(s0, 1);
+          else send("backdrop:skip:" + s0.url);
+        } else if (act === "mini-queue") {
+          miniQueueOpen = !miniQueueOpen;
+          renderMiniQueue();
+          updateMini();
+          if (miniQueueOpen && s0.spApp) send("backdrop:spotify_queue_refresh");
+        }
+      });
+      const mr = miniBar.querySelector(".bd-mini-range");
+      mr.addEventListener("input", () => {
+        const s0 = slots[0];
+        if (!s0) return;
+        seeking = true;
+        s0.seeking = true;
+        mr.title = s0.duration > 0 ? `${fmtTime(+mr.value)} / ${fmtTime(s0.duration)}` : fmtTime(+mr.value);
+      });
+      mr.addEventListener("change", () => {
+        const s0 = slots[0];
+        seeking = false;
+        if (s0) {
+          s0.seeking = false;
+          seekSlotTo(s0, +mr.value);
+        }
+        mr.blur();
+      });
+      mr.addEventListener("pointerup", () => mr.blur());
+      root.appendChild(miniBar);
+    }
+    if (!miniQueuePop) {
+      miniQueuePop = document.createElement("div");
+      miniQueuePop.id = "bd-mini-queue";
+      miniQueuePop.hidden = true;
+      miniQueuePop.addEventListener("mousedown", (e) => e.preventDefault());
+      miniQueuePop.addEventListener("click", (e) => {
+        if (qDrag) return;
+        const b = e.target.closest("[data-act]");
+        if (!b) return;
+        const act = b.dataset.act;
+        if (act === "mini-queue") {
+          miniQueueOpen = false;
+          renderMiniQueue();
+          updateMini();
+        } else if (act === "shuffle") {
+          if (cfg && cfg.up_next) {
+            cfg.up_next.shuffle = !cfg.up_next.shuffle;
+            set({ shuffle: cfg.up_next.shuffle });
+            renderMiniQueue();
+            update();
+          }
+        } else if (act === "spotify") {
+          send("backdrop:spotify_btn");
+        } else if (act === "spotify-queue-auth") {
+          send("backdrop:spotify_queue_auth");
+        } else if (act === "q-refresh") {
+          send("backdrop:spotify_queue_refresh");
+        } else if (act === "q-jump") {
+          const row = b.closest(".bd-q-item");
+          if (row) {
+            const qj = { source: row.dataset.qSource, index: parseInt(row.dataset.qIndex, 10) };
+            if (row.dataset.qUri) qj.uri = row.dataset.qUri;
+            set({ queue_jump: qj });
+          }
+        } else if (act === "q-remove") {
+          const row = b.closest(".bd-q-item");
+          if (row) set({ queue_remove: { source: row.dataset.qSource, index: parseInt(row.dataset.qIndex, 10) } });
+        }
+      });
+      miniQueuePop.addEventListener("pointerdown", (e) => {
+        const handle = e.target.closest(".bd-q-drag");
+        if (!handle || e.button !== 0) return;
+        const row = handle.closest(".bd-q-item");
+        if (!row) return;
+        e.preventDefault();
+        try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+        const src = row.dataset.qSource;
+        const fromIdx = parseInt(row.dataset.qIndex, 10);
+        const siblings = Array.from(miniQueuePop.querySelectorAll(`.bd-q-item[data-q-source="${src}"]`));
+        qDrag = { handle, row, src, fromIdx, toIdx: fromIdx, siblings };
+        row.classList.add("bd-q-dragging");
+      });
+      miniQueuePop.addEventListener("pointermove", (e) => {
+        if (!qDrag) return;
+        const { siblings, row } = qDrag;
+        let best = qDrag.toIdx;
+        for (let i = 0; i < siblings.length; i++) {
+          const r = siblings[i].getBoundingClientRect();
+          if (e.clientY >= r.top && e.clientY <= r.bottom) {
+            best = i;
+            break;
+          }
+        }
+        if (best !== qDrag.toIdx) {
+          qDrag.toIdx = best;
+          for (const el of siblings) el.classList.remove("bd-q-over");
+          if (siblings[best] && siblings[best] !== row) siblings[best].classList.add("bd-q-over");
+        }
+      });
+      const endQDrag = () => {
+        if (!qDrag) return;
+        const { row, src, fromIdx, toIdx, siblings } = qDrag;
+        qDrag = null;
+        row.classList.remove("bd-q-dragging");
+        for (const el of siblings) el.classList.remove("bd-q-over");
+        if (fromIdx !== toIdx && Number.isFinite(fromIdx) && Number.isFinite(toIdx)) {
+          const items = (cfg && cfg.queue_view && cfg.queue_view.items) || [];
+          const sameSrc = items.filter((it) => it.source === src);
+          if (fromIdx >= 0 && fromIdx < sameSrc.length && toIdx >= 0 && toIdx < sameSrc.length) {
+            const moved = sameSrc.splice(fromIdx, 1)[0];
+            sameSrc.splice(toIdx, 0, moved);
+            sameSrc.forEach((it, idx) => { it.index = idx; });
+            const other = items.filter((it) => it.source !== src);
+            cfg.queue_view.items = src === "queue" ? [...sameSrc, ...other] : [...other, ...sameSrc];
+            renderMiniQueue();
+          }
+          set({ queue_move: { source: src, from: fromIdx, to: toIdx } });
+        }
+      };
+      miniQueuePop.addEventListener("pointerup", endQDrag);
+      miniQueuePop.addEventListener("pointercancel", endQDrag);
+      root.appendChild(miniQueuePop);
+    }
     if (panel) return;
     panel = document.createElement("div");
     panel.id = "bd-panel";
@@ -1214,13 +1548,19 @@ window.backdrop = (() => {
           <div class="bd-card bd-slots-card">
             <div class="bd-card-head">
               <span class="bd-label bd-slots-title">Now Playing</span>
-              <button type="button" class="bd-sec-btn" data-act="browse" title="Find or add another video">+ Browse</button>
+              <div class="bd-head-actions">
+                <button type="button" class="bd-sec-btn" data-act="browse" title="Find or add another video">+ Browse</button>
+                <button type="button" class="bd-sec-btn bd-spotify-btn" data-act="spotify" aria-label="Connect Spotify" title="Connect Spotify">${svg("spotify")}</button>
+              </div>
             </div>
             <div class="bd-slots"></div>
             <div class="bd-upnext" hidden></div>
             <div class="bd-empty-play" hidden>
               <span>No video playing yet.</span>
-              <button type="button" class="bd-primary-btn" data-act="browse">${svg("search")}<span>Browse Videos</span></button>
+              <div class="bd-empty-actions">
+                <button type="button" class="bd-primary-btn" data-act="browse">${svg("search")}<span>Browse Videos</span></button>
+                <button type="button" class="bd-sec-btn bd-spotify-btn" data-act="spotify" aria-label="Connect Spotify" title="Connect Spotify">${svg("spotify")}</button>
+              </div>
             </div>
           </div>
           <div class="bd-card bd-vol-card">
@@ -1378,7 +1718,7 @@ window.backdrop = (() => {
         const cur = new Set(cfg.muted || []);
         cur.has(u) ? cur.delete(u) : cur.add(u);
         cfg.muted = Array.from(cur);
-        setVolume(cfg.volume);
+        setVolume(cfg.volume, true, true);
         set({ muted: cfg.muted });
         update();
         return;
@@ -1572,6 +1912,8 @@ window.backdrop = (() => {
         updateCardScale();
         set({ panel: cfg.panel });
         if (cfg.panel) {
+          miniQueueOpen = false;
+          renderMiniQueue();
           send("backdrop:clip");
           askLive(true);  // dots right away (answers are cached in Python, so this is cheap)
         }
@@ -1602,17 +1944,40 @@ window.backdrop = (() => {
         send("backdrop:break:" + (nextBreak ? "1" : "0"));
       }
       if (act === "browse") send("backdrop:browse");
+      if (act === "spotify") send("backdrop:spotify_btn");
       if (act === "yt-signin") send("backdrop:yt_signin");
       if (act === "offer") set({ url: el.dataset.link });
     });
     panel.addEventListener("contextmenu", (e) => {
+      const spBtn = e.target.closest(".bd-spotify-btn");
+      if (spBtn && cfg && cfg.spotify_connected) {
+        e.preventDefault();
+        openSpotifyMenu(e.clientX, e.clientY);
+        return;
+      }
       const item = e.target.closest(".bd-item[data-url]");
       if (!item || !item.dataset.url) return;
       e.preventDefault();
       openMenu(item, e.clientX, e.clientY);
     });
-    document.addEventListener("mousedown", (e) => { if (menu && !menu.contains(e.target)) closeMenu(); }, true);
-    document.addEventListener("keydown", (e) => { if (menu && e.key === "Escape") closeMenu(); }, true);
+    document.addEventListener("mousedown", (e) => {
+      if (menu && !menu.contains(e.target)) closeMenu();
+      if (miniQueueOpen && miniQueuePop && !miniQueuePop.contains(e.target) && (!miniBar || !miniBar.contains(e.target))) {
+        miniQueueOpen = false;
+        renderMiniQueue();
+        updateMini();
+      }
+    }, true);
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if (menu) closeMenu();
+        if (miniQueueOpen) {
+          miniQueueOpen = false;
+          renderMiniQueue();
+          updateMini();
+        }
+      }
+    }, true);
     for (const range of panel.querySelectorAll("input[type=range]")) {
       const key = range.dataset.key;
       if (!key) continue;
@@ -1628,7 +1993,7 @@ window.backdrop = (() => {
         if (valEl) valEl.textContent = cfg[key] + "%";
         if (key === "strength" || key === "plate_opacity") style(cfg.strength);
         else if (key === "volume") {
-          setVolume(cfg.volume);
+          setVolume(cfg.volume, true, false);
           if (slots.length === 1) {
             const sv = panel.querySelector(".bd-slot-vol");
             if (sv) sv.value = String(cfg.volume);
@@ -1639,6 +2004,7 @@ window.backdrop = (() => {
       });
       range.addEventListener("change", () => {
         const val = key === "card_scale" ? manualCardScale() : +range.value;
+        if (key === "volume") setVolume(cfg.volume, true, true);
         set({ [key]: val });
         range.blur();
       });
@@ -1738,6 +2104,25 @@ window.backdrop = (() => {
     menu.style.left = Math.max(4, Math.min(x - r.left, r.width - menu.offsetWidth - 4)) + "px";
     menu.style.top = Math.max(4, Math.min(y - r.top, r.height - menu.offsetHeight - 4)) + "px";
   }
+  function openSpotifyMenu(x, y) {
+    closeMenu();
+    menuItem = { spotify: true };
+    menu = document.createElement("div");
+    menu.className = "bd-menu";
+    const qAuthLbl = (cfg && cfg.queue_view && cfg.queue_view.spotify_api_connected) ? "Spotify Live Queue…" : "Connect Live Queue…";
+    for (const [k, label] of [["spotify-open", "Open Spotify"], ["spotify-queue-auth", qAuthLbl], ["spotify-disconnect", "Disconnect Spotify"]]) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.dataset.act = "menu-pick";
+      b.dataset.pick = k;
+      b.textContent = label;
+      menu.appendChild(b);
+    }
+    panel.appendChild(menu);
+    const r = panel.getBoundingClientRect();
+    menu.style.left = Math.max(4, Math.min(x - r.left, r.width - menu.offsetWidth - 4)) + "px";
+    menu.style.top = Math.max(4, Math.min(y - r.top, r.height - menu.offsetHeight - 4)) + "px";
+  }
   function closeMenu() {
     if (menu) menu.remove();
     menu = null;
@@ -1746,6 +2131,9 @@ window.backdrop = (() => {
     const it = menuItem;
     closeMenu();
     if (!it) return;
+    if (k === "spotify-open") return send("backdrop:spotify_btn");
+    if (k === "spotify-queue-auth") return send("backdrop:spotify_queue_auth");
+    if (k === "spotify-disconnect") return send("backdrop:spotify_disconnect");
     if (k === "browse") return send("backdrop:browse_url:" + it.url);
     if (k === "clear") return set({ queue_clear: true });
     set({ queue_add: { url: it.url, title: it.title === it.url ? "" : it.title, front: k === "next" } });
@@ -1808,6 +2196,12 @@ window.backdrop = (() => {
     if (s.kind === "youtube") {
       ytSend(s, { event: "command", func: "seekTo", args: [0, true] });
       ytSend(s, { event: "command", func: "playVideo", args: [] });
+    } else if (s.kind === "spotify") {
+      if (s.spApp) seekSlotTo(s, 0);
+      else if (s.audio) {
+        if (s.aconv) seekSlotTo(s, 0);
+        else { s.audio.currentTime = 0; s.audio.play().catch(() => {}); }
+      }
     } else if (s.live && s.vod) restartAt(s, 0);
     else if (s.kind === "video" && !s.live) {
       s.media.currentTime = 0;
@@ -1825,11 +2219,19 @@ window.backdrop = (() => {
     for (const s of slots) {
       if (s.follow) s.follow();
       let t = 0, playing = false;
-      if (cfg.paused || s.held || s.priming || zoomPaused.has(s.url) || s.kind === "page" || !s.media) {
+      if (cfg.paused || s.held || s.priming || zoomPaused.has(s.url) || s.kind === "page" || s.spApp || !s.media) {
         s.stuckSince = 0;
         continue;
       }
-      if (s.kind === "video") {
+      if (s.kind === "spotify") {
+        if (!s.audio || !s.audio.getAttribute("src")) { s.stuckSince = 0; continue; }
+        t = s.time || 0;
+        playing = !s.audio.paused && !s.audio.ended;
+        if (!s.started) {
+          if (s.audio.readyState >= 2 && t > 0) s.started = true;
+          else continue;
+        }
+      } else if (s.kind === "video") {
         const m = s.media;
         if (!m.getAttribute("src")) { s.stuckSince = 0; continue; }
         t = m.currentTime;
@@ -1865,6 +2267,7 @@ window.backdrop = (() => {
     s.recoveries = (s.recoveries || []).filter((at) => Date.now() - at < 120000);
     s.recoveries.push(Date.now());
     if (s.kind === "youtube") return send("backdrop:error:ytstall:" + s.url);
+    if (s.kind === "spotify") return send("backdrop:error:spotify:" + s.url);
     if (s.yt) return send("backdrop:error:ytdirect:" + s.url);
     if (s.live) {
       if (s.recoveries.length > 2) return send("backdrop:error:stream:" + s.url);  // reconnecting didn't help
@@ -2275,8 +2678,16 @@ window.backdrop = (() => {
     updateHint();
     const slotsTitle = panel.querySelector(".bd-slots-title");
     if (slotsTitle) slotsTitle.textContent = cfg.on && slots.length ? `Now Playing (${slots.length}/${cap})` : "Now Playing";
-    const slotsAddBtn = panel.querySelector(".bd-slots-card .bd-sec-btn");
+    const slotsAddBtn = panel.querySelector(".bd-slots-card [data-act=browse]");
     if (slotsAddBtn) slotsAddBtn.hidden = !(cfg.on && slots.length < cap);
+    const showSp = cfg.show_spotify_button !== false;
+    const spConn = !!cfg.spotify_connected;
+    for (const spBtn of panel.querySelectorAll(".bd-spotify-btn")) {
+      spBtn.hidden = !showSp;
+      spBtn.classList.toggle("bd-connected", spConn);
+      spBtn.title = spConn ? "Open Spotify (right-click to disconnect)" : "Connect Spotify";
+      spBtn.setAttribute("aria-label", spConn ? "Open Spotify" : "Connect Spotify");
+    }
     const emptyPlay = panel.querySelector(".bd-empty-play");
     if (emptyPlay) emptyPlay.hidden = !!(cfg.on && slots.length >= 1);
     const slotsBox = panel.querySelector(".bd-slots");
@@ -2331,6 +2742,12 @@ window.backdrop = (() => {
             name.className = "bd-slot-name";
             name.textContent = s.title || shortLink(s.url);
             name.title = s.title || s.url;
+            if (s.spwait) {
+              const chip = document.createElement("span");
+              chip.className = "bd-slot-chip";
+              chip.textContent = "Loading…";
+              name.appendChild(chip);
+            }
           }
           top.appendChild(name);
           if (replacing) {
@@ -2412,28 +2829,31 @@ window.backdrop = (() => {
             }
             seekCtrl.appendChild(fwdBtn);
             seekBar.append(seekHead, seekCtrl);
-            const speedRow = document.createElement("div");
-            speedRow.className = "bd-speed-row";
-            const speedLbl = document.createElement("span");
-            speedLbl.className = "bd-speed-lbl";
-            speedLbl.textContent = "Speed";
-            speedRow.appendChild(speedLbl);
-            const curSpd = slotSpeed(s.url);
-            for (const sp of SPEEDS) {
-              const sb = document.createElement("button");
-              sb.type = "button";
-              sb.className = "bd-speed-pill" + (Math.abs(curSpd - sp) < 0.01 ? " bd-active" : "");
-              sb.dataset.act = "speed-slot";
-              sb.dataset.slotUrl = s.url;
-              sb.dataset.speed = String(sp);
-              sb.textContent = sp + "×";
-              sb.setAttribute("aria-pressed", Math.abs(curSpd - sp) < 0.01 ? "true" : "false");
-              speedRow.appendChild(sb);
+            if (!s.spApp) {
+              const speedRow = document.createElement("div");
+              speedRow.className = "bd-speed-row";
+              const speedLbl = document.createElement("span");
+              speedLbl.className = "bd-speed-lbl";
+              speedLbl.textContent = "Speed";
+              speedRow.appendChild(speedLbl);
+              const curSpd = slotSpeed(s.url);
+              for (const sp of SPEEDS) {
+                const sb = document.createElement("button");
+                sb.type = "button";
+                sb.className = "bd-speed-pill" + (Math.abs(curSpd - sp) < 0.01 ? " bd-active" : "");
+                sb.dataset.act = "speed-slot";
+                sb.dataset.slotUrl = s.url;
+                sb.dataset.speed = String(sp);
+                sb.textContent = sp + "×";
+                sb.setAttribute("aria-pressed", Math.abs(curSpd - sp) < 0.01 ? "true" : "false");
+                speedRow.appendChild(sb);
+              }
+              seekBar.appendChild(speedRow);
             }
-            seekBar.appendChild(speedRow);
             if (s.album) {
               const pick = document.createElement("div");
               pick.className = "bd-album";
+              const isSp = s.kind === "spotify";
               const mk = (delta, text, tip) => {
                 const b = document.createElement("button");
                 b.type = "button";
@@ -2448,28 +2868,14 @@ window.backdrop = (() => {
               };
               const lbl = document.createElement("span");
               lbl.className = "bd-album-lbl";
-              lbl.textContent = s.albumBusy ? "Loading…" : `Video ${s.album.index + 1} of ${s.album.count}`;
-              pick.append(mk(-1, "‹", "Previous video"), lbl, mk(1, "›", "Next video"));
+              lbl.textContent = s.albumBusy
+                ? "Loading…"
+                : (s.album.app ? "Spotify" : `${isSp ? "Track" : "Video"} ${s.album.index + 1} of ${s.album.count}`);
+              pick.append(mk(-1, "‹", isSp ? "Previous track" : "Previous video"), lbl, mk(1, "›", isSp ? "Next track" : "Next video"));
               seekBar.appendChild(pick);
             }
             row.appendChild(seekBar);
           } else {
-            const openBtn = document.createElement("button");
-            openBtn.type = "button";
-            openBtn.className = "bd-slot-btn bd-slot-open";
-            openBtn.dataset.act = "browse-url";
-            openBtn.dataset.browseUrl = s.url;
-            openBtn.title = "Open page in Browse";
-            openBtn.setAttribute("aria-label", "Open page in Browse");
-            openBtn.textContent = "↗";
-            const starBtn = document.createElement("button");
-            starBtn.type = "button";
-            starBtn.className = "bd-slot-btn bd-star" + (isSavedUrl(s.url) ? " bd-saved" : "");
-            starBtn.dataset.act = "open-save";
-            starBtn.dataset.saveUrl = s.url;
-            starBtn.dataset.saveTitle = s.title || "";
-            starBtn.title = "Save to folder";
-            starBtn.textContent = "★";
             const rmBtn = document.createElement("button");
             rmBtn.type = "button";
             rmBtn.className = "bd-slot-btn";
@@ -2483,7 +2889,27 @@ window.backdrop = (() => {
             holdBtn.dataset.act = "hold-slot";
             holdBtn.dataset.slotUrl = s.url;
             holdLook(holdBtn, s, "bd-slot-btn bd-slot-ico");
-            top.append(openBtn, starBtn, holdBtn, rmBtn);
+            if (s.spApp) {
+              top.append(holdBtn, rmBtn);
+            } else {
+              const openBtn = document.createElement("button");
+              openBtn.type = "button";
+              openBtn.className = "bd-slot-btn bd-slot-open";
+              openBtn.dataset.act = "browse-url";
+              openBtn.dataset.browseUrl = s.url;
+              openBtn.title = "Open page in Browse";
+              openBtn.setAttribute("aria-label", "Open page in Browse");
+              openBtn.textContent = "↗";
+              const starBtn = document.createElement("button");
+              starBtn.type = "button";
+              starBtn.className = "bd-slot-btn bd-star" + (isSavedUrl(s.url) ? " bd-saved" : "");
+              starBtn.dataset.act = "open-save";
+              starBtn.dataset.saveUrl = s.url;
+              starBtn.dataset.saveTitle = s.title || "";
+              starBtn.title = "Save to folder";
+              starBtn.textContent = "★";
+              top.append(openBtn, starBtn, holdBtn, rmBtn);
+            }
             row.appendChild(top);
           }
           // Every playing stream (live or VOD, 1 or multiple) gets inline Mute + Volume right on its row.
@@ -2525,19 +2951,21 @@ window.backdrop = (() => {
             }
             if (slots.length === 1) {
               cfg.volume = v;
-              setVolume(v);
+              setVolume(v, true, false);
               const mainVol = panel.querySelector('input[data-key="volume"]');
               if (mainVol) mainVol.value = String(v);
               const mainLbl = panel.querySelector('[data-val="volume"]');
               if (mainLbl) mainLbl.textContent = v + "%";
             } else {
               cfg.volumes = Object.assign({}, cfg.volumes || {}, { [s.url]: v });
-              applySlotVolume(s);
+              applySlotVolume(s, true, false);
             }
             volVal.textContent = isMuted(s.url) ? "Muted" : v + "%";
           });
           vol.addEventListener("change", () => {
             const v = +vol.value;
+            if (slots.length === 1) setVolume(v, true, true);
+            else applySlotVolume(s, true, true);
             const payload = slots.length === 1 ? { volume: v } : { volumes: { [s.url]: v } };
             if (unmutedByDrag) {
               payload.muted = cfg.muted;
@@ -2651,6 +3079,7 @@ window.backdrop = (() => {
     if (!s) return false;
     // Another website: its own video, reached through the bridge script (see BRIDGE_JS in __init__.py).
     if (s.kind === "page") return !!(s.bridge && !s.bridge.live && s.duration > 0 && Date.now() - s.bridge.at < 6000);
+    if (s.kind === "spotify") return s.spApp ? s.duration > 0 : !!s.audio;
     if (s.live) return !!s.vod;
     return !s.isLiveStream && (s.kind === "youtube" || s.kind === "video");
   }
@@ -2661,6 +3090,10 @@ window.backdrop = (() => {
     if (!s || !s.album || s.albumBusy || (step !== 1 && step !== -1)) return;
     if (s.kind === "youtube") {
       ytSend(s, { event: "command", func: step > 0 ? "nextVideo" : "previousVideo", args: [] });
+      return;
+    }
+    if (s.spApp) {
+      send("backdrop:album:" + JSON.stringify({ url: s.url, step }));
       return;
     }
     s.albumBusy = true;  // Python looks the new video up, then rebuilds this slot
@@ -2684,7 +3117,212 @@ window.backdrop = (() => {
     releaseFrame(s);
   }
 
+  function renderMiniQueue() {
+    if (!miniQueuePop) return;
+    const hide = !miniQueueOpen || !cfg || !cfg.on || !slots.length || cfg.show_mini_bar === false
+      || cfg.panel || root.classList.contains("bd-peek") || (root.classList.contains("bd-break") && root.classList.contains("bd-idle"));
+    miniQueuePop.hidden = !!hide;
+    if (hide) return;
+    miniQueuePop.classList.toggle("bd-dark", night());
+    miniQueuePop.classList.toggle("bd-mini-sp", slots[0].kind === "spotify");
+    miniQueuePop.classList.toggle("bd-mini-left", cfg.mini_position === "left");
+    miniQueuePop.textContent = "";
+
+    const head = document.createElement("div");
+    head.className = "bd-q-head";
+    const lbl = document.createElement("span");
+    lbl.className = "bd-q-head-lbl";
+    lbl.textContent = "Up Next Queue";
+    head.appendChild(lbl);
+    if (cfg.up_next && (cfg.up_next.shuffle === true || cfg.up_next.shuffle === false)) {
+      const sh = document.createElement("button");
+      sh.type = "button";
+      sh.className = "bd-q-btn bd-shuffle" + (cfg.up_next.shuffle ? " bd-active" : "");
+      sh.dataset.act = "shuffle";
+      sh.textContent = "⤨";
+      sh.title = cfg.up_next.shuffle ? "Shuffle is on" : "Shuffle";
+      sh.setAttribute("aria-pressed", cfg.up_next.shuffle ? "true" : "false");
+      head.appendChild(sh);
+    }
+    const cls = document.createElement("button");
+    cls.type = "button";
+    cls.className = "bd-q-btn";
+    cls.dataset.act = "mini-queue";
+    cls.textContent = "×";
+    cls.title = "Close queue";
+    head.appendChild(cls);
+    miniQueuePop.appendChild(head);
+
+    const list = document.createElement("div");
+    list.className = "bd-q-list";
+    const qv = cfg.queue_view || {};
+    const items = Array.isArray(qv.items) ? qv.items : [];
+    if (!items.length) {
+      const emp = document.createElement("div");
+      emp.className = "bd-q-empty";
+      if (qv.is_spotify_app) {
+        const spTxt = document.createElement("span");
+        const actRow = document.createElement("div");
+        actRow.className = "bd-q-actions";
+        const mkOpen = (primary = false) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = primary ? "bd-q-sp-btn" : "bd-sec-btn";
+          b.dataset.act = "spotify";
+          b.textContent = "Open Spotify";
+          return b;
+        };
+        const mkAuth = (label, primary = false) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = primary ? "bd-q-sp-btn" : "bd-sec-btn";
+          b.dataset.act = "spotify-queue-auth";
+          b.textContent = label;
+          return b;
+        };
+        const mkRef = (label) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "bd-sec-btn";
+          b.dataset.act = "q-refresh";
+          b.textContent = label;
+          return b;
+        };
+        if (!qv.spotify_api_connected) {
+          spTxt.textContent = "Queue is managed in your Spotify app.";
+          actRow.append(mkOpen(true), mkAuth("Sync queue (optional)", false));
+        } else if (qv.spotify_api_error === "expired") {
+          spTxt.textContent = "Spotify queue session expired — reconnect to resume.";
+          actRow.append(mkAuth("Reconnect Queue", true), mkOpen(false));
+        } else if (qv.spotify_api_error === "premium") {
+          spTxt.textContent = "Spotify Premium is required by Spotify for live queue access.";
+          actRow.append(mkOpen(true));
+        } else if (qv.spotify_api_error === "rate_limit") {
+          spTxt.textContent = "Spotify paused updates briefly — try again in a moment.";
+          actRow.append(mkRef("Retry"), mkOpen(false));
+        } else {
+          spTxt.textContent = "Nothing queued in Spotify right now.";
+          actRow.append(mkRef("Refresh"), mkOpen(false));
+        }
+        emp.append(spTxt, actRow);
+      } else {
+        emp.textContent = "Queue is empty — right-click a saved link to queue.";
+      }
+      list.appendChild(emp);
+    } else {
+      for (const it of items) {
+        const row = document.createElement("div");
+        row.className = "bd-q-item";
+        const src = it.source || "queue";
+        row.dataset.qSource = src;
+        row.dataset.qIndex = String(it.index ?? 0);
+        if (it.uri) row.dataset.qUri = it.uri;
+        const titleBtn = document.createElement("button");
+        titleBtn.type = "button";
+        titleBtn.className = "bd-q-title";
+        titleBtn.dataset.act = "q-jump";
+        titleBtn.textContent = it.title || it.url || it.uri || "Untitled";
+        titleBtn.title = "Play now: " + (it.title || it.url || it.uri || "");
+        if (src === "spotify_api") {
+          const num = document.createElement("span");
+          num.className = "bd-q-num";
+          num.textContent = String((it.index ?? 0) + 1);
+          row.append(num, titleBtn);
+        } else {
+          const drag = document.createElement("span");
+          drag.className = "bd-q-drag";
+          drag.title = "Drag to reorder";
+          drag.setAttribute("aria-label", "Drag to reorder");
+          drag.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h12 M2 8h12 M2 12h12"/></svg>';
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "bd-q-del";
+          delBtn.dataset.act = "q-remove";
+          delBtn.title = "Remove from queue";
+          delBtn.textContent = "×";
+          row.append(drag, titleBtn, delBtn);
+        }
+        list.appendChild(row);
+      }
+    }
+    miniQueuePop.appendChild(list);
+    if (qv.is_spotify_app && qv.spotify_api_connected && items.length) {
+      const foot = document.createElement("div");
+      foot.className = "bd-q-foot";
+      const fTxt = document.createElement("span");
+      fTxt.textContent = "Synced from Spotify · Click a song to play";
+      const refBtn = document.createElement("button");
+      refBtn.type = "button";
+      refBtn.className = "bd-q-btn";
+      refBtn.dataset.act = "q-refresh";
+      refBtn.textContent = "↻";
+      refBtn.title = "Refresh Spotify queue";
+      foot.append(fTxt, refBtn);
+      miniQueuePop.appendChild(foot);
+    }
+  }
+
+  function updateMini() {
+    if (!miniBar) return;
+    const show = !!(cfg && cfg.on && slots.length >= 1 && cfg.show_mini_bar !== false);
+    miniBar.hidden = !show;
+    if (!show) {
+      miniQueueOpen = false;
+      renderMiniQueue();
+      return;
+    }
+    const s = slots[0];
+    miniBar.classList.toggle("bd-dark", night());
+    miniBar.classList.toggle("bd-mini-sp", s.kind === "spotify");
+    miniBar.classList.toggle("bd-mini-left", cfg.mini_position === "left");
+    miniBar.classList.toggle("bd-q-open", miniQueueOpen);
+    const baseTitle = s.title || shortLink(s.url);
+    const titleEl = miniBar.querySelector(".bd-mini-title");
+    if (titleEl) titleEl.textContent = baseTitle;
+    const pauseBtn = miniBar.querySelector("[data-act=mini-pause]");
+    if (pauseBtn) {
+      const stopped = isStopped(s);
+      pauseBtn.innerHTML = svg(stopped ? "play" : "pause");
+      pauseBtn.title = stopped ? "Play" : "Pause";
+      pauseBtn.setAttribute("aria-label", stopped ? "Play" : "Pause");
+    }
+    const qBtn = miniBar.querySelector("[data-act=mini-queue]");
+    if (qBtn) {
+      const qCount = (cfg.queue_view && Array.isArray(cfg.queue_view.items)) ? cfg.queue_view.items.length : 0;
+      qBtn.textContent = miniQueueOpen ? "▾" : (qCount > 0 ? `▲ ${qCount}` : "▲");
+      qBtn.classList.toggle("bd-active", miniQueueOpen);
+      qBtn.title = miniQueueOpen ? "Hide queue" : "Show queue";
+    }
+    const seekable = canSlotSeek(s);
+    const hasDur = seekable && s.duration > 0;
+    const backBtn = miniBar.querySelector("[data-act=mini-back10]");
+    const fwdBtn = miniBar.querySelector("[data-act=mini-fwd10]");
+    const range = miniBar.querySelector(".bd-mini-range");
+    const liveBadge = miniBar.querySelector(".bd-mini-live");
+    const liveTxt = miniBar.querySelector(".bd-mini-live-txt");
+    if (backBtn) backBtn.hidden = !seekable;
+    if (fwdBtn) fwdBtn.hidden = !seekable;
+    if (range) {
+      range.hidden = !hasDur;
+      if (hasDur && !seeking && !s.seeking) {
+        const max = Math.max(1, Math.floor(s.duration || 100));
+        range.max = String(max);
+        if (document.activeElement !== range) range.value = String(Math.min(Math.floor(s.time || 0), max));
+        range.title = `${fmtTime(s.time)} / ${fmtTime(s.duration)}`;
+      }
+    }
+    if (liveBadge) {
+      liveBadge.hidden = hasDur;
+      if (!hasDur && liveTxt) {
+        liveTxt.textContent = s.spwait ? "Loading…" : (s.spApp ? "Spotify" : "Live");
+      }
+    }
+    miniBar.title = hasDur ? `${baseTitle} (${fmtTime(s.time)} / ${fmtTime(s.duration)})` : baseTitle;
+    if (miniQueueOpen && !qDrag) renderMiniQueue();
+  }
+
   function updateSeek() {
+    updateMini();
     if (!panel) return;
     const slotRows = panel.querySelectorAll(".bd-slot-row");
     for (const r of slotRows) {
@@ -2715,6 +3353,19 @@ window.backdrop = (() => {
     s.time = sec;
     if (slots[0] === s) time = sec;
     if (s.kind === "video" && s.media) s.live ? restartAt(s, sec) : (s.media.currentTime = sec);
+    if (s.kind === "spotify") {
+      if (s.spApp) send("backdrop:spotify_cmd:" + JSON.stringify({ cmd: "seek", val: sec }));
+      else if (s.audio) {
+        if (s.aconv) {
+          s.aOff = Math.floor(sec);
+          const spd = (s.speed && Math.abs(s.speed - 1) > 0.01) ? "&speed=" + s.speed : "";
+          s.audio.src = s.aBase + "?start=" + s.aOff + spd;
+          if (!cfg.paused && !s.held) s.audio.play().catch(() => {});
+        } else {
+          s.audio.currentTime = sec;
+        }
+      }
+    }
     if (s.kind === "youtube") ytSend(s, { event: "command", func: "seekTo", args: [sec, true] });
     if (s.kind === "page" && s.media && s.media.contentWindow) s.media.contentWindow.postMessage({ bdBridge: "seek", t: sec }, "*");
     if (slots[0] === s) send("backdrop:time:" + sec);
@@ -2750,6 +3401,10 @@ window.backdrop = (() => {
     if (!allowed) peekLocked = false;
     const active = allowed && (peekHeld || peekLocked);
     root.classList.toggle("bd-peek", active);
+    if (active && miniQueueOpen) {
+      miniQueueOpen = false;
+      renderMiniQueue();
+    }
     layoutSlots();
     updateCardScale();
     const lockedNow = peekLocked && active;
@@ -3111,6 +3766,8 @@ window.backdrop = (() => {
       platePending = false;
       readPlate();
       if (panel) panel.classList.toggle("bd-dark", night());
+      if (miniBar) miniBar.classList.toggle("bd-dark", night());
+      if (miniQueuePop) miniQueuePop.classList.toggle("bd-dark", night());
     });
   }
   function watchCards() {
@@ -3122,5 +3779,66 @@ window.backdrop = (() => {
     new MutationObserver(schedulePlate).observe(root, { attributes: true, attributeFilter: ["data-rf-theme"] });
   }
 
-  return { start, style, setVolume, duck, offer, peek, peekKey, liveStatus, closePanel, updateBreak, repeat, togglePanel: () => panel && panel.querySelector(".bd-tab").click() };
+  function spotifyState(data) {
+    if (!cfg || !cfg.on || !data || typeof data !== "object") return;
+    const s = slots.find((x) => x.spApp);
+    if (!s) return;
+    const wasSeekable = canSlotSeek(s);
+    applySpotifyVisuals(s, data);
+    if (typeof data.title === "string" && data.title) {
+      s.title = data.title;
+      if (slots[0] === s) cfg.title = s.title;
+    }
+    if (typeof data.duration === "number" && Number.isFinite(data.duration)) {
+      s.duration = Math.max(0, data.duration);
+      if (slots[0] === s) duration = s.duration;
+    }
+    if (typeof data.time === "number" && Number.isFinite(data.time) && !s.seeking) {
+      s.time = Math.max(0, data.time);
+      if (slots[0] === s) time = s.time;
+    }
+    s.spPlaying = !!data.playing;
+    s.spRunning = !!data.running;
+    if (typeof data.shuffling === "boolean") {
+      s.spShuffling = data.shuffling;
+      if (cfg.up_next && cfg.up_next.spotify_app) {
+        cfg.up_next.shuffle = data.shuffling;
+      }
+    }
+    if (data.queue_view && typeof data.queue_view === "object") {
+      cfg.queue_view = data.queue_view;
+    }
+    if (typeof data.up_next_title === "string" && cfg.up_next && cfg.up_next.spotify_app) {
+      cfg.up_next.title = data.up_next_title;
+    }
+    if (cfg.up_next && cfg.up_next.spotify_app && (typeof data.shuffling === "boolean" || typeof data.up_next_title === "string")) {
+      renderUpNext();
+    }
+    if (slots.length === 1 && slots[0] === s && s.spRunning) {
+      cfg.paused = !s.spPlaying;
+    }
+    syncPause();
+    if (panel) {
+      button("pause", cfg.paused ? "play" : "pause", cfg.paused ? "Play" : "Pause", cfg.paused ? "Play" : "Pause", !cfg.on);
+      const row = panel.querySelector(`.bd-slot-row[data-slot-url="${CSS.escape(s.url)}"]`);
+      if (row) {
+        const txt = row.querySelector(".bd-slot-title-txt");
+        if (txt) txt.textContent = s.title || "Spotify";
+        else {
+          const nm = row.querySelector(".bd-slot-name");
+          if (nm) nm.textContent = s.title || "Spotify";
+        }
+        const btn = row.querySelector(".bd-slot-name");
+        if (btn && s.title) btn.title = s.title + " — Click for timestamp & skip controls";
+        const holdBtn = row.querySelector("[data-act=hold-slot]");
+        if (holdBtn) holdLook(holdBtn, s, "bd-slot-btn bd-slot-ico");
+      }
+      const nowLbl = panel.querySelector(".bd-now");
+      if (nowLbl && slots[0] === s) nowLbl.textContent = s.title || "";
+    }
+    updateSeek();
+    if (canSlotSeek(s) !== wasSeekable) update(true);
+  }
+
+  return { start, style, setVolume, duck, offer, peek, peekKey, liveStatus, spotifyState, closePanel, updateBreak, repeat, togglePanel: () => panel && panel.querySelector(".bd-tab").click() };
 })();

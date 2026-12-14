@@ -130,6 +130,7 @@ _bili_recent = []  # rolling global memory of last UP_NEXT_MEMORY watched Bilibi
 _dd = {}  # page link -> {"video", "audio", "aconv", "height", "duration"}: a website's video Anki plays itself
 _relays = {}  # relay id -> (file url, http headers): passed through the local server (sites that check headers)
 _auds = {}  # audio id -> (file url, http headers): sound only, converted to Opus (Anki's browser has no AAC)
+_audio_links = {}  # page link -> audio id for standalone audio streams (e.g. Spotify web tracks)
 _no_direct = set()  # links whose direct files failed: the full converter plays them
 _yt_cookie = ""  # your YouTube login from Backdrop's Browse window ("Stay signed in"), sent only to youtube.com
 _yt_signed_in = False
@@ -362,6 +363,71 @@ def yt_set_shuffle(link: str, on: bool) -> bool:
         a["pos"] = 0 if on else cur
         a["shuffle"] = bool(on)
     return True
+
+
+def yt_list_upcoming(link: str, limit: int = 40) -> list:
+    """Return upcoming videos after the active video in a YouTube playlist."""
+    with _lock:
+        a = _yt_lists.get(link)
+        if not a or not a.get("order"):
+            return []
+        order = a["order"]
+        titles = a.get("titles") or []
+        ids = a.get("ids") or []
+        n = len(order)
+        pos = a["pos"] % n
+        out = []
+        for rel, idx in enumerate(order[pos + 1: pos + 1 + max(0, int(limit))]):
+            t = titles[idx] if idx < len(titles) else ""
+            out.append({"index": rel, "title": t or (ids[idx] if idx < len(ids) else "")})
+        return out
+
+
+def yt_list_move(link: str, from_rel: int, to_rel: int) -> bool:
+    """Move an upcoming video inside a YouTube playlist queue."""
+    with _lock:
+        a = _yt_lists.get(link)
+        if not a or not a.get("order"):
+            return False
+        order = a["order"]
+        base = (a["pos"] % len(order)) + 1
+        up_len = len(order) - base
+        if not (0 <= from_rel < up_len and 0 <= to_rel < up_len) or from_rel == to_rel:
+            return False
+        item = order.pop(base + from_rel)
+        order.insert(base + to_rel, item)
+        return True
+
+
+def yt_list_remove(link: str, rel: int) -> bool:
+    """Remove an upcoming video from a YouTube playlist queue."""
+    with _lock:
+        a = _yt_lists.get(link)
+        if not a or not a.get("order"):
+            return False
+        order = a["order"]
+        base = (a["pos"] % len(order)) + 1
+        pos = base + rel
+        if not (base <= pos < len(order)):
+            return False
+        order.pop(pos)
+        return True
+
+
+def yt_list_jump(link: str, rel: int) -> bool:
+    """Jump directly to an upcoming video in a YouTube playlist."""
+    with _lock:
+        a = _yt_lists.get(link)
+        if not a or not a.get("order"):
+            return False
+        order = a["order"]
+        base = (a["pos"] % len(order)) + 1
+        pos = base + int(rel)
+        if not (base <= pos < len(order)):
+            return False
+        a["pos"] = pos
+        _ytd.pop(link, None)
+        return True
 
 
 def _end_screen(html: str) -> list:
@@ -1274,9 +1340,25 @@ def ready(link: str) -> bool:
         return link in _links
 
 
+def register_audio_stream(link: str, audio_url: str, headers: dict = None) -> str:
+    """Register an audio-only stream for a link and return its local Opus/Vorbis WebM address."""
+    aid = secrets.token_hex(6)
+    port = _server_port()
+    with _lock:
+        old_aid = _audio_links.pop(link, None)
+        if old_aid:
+            _auds.pop(old_aid, None)
+        _auds[aid] = (audio_url, dict(headers or {}))
+        _audio_links[link] = aid
+    return f"http://127.0.0.1:{port}/{_token}/audio/{aid}.webm"
+
+
 def forget(link: str) -> None:
     with _lock:
         _streams.pop(_links.pop(link, None), None)
+        old_aid = _audio_links.pop(link, None)
+        if old_aid:
+            _auds.pop(old_aid, None)
         _fps.pop(link, None)
         _meta.pop(link, None)
         _album.pop(link, None)

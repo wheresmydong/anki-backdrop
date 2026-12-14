@@ -41,6 +41,21 @@ assert d.card_scale_box.isHidden() is True
 assert d.card_scale.value() == 100 and d.card_scale_reset.isEnabled() is False
 assert d.side_position.currentData() == "right"
 assert d.peek_key.currentData() == "P"
+assert d.show_spotify_button.isChecked() is True
+d.show_spotify_button.setChecked(False)
+assert cfg["show_spotify_button"] is False and any('"show_spotify_button": false' in e for e in evals)
+d.show_spotify_button.setChecked(True)
+assert cfg["show_spotify_button"] is True
+assert d.show_mini_bar.isChecked() is True
+assert d.mini_position.currentData() == "right" and d.mini_position.isEnabled() is True
+d.mini_position.setCurrentIndex(d.mini_position.findData("left"))
+assert cfg["mini_position"] == "left" and any('"mini_position": "left"' in e for e in evals)
+d.mini_position.setCurrentIndex(d.mini_position.findData("right"))
+assert cfg["mini_position"] == "right"
+d.show_mini_bar.setChecked(False)
+assert cfg["show_mini_bar"] is False and any('"show_mini_bar": false' in e for e in evals) and d.mini_position.isEnabled() is False
+d.show_mini_bar.setChecked(True)
+assert cfg["show_mini_bar"] is True and d.mini_position.isEnabled() is True
 d.strength.setValue(80); d.plate_opacity.setValue(45); d.true_transparency.setChecked(True); d.fill_screen.setChecked(False); d.auto_scale.setChecked(False); d.volume.setValue(10); d.quality.setCurrentIndex(d.quality.findData("720"))
 assert d.card_scale_box.isHidden() is False
 d.card_scale.setValue(140)
@@ -118,7 +133,7 @@ mw.pm = types.SimpleNamespace(base=base)
 cfg.update(quick_links=[{"label": "My Site", "url": "https://example.com/"}], stay_signed_in=False, on=False)
 b.open_browse()
 texts = [w.text() for w in b._browse.findChildren(_QPB)]
-assert "Kick" not in texts and "My Site" in texts and "+" in texts and "YouTube" in texts, texts
+assert "Kick" not in texts and "My Site" in texts and "+" in texts and "YouTube" in texts and "Spotify" in texts, texts
 stay = [w for w in b._browse.findChildren(_QCB) if w.text() == "Stay signed in"][0]
 otr_prof = b._browse._tabs.widget(0).page().profile()
 assert not stay.isChecked() and otr_prof.isOffTheRecord() and getattr(otr_prof, "_bd_hardened", False)
@@ -169,6 +184,56 @@ assert b._browse._tabs.count() == 1
 b.open_browse(D2)  # different video: opens a new tab and switches to it
 assert b._browse._tabs.count() == 2 and b._browse._tabs.currentWidget().url().toString().rstrip("/") == D2, b._browse._tabs.currentWidget().url().toString()
 b._browse.close(); app.processEvents()
+# Spotify Live Queue button in Settings + guided setup dialog validation
+assert hasattr(d, "spotify_queue_btn") and "Live Queue" in d.spotify_queue_btn.text()
+b.open_spotify_queue_setup()
+sd = b._spotify_queue_dialog
+assert sd is not None and "127.0.0.1:43821/spotify/callback" in sd.uri_edit.text()
+sd.copy_uri_btn.click()
+assert app.clipboard().text() == "http://127.0.0.1:43821/spotify/callback"
+sd.cid_edit.setText("bad")
+sd._start_auth()
+assert "32-character Client ID" in sd.status_lbl.text() and not sd._auth_in_progress
+# End-to-end loopback OAuth callback across Python thread -> main-thread Qt QTimer marshaling
+auth_urls = []
+ex_calls = []
+_orig_open_auth = b._open_link
+_orig_exchange = b.spotify.api_exchange_code
+_orig_tm_dlg = getattr(mw, "taskman", None)
+class _FakeFut:
+    def __init__(self, val): self._val = val
+    def result(self): return self._val
+mw.taskman = types.SimpleNamespace(
+    run_in_background=lambda fn, done=None: done(_FakeFut(fn())) if done else None,
+)
+b._open_link = auth_urls.append
+b.spotify.api_exchange_code = lambda *a: (ex_calls.append(a), {"ok": True})[1]
+try:
+    sd.cid_edit.setText("abcdef0123456789abcdef0123456789")
+    sd._start_auth()
+    assert len(auth_urls) == 1 and sd._auth_in_progress
+    from urllib.parse import urlparse, parse_qs
+    import urllib.request as _ur
+    q = parse_qs(urlparse(auth_urls[0]).query)
+    cb_uri = q["redirect_uri"][0]
+    cb_state = q["state"][0]
+    with _ur.urlopen(f"{cb_uri}?code=testcode&state={cb_state}", timeout=3) as resp:
+        assert resp.status == 200 and b"Spotify Queue Connected" in resp.read()
+    end_cb = _t.time() + 2.5
+    while _t.time() < end_cb and b._spotify_queue_dialog is not None:
+        app.processEvents()
+        _t.sleep(0.02)
+    assert ex_calls and ex_calls[0][2] == "testcode", ex_calls
+    assert b._spotify_queue_dialog is None
+finally:
+    b._open_link = _orig_open_auth
+    b.spotify.api_exchange_code = _orig_exchange
+    if _orig_tm_dlg is None:
+        delattr(mw, "taskman")
+    else:
+        mw.taskman = _orig_tm_dlg
+    if b._spotify_queue_dialog is not None:
+        b._spotify_queue_dialog.reject(); app.processEvents()
 cfg.update(stay_signed_in=False, on=False)
 _sh.rmtree(base, ignore_errors=True)
 print("dialog ok", aqt.qt.QT_VERSION_STR if hasattr(aqt.qt, "QT_VERSION_STR") else "")

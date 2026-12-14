@@ -1790,6 +1790,357 @@ assert 'backdrop:set:{"card_scale":100}' in r_manual["cmds"] and 'backdrop:set:{
 
 view_scale.close()
 
+# Spotify slot & sidebar button checks: centered proportional square cover, album colors, clean layer, hide toggle, in-place spotifyState.
+view_sp = QWebEngineView()
+view_sp.resize(1280, 800)
+view_sp.show()
+sp_page = view_sp.page()
+sp_html = f"""<!doctype html>
+<html class="night-mode">
+<head><style>{CSS} * {{ transition: none !important; }}</style><script>{JS}</script></head>
+<body class="card nightMode"><div id="qa">Card</div></body>
+</html>"""
+
+def run_sp(js_code: str):
+    loop = QEventLoop()
+    sp_page.loadFinished.connect(lambda _ok: loop.quit())
+    sp_page.setHtml(sp_html)
+    loop.exec()
+    sp_page.loadFinished.disconnect()
+    out = []
+    sp_page.runJavaScript(js_code, lambda v: (out.append(v), loop.quit()))
+    loop.exec()
+    return out[0]
+
+r_sp = run_sp("""(() => {
+  window._spCmds = [];
+  window.pycmd = (m) => window._spCmds.push(m);
+  const spCmds = () => window._spCmds.filter((m) => m.startsWith("backdrop:spotify_cmd:"));
+  backdrop.start({
+    on:true, plate:true, lite:false, picture:true, panel:true, fill_screen:true,
+    auto_scale:false, strength:100, plate_opacity:70, volume:50, paused:false,
+    spotify_connected:false, show_spotify_button:true,
+    url:"spotify:app",
+    streams:[{
+      url:"spotify:app", kind:"spotify", src:"", app:true, start:12, duration:200,
+      playing:true, running:true, title:"Track One — Artist A",
+      cover:"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'><rect width='64' height='64' fill='red'/></svg>",
+      bg:"rgb(180, 40, 60)", bg_tint:"rgb(90, 20, 30)", album:{index:0, count:2, app:true}
+    }],
+    recent:[]
+  });
+  const spBtn = document.querySelector("#bd-panel .bd-slots-card .bd-spotify-btn");
+  const brBtn = document.querySelector("#bd-panel .bd-slots-card [data-act=browse]");
+  const art = document.querySelector("#bd-layer .bd-spotify-art");
+  const stage = document.querySelector("#bd-layer .bd-spotify-stage");
+  const r = art.getBoundingClientRect();
+  const initial = {
+    btnVisible: !!spBtn && !spBtn.hidden,
+    btnRightOfBrowse: !!spBtn && !!brBtn && spBtn.getBoundingClientRect().left >= brBtn.getBoundingClientRect().right - 1,
+    btnSameHeightHead: !!spBtn && !!brBtn && Math.abs(spBtn.getBoundingClientRect().height - brBtn.getBoundingClientRect().height) <= 1,
+    btnConnected: spBtn.classList.contains("bd-connected"),
+    artW: Math.round(r.width), artH: Math.round(r.height),
+    layerText: document.querySelector("#bd-layer").textContent.trim(),
+    bgVar: stage.style.getPropertyValue("--bd-sp-bg"),
+    cmdsAfterStart: spCmds().length,
+  };
+  const nextCover = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'><rect width='64' height='64' fill='blue'/></svg>";
+  backdrop.spotifyState({
+    url:"spotify:app", cover:nextCover, bg:"rgb(20, 90, 180)", bg_tint:"rgb(10, 45, 90)",
+    title:"Track Two — Artist B", duration:240, time:30, playing:true, running:true
+  });
+  const afterState = {
+    sameStage: document.querySelector("#bd-layer .bd-spotify-stage") === stage,
+    sameArt: document.querySelector("#bd-layer .bd-spotify-art") === art,
+    artSrc: art.getAttribute("src"),
+    bgVar: stage.style.getPropertyValue("--bd-sp-bg"),
+    rowTitle: document.querySelector("#bd-panel .bd-slot-title-txt")?.textContent || "",
+    cmdsAfterPoll: spCmds().length,
+  };
+  backdrop.start({
+    on:true, plate:true, lite:false, picture:true, panel:true, fill_screen:true,
+    auto_scale:false, strength:100, plate_opacity:70, volume:50, paused:false,
+    spotify_connected:true, show_spotify_button:false,
+    url:"spotify:app",
+    streams:[{
+      url:"spotify:app", kind:"spotify", src:"", app:true, start:0, duration:0,
+      playing:false, running:true, title:"Spotify", cover:"", bg:"", bg_tint:""
+    }],
+    recent:[]
+  });
+  const hiddenBtns = Array.from(document.querySelectorAll("#bd-panel .bd-spotify-btn")).every((b) => b.hidden && b.classList.contains("bd-connected"));
+
+  // Mini scrubber bar: passive Spotify duration 0 -> 200 & playing=false activates scrubber + sidebar seekable row without echoing commands
+  backdrop.start({
+    on:true, plate:true, lite:false, picture:true, panel:false, fill_screen:true, show_mini_bar:true,
+    auto_scale:false, strength:100, plate_opacity:70, volume:50, paused:false,
+    spotify_connected:true, show_spotify_button:true,
+    url:"spotify:app",
+    streams:[{
+      url:"spotify:app", kind:"spotify", src:"", app:true, start:0, duration:0,
+      playing:true, running:true, title:"Spotify", cover:"", bg:"", bg_tint:"", album:{index:0, count:2, app:true}
+    }],
+    recent:[]
+  });
+  const mini = document.getElementById("bd-mini");
+  const spMiniBefore = {
+    visible: !!mini && !mini.hidden,
+    hasSpClass: mini.classList.contains("bd-mini-sp"),
+    rangeHidden: mini.querySelector(".bd-mini-range").hidden,
+    liveText: mini.querySelector(".bd-mini-live-txt").textContent,
+  };
+  backdrop.spotifyState({
+    url:"spotify:app", cover:nextCover, bg:"rgb(20, 90, 180)", bg_tint:"rgb(10, 45, 90)",
+    title:"Track Three — Artist C", duration:200, time:45, playing:false, running:true
+  });
+  const spMiniAfter = {
+    rangeHidden: mini.querySelector(".bd-mini-range").hidden,
+    rangeMax: mini.querySelector(".bd-mini-range").max,
+    rangeVal: mini.querySelector(".bd-mini-range").value,
+    sidebarSeekable: !!document.querySelector("#bd-panel .bd-slot-name.bd-seekable"),
+    pauseTip: document.querySelector("#bd-panel [data-act=pause]")?.title || "",
+    cmdsAfterState: spCmds().length,
+  };
+
+  // Mini scrubber bar on general video: title + queue button, pause button, -10/+10/scrub/prev/next, interactive queue popover with drag reorder & sidebar shuffle sync
+  window._spCmds = [];
+  backdrop.start({
+    on:true, plate:true, lite:false, picture:true, panel:false, fill_screen:true, show_mini_bar:true,
+    auto_scale:false, strength:100, plate_opacity:70, volume:50, paused:false,
+    url:"https://example.com/v.webm",
+    streams:[{ url:"https://example.com/v.webm", kind:"video", src:"", start:50, duration:240, title:"Demo Video" }],
+    up_next:{ title:"Next Vid", queued:2, shuffle:false, repeat:false },
+    queue_view:{
+      source:"queue",
+      is_spotify_app:false,
+      items:[
+        { source:"queue", index:0, url:"https://example.com/q1.webm", title:"Queue One" },
+        { source:"queue", index:1, url:"https://example.com/q2.webm", title:"Queue Two" }
+      ]
+    },
+    recent:[]
+  });
+  const vid = document.querySelector("#bd-layer video");
+  Object.defineProperty(vid, "duration", { value: 240, configurable: true });
+  vid.dispatchEvent(new Event("durationchange"));
+  const mRange = mini.querySelector(".bd-mini-range");
+  const vidBefore = {
+    visible: !mini.hidden,
+    hasSpClass: mini.classList.contains("bd-mini-sp"),
+    rangeHidden: mRange.hidden,
+    rangeMax: mRange.max,
+    titleText: mini.querySelector(".bd-mini-title")?.textContent || "",
+    btnActs: Array.from(mini.querySelectorAll("button")).map((b) => b.dataset.act),
+  };
+  mini.querySelector("[data-act=mini-fwd10]").click();
+  mini.querySelector("[data-act=mini-back10]").click();
+  mRange.value = "120";
+  mRange.dispatchEvent(new Event("input", {bubbles: true}));
+  mRange.dispatchEvent(new Event("change", {bubbles: true}));
+  mini.querySelector("[data-act=mini-prev]").click();
+  mini.querySelector("[data-act=mini-next]").click();
+  mini.querySelector("[data-act=mini-pause]").click();
+
+  // Open queue popover, inspect triple-line handle, drag row 0 over row 1, and click shuffle
+  mini.querySelector("[data-act=mini-queue]").click();
+  const qPop = document.getElementById("bd-mini-queue");
+  const qRows = Array.from(qPop.querySelectorAll(".bd-q-item"));
+  const qOpened = {
+    visible: !!qPop && !qPop.hidden,
+    count: qRows.length,
+    hasTripleLineSvg: !!qRows[0] && qRows[0].querySelectorAll(".bd-q-drag svg path").length === 1,
+    firstTitle: qRows[0]?.querySelector(".bd-q-title")?.textContent || "",
+    sidebarShuffleBtn: !!document.querySelector("#bd-panel .bd-upnext .bd-shuffle"),
+    sidebarShuffleActiveBefore: !!document.querySelector("#bd-panel .bd-upnext .bd-shuffle.bd-active"),
+  };
+  const drag0 = qRows[0].querySelector(".bd-q-drag");
+  const box1 = qRows[1].getBoundingClientRect();
+  drag0.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerId: 1, clientX: box1.left + 8, clientY: qRows[0].getBoundingClientRect().top + 8 }));
+  drag0.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerId: 1, clientX: box1.left + 8, clientY: box1.top + box1.height / 2 }));
+  drag0.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 1, clientX: box1.left + 8, clientY: box1.top + box1.height / 2 }));
+  const qOrderAfterDrag = Array.from(qPop.querySelectorAll(".bd-q-item .bd-q-title")).map((b) => b.textContent);
+  document.querySelector("#bd-panel .bd-upnext .bd-shuffle").click();
+  const sidebarShuffleActiveAfterClick = !!document.querySelector("#bd-panel .bd-upnext .bd-shuffle.bd-active");
+  const vidCmds = window._spCmds.slice();
+  mini.querySelector("[data-act=mini-queue]").click();
+
+  // Spotify desktop app shuffle sync via passive spotifyState({shuffling: true})
+  backdrop.start({
+    on:true, plate:true, lite:false, picture:true, panel:false, fill_screen:true, show_mini_bar:true,
+    auto_scale:false, strength:100, plate_opacity:70, volume:50, paused:false,
+    spotify_connected:true, show_spotify_button:true,
+    url:"spotify:app",
+    streams:[{ url:"spotify:app", kind:"spotify", src:"", app:true, playing:true, running:true, title:"Spotify", cover:"", bg:"", bg_tint:"" }],
+    up_next:{ title:"Next on Spotify", queued:0, shuffle:false, repeat:false, spotify_app:true },
+    queue_view:{ items:[], is_spotify_app:true, spotify_api_connected:false, spotify_api_error:"" },
+    recent:[]
+  });
+  backdrop.spotifyState({ url:"spotify:app", shuffling:true });
+  const spAppShuffleSynced = !!document.querySelector("#bd-panel .bd-upnext .bd-shuffle.bd-active");
+
+  // Spotify App queue popover when not API-connected keeps Open Spotify primary and Sync queue (optional) secondary
+  window._spCmds = [];
+  mini.querySelector("[data-act=mini-queue]").click();
+  const spActBtns = Array.from(qPop.querySelectorAll(".bd-q-actions button")).map((b) => b.dataset.act);
+  const spOpenBtn = qPop.querySelector('[data-act="spotify"]');
+  const spAuthBtn = qPop.querySelector("[data-act=spotify-queue-auth]");
+  const spAuthPromptVisible = spActBtns[0] === "spotify" && !!spOpenBtn && /Open Spotify/i.test(spOpenBtn.textContent)
+    && !!spAuthBtn && /Sync queue \\(optional\\)/i.test(spAuthBtn.textContent);
+  if (spAuthBtn) spAuthBtn.click();
+  const spAuthSent = window._spCmds.includes("backdrop:spotify_queue_auth");
+
+  // Passive spotifyState delivers live Spotify Web API queue -> updates count badge, Up next title, numbered rows, and click-to-jump
+  window._spCmds = [];
+  backdrop.spotifyState({
+    url:"spotify:app",
+    title:"Current Song — Artist",
+    up_next_title:"Live Song 1 — Art",
+    queue_view:{
+      is_spotify_app:true,
+      spotify_api_connected:true,
+      spotify_api_error:"",
+      items:[
+        { source:"spotify_api", index:0, title:"Live Song 1 — Art", uri:"spotify:track:1111111111111111111111" },
+        { source:"spotify_api", index:1, title:"Live Song 2 — Art", uri:"spotify:track:2222222222222222222222" }
+      ]
+    }
+  });
+  const spQueueSynced = {
+    rows: qPop.querySelectorAll('.bd-q-item[data-q-source="spotify_api"]').length,
+    nums: Array.from(qPop.querySelectorAll(".bd-q-num")).map((x) => x.textContent),
+    hasDragOrDel: qPop.querySelectorAll(".bd-q-drag, .bd-q-del").length,
+    upNextTxt: document.querySelector("#bd-panel .bd-upnext-lbl")?.textContent || "",
+  };
+  const spRow2 = qPop.querySelectorAll('.bd-q-item[data-q-source="spotify_api"] .bd-q-title')[1];
+  if (spRow2) spRow2.click();
+  const spJumpSent = window._spCmds.slice();
+  mini.querySelector("[data-act=mini-queue]").click();
+  const spBadgeClosed = mini.querySelector("[data-act=mini-queue]")?.textContent || "";
+
+  backdrop.peek(true);
+  const miniOpacityPeek = getComputedStyle(mini).opacity;
+  backdrop.peek(false);
+
+  backdrop.start({
+    on:true, plate:true, lite:false, picture:false, panel:false, show_mini_bar:true,
+    strength:100, plate_opacity:70, volume:50, paused:false,
+    url:"https://example.com/v.webm",
+    streams:[{ url:"https://example.com/v.webm", kind:"video", src:"", start:50, duration:240 }],
+    recent:[]
+  });
+  const miniAudioOnlyVisible = !mini.hidden && parseFloat(getComputedStyle(mini).opacity) > 0.1;
+
+  backdrop.start({
+    on:true, plate:true, lite:false, picture:true, panel:false, side_by_side:true, side_position:"left", show_mini_bar:true,
+    strength:100, plate_opacity:70, volume:50, paused:false,
+    url:"https://example.com/v.webm",
+    streams:[{ url:"https://example.com/v.webm", kind:"video", src:"", start:50, duration:240 }],
+    recent:[]
+  });
+  const miniLeftSide = mini.getBoundingClientRect().left;
+
+  backdrop.start({
+    on:true, plate:true, lite:false, picture:true, panel:false, side_by_side:false, show_mini_bar:true, mini_position:"left",
+    strength:100, plate_opacity:70, volume:50, paused:false,
+    url:"https://example.com/v.webm",
+    streams:[{ url:"https://example.com/v.webm", kind:"video", src:"", start:50, duration:240 }],
+    recent:[]
+  });
+  mini.querySelector("[data-act=mini-queue]").click();
+  const miniPosLeft = {
+    barLeft: mini.getBoundingClientRect().left,
+    popLeft: qPop.getBoundingClientRect().left,
+    hasClass: mini.classList.contains("bd-mini-left"),
+  };
+  backdrop.start({
+    on:true, plate:true, lite:false, picture:true, panel:false, side_by_side:false, show_mini_bar:true, mini_position:"right",
+    strength:100, plate_opacity:70, volume:50, paused:false,
+    url:"https://example.com/v.webm",
+    streams:[{ url:"https://example.com/v.webm", kind:"video", src:"", start:50, duration:240 }],
+    recent:[]
+  });
+  const miniPosRight = {
+    barRight: mini.getBoundingClientRect().right,
+    hasClass: mini.classList.contains("bd-mini-left"),
+  };
+
+  document.body.classList.add("night_mode");
+  backdrop.start({
+    on:true, plate:true, lite:false, picture:true, panel:false, side_by_side:false, show_mini_bar:true, mini_position:"right",
+    strength:100, plate_opacity:70, volume:50, paused:false,
+    url:"https://example.com/v.webm",
+    streams:[{ url:"https://example.com/v.webm", kind:"video", src:"", start:50, duration:240 }],
+    recent:[]
+  });
+  const pauseSvgCs = getComputedStyle(mini.querySelector(".bd-mini-pause svg"));
+  const miniDarkPauseSvg = { fill: pauseSvgCs.fill, stroke: pauseSvgCs.stroke };
+  document.body.classList.remove("night_mode");
+
+  backdrop.start({
+    on:true, plate:true, lite:false, picture:true, panel:false, show_mini_bar:false,
+    strength:100, plate_opacity:70, volume:50, paused:false,
+    url:"https://example.com/v.webm",
+    streams:[{ url:"https://example.com/v.webm", kind:"video", src:"", start:50, duration:240 }],
+    recent:[]
+  });
+  const miniDisabledHidden = mini.hidden;
+
+  backdrop.start({
+    on:false, plate:true, lite:false, picture:true, panel:true, show_mini_bar:true, show_spotify_button:true,
+    strength:100, plate_opacity:70, volume:50, paused:false, url:"", streams:[], recent:[]
+  });
+  const emptySp = document.querySelector("#bd-panel .bd-empty-actions .bd-spotify-btn");
+  const emptyBr = document.querySelector("#bd-panel .bd-empty-actions .bd-primary-btn");
+  const btnSameHeightEmpty = !!emptySp && !!emptyBr && Math.abs(emptySp.getBoundingClientRect().height - emptyBr.getBoundingClientRect().height) <= 1;
+
+  return {
+    initial, afterState, hiddenBtns, spMiniBefore, spMiniAfter,
+    vidBefore, qOpened, qOrderAfterDrag, sidebarShuffleActiveAfterClick, spAppShuffleSynced,
+    spAuthPromptVisible, spAuthSent, spQueueSynced, spJumpSent, spBadgeClosed,
+    vidCmds, miniOpacityPeek, miniAudioOnlyVisible, miniLeftSide, miniPosLeft, miniPosRight, miniDarkPauseSvg, miniDisabledHidden, btnSameHeightEmpty,
+  };
+})()""")
+assert r_sp["initial"]["btnVisible"] is True and r_sp["initial"]["btnRightOfBrowse"] is True and r_sp["initial"]["btnSameHeightHead"] is True and r_sp["initial"]["btnConnected"] is False, r_sp
+assert r_sp["btnSameHeightEmpty"] is True, r_sp
+assert abs(r_sp["initial"]["artW"] - r_sp["initial"]["artH"]) <= 2, r_sp
+assert 300 < r_sp["initial"]["artW"] < 800, r_sp  # proportional centered square, NOT stretched edge-to-edge (1280)
+assert r_sp["initial"]["layerText"] == "" and r_sp["initial"]["bgVar"] == "rgb(180, 40, 60)", r_sp
+assert r_sp["initial"]["cmdsAfterStart"] == 0, r_sp  # passive start() never sends volume/playback cmds
+assert r_sp["afterState"]["sameStage"] is True and r_sp["afterState"]["sameArt"] is True, r_sp
+assert r_sp["afterState"]["bgVar"] == "rgb(20, 90, 180)" and r_sp["afterState"]["rowTitle"] == "Track Two — Artist B", r_sp
+assert r_sp["afterState"]["cmdsAfterPoll"] == 0, r_sp
+assert r_sp["hiddenBtns"] is True, r_sp
+assert r_sp["spMiniBefore"] == {"visible": True, "hasSpClass": True, "rangeHidden": True, "liveText": "Spotify"}, r_sp
+assert r_sp["spMiniAfter"]["rangeHidden"] is False and r_sp["spMiniAfter"]["rangeMax"] == "200" and r_sp["spMiniAfter"]["rangeVal"] == "45", r_sp
+assert r_sp["spMiniAfter"]["sidebarSeekable"] is True and r_sp["spMiniAfter"]["pauseTip"] == "Play" and r_sp["spMiniAfter"]["cmdsAfterState"] == 0, r_sp
+assert r_sp["vidBefore"] == {
+    "visible": True, "hasSpClass": False, "rangeHidden": False, "rangeMax": "240",
+    "titleText": "Demo Video",
+    "btnActs": ["mini-queue", "mini-prev", "mini-back10", "mini-pause", "mini-fwd10", "mini-next"],
+}, r_sp
+assert r_sp["qOpened"] == {
+    "visible": True, "count": 2, "hasTripleLineSvg": True,
+    "firstTitle": "Queue One", "sidebarShuffleBtn": True, "sidebarShuffleActiveBefore": False,
+}, r_sp
+assert r_sp["qOrderAfterDrag"] == ["Queue Two", "Queue One"], r_sp
+assert r_sp["sidebarShuffleActiveAfterClick"] is True and r_sp["spAppShuffleSynced"] is True, r_sp
+assert r_sp["spAuthPromptVisible"] is True and r_sp["spAuthSent"] is True, r_sp
+assert r_sp["spQueueSynced"] == {
+    "rows": 2, "nums": ["1", "2"], "hasDragOrDel": 0, "upNextTxt": "Up next: Live Song 1 — Art",
+}, r_sp
+assert any('"queue_jump":{"source":"spotify_api","index":1,"uri":"spotify:track:2222222222222222222222"}' in c for c in r_sp["spJumpSent"]), r_sp
+assert r_sp["spBadgeClosed"] == "▲ 2", r_sp
+assert any('"time":120' in c for c in r_sp["vidCmds"]), r_sp
+assert any('"queue_move":{"source":"queue","from":0,"to":1}' in c for c in r_sp["vidCmds"]), r_sp
+assert any('"shuffle":true' in c for c in r_sp["vidCmds"]), r_sp
+assert "backdrop:prev:https://example.com/v.webm" in r_sp["vidCmds"] and "backdrop:skip:https://example.com/v.webm" in r_sp["vidCmds"], r_sp
+assert r_sp["miniOpacityPeek"] == "0" and r_sp["miniAudioOnlyVisible"] is True, r_sp
+assert r_sp["miniLeftSide"] < 100 and r_sp["miniDisabledHidden"] is True, r_sp
+assert r_sp["miniPosLeft"]["hasClass"] is True and r_sp["miniPosLeft"]["barLeft"] < 100 and r_sp["miniPosLeft"]["popLeft"] < 100, r_sp
+assert r_sp["miniPosRight"]["hasClass"] is False and r_sp["miniPosRight"]["barRight"] > 900, r_sp
+assert r_sp["miniDarkPauseSvg"] == {"fill": "none", "stroke": "rgb(249, 250, 251)"}, r_sp
+view_sp.close()
+
 print("web ok", flush=True)
 # Leave without PyQt's exit-time cleanup: tearing down a WebEngine page at interpreter exit
 # can segfault in sip (cleanup_on_exit) after every check has passed. Test-only; Anki itself is unaffected.

@@ -1,8 +1,8 @@
 # Backdrop Video for Anki
 
-Play a soft, blurred video or live stream behind your Anki cards while you study — instead of covering card text with a picture-in-picture window.
+Turn Anki into a calm, customizable study space — play ambient videos, lo-fi streams, or your live Spotify album backdrop softly behind your cards (or neatly side-by-side) without covering card text with floating picture-in-picture windows.
 
-![Frosted-glass Anki question card over split lo-fi and subway-runner blurred backdrop](https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/1-card-backdrop.png)
+![Frosted-glass Anki study card over an ambient blurred backdrop](https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/1-card-backdrop.png)
 
 ## Features
 
@@ -13,6 +13,7 @@ Play a soft, blurred video or live stream behind your Anki cards while you study
 - **Tools → Backdrop Video… manager (`Ctrl/Cmd+Shift+B`):** Two-column organizer for **Saved Folders** (create, rename, delete, move, paste links into folders, multi-select Play/`+ Add`), quick launch to **Browse / Pre-find Videos…**, display/quality controls, and one-click `yt-dlp` live stream helper download/update.
 - **Hold or double-tap P to peek:** Hold **P** any time during review or deck overview to clear the study card and see the full video; release to return. Double-tap **P** to toggle peek on hands-free (tap **P** or **Esc** to return).
 - **Audio ducking:** Automatically drops backdrop volume to 1/4 while card audio, `{{tts}}`, or [Read Aloud](https://ankiweb.net/shared/info/1227298382) is speaking.
+- **Spotify & mini scrubber queue bar:** Mirror the native macOS Spotify Desktop app (live album art over a matching color gradient, Mac & phone sync, scrub, Play/Pause, Shuffle, audio ducking, or hide the Spotify button in Settings) or stream `open.spotify.com` links via Browse. A compact bottom-corner scrubber pill (`Bottom right` / `Bottom left` in Settings) adds quick title display, Play/Pause, `-10s`/`+10s`, scrubbing, Prev/Next, and an interactive **▲** queue drawer with triple-line (`≡`) drag-to-reorder handles (plus optional Spotify Web API live queue sync).
 - **Plays videos other apps can't:** YouTube videos that only play on YouTube (most music, sports and other monetized uploads) and sites that refuse to be shown inside other apps (checked from the site's `X-Frame-Options` / `frame-ancestors` headers) are played through the `yt-dlp` helper instead; YouTube links that needed it are remembered so they skip the failed attempt next time, and a page with no video gets a plain message instead of a blank backdrop. The helper question waits until the screen has drawn and downloads and plays in one click.
 - **Smooth screen changes:** Switching between the deck overview and the cards keeps each video's last frame (or YouTube's preview picture) on screen until the video is back, and resumed videos start from the nearest keyframe (~1 s faster).
 - **Bilibili and AV1/VP9 sites:** Bilibili links (`/en/`, phone, `b23.tv`) play up to 1080p without an account. A site's AV1/VP9 file plays directly through a local relay (fetched in 2 MB slices); only AAC sound is converted, so CPU use stays low. Other sites fall back to the full converter.
