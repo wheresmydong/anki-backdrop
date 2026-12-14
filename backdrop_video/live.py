@@ -117,11 +117,15 @@ def frame_refused(url: str) -> bool:
 YT_VIDEO_ID = re.compile(r"(?:youtu\.be/|/embed/|/shorts/|/live/|[?&]v=)([\w-]{11})")
 YT_AUTO_HEIGHT = 1080  # one video on Auto (measured: 720p, 1080p and 4K cost the same; the blur hides the rest)
 YT_MULTI_HEIGHT = 720  # Auto with 2+ videos
+UP_NEXT_MEMORY = 15
 _ytd = {}  # page link -> {"video", "audio", "height", "duration", "vid", "title", "at"}
 _yt_lists = {}  # page link -> {"ids", "titles", "order", "pos", "radio", "shuffle"} for YouTube playlists and Mixes
 _yt_history = {}  # page link -> recently played video ids, so Up next doesn't bounce between two videos
+_yt_recent = []  # rolling global memory of last UP_NEXT_MEMORY watched YouTube IDs (stops A -> B -> A loops)
 _up_next = {}  # (video id, creator first?) -> (next video id, title)
 _from_creator = set()  # _up_next keys whose pick is one of the creator's end-screen videos (sign-in doesn't matter)
+_bili_up_next = {}  # (bvid, part) -> (next_url, next_title)
+_bili_recent = []  # rolling global memory of last UP_NEXT_MEMORY watched Bilibili BV IDs
 _dd = {}  # page link -> {"video", "audio", "aconv", "height", "duration"}: a website's video Anki plays itself
 _relays = {}  # relay id -> (file url, http headers): passed through the local server (sites that check headers)
 _auds = {}  # audio id -> (file url, http headers): sound only, converted to Opus (Anki's browser has no AAC)
@@ -267,7 +271,23 @@ def yt_resolve(folder: str, link: str, quality: str = "auto", stream_count: int 
         if not hist or hist[-1] != got["vid"]:
             hist.append(got["vid"])
             del hist[:-30]
+    note_yt_played(got["vid"])
     return title
+
+
+def note_yt_played(link_or_id: str) -> None:
+    """Remember this YouTube video in rolling memory so Up next won't circle back to it."""
+    if not isinstance(link_or_id, str) or not link_or_id.strip():
+        return
+    vid = link_or_id.strip() if re.fullmatch(r"[\w-]{11}", link_or_id.strip()) else youtube_id(link_or_id)
+    if not vid:
+        return
+    with _lock:
+        if vid in _yt_recent:
+            _yt_recent.remove(vid)
+        _yt_recent.append(vid)
+        if len(_yt_recent) > UP_NEXT_MEMORY:
+            del _yt_recent[:-UP_NEXT_MEMORY]
 
 
 def yt_direct(link: str) -> dict:
@@ -417,13 +437,21 @@ def yt_up_next(link: str, creator: bool = True) -> tuple:
     with _lock:
         d = _ytd.get(link)
         vid = d["vid"] if d else youtube_id(link)
+        if vid:
+            if vid in _yt_recent:
+                _yt_recent.remove(vid)
+            _yt_recent.append(vid)
+            if len(_yt_recent) > UP_NEXT_MEMORY:
+                del _yt_recent[:-UP_NEXT_MEMORY]
         hit = _up_next.get((vid, creator))
-        skip = set(_yt_history.get(link, []))
+        skip = set(_yt_recent) | set(_yt_history.get(link, [])) | ({vid} if vid else set())
     if not vid:
         return "", ""
     if hit and hit[0] not in skip:
         return hit
     got = _watch_page_next(vid, skip, creator)
+    if not got[0] and len(skip) > 1:
+        got = _watch_page_next(vid, {vid}, creator)
     if got[0]:
         with _lock:
             _up_next[(vid, creator)] = got[:2]
@@ -442,7 +470,11 @@ def cached_up_next(link: str, creator: bool = True) -> tuple:
     with _lock:
         d = _ytd.get(link)
         vid = d["vid"] if d else youtube_id(link)
-        return _up_next.get((vid, creator), ("", ""))
+        hit = _up_next.get((vid, creator), ("", ""))
+        if not hit[0]:
+            return ("", "")
+        skip = set(_yt_recent) | set(_yt_history.get(link, [])) | ({vid} if vid else set())
+        return ("", "") if hit[0] in skip else hit
 
 
 def _ensure_mpv(quality: str = "auto") -> str:
@@ -535,22 +567,84 @@ def effective_note(quality: str = "auto", stream_count: int = 1, multi_fps="auto
 
 
 def register_direct(link: str, quality: str = "auto", stream_count: int = 1, cap_fps: bool = False, multi_fps="auto",
-                    video: str = None) -> str:
+                    video: str = None, headers: dict = None) -> str:
     """Register a direct stream/video URL (.m3u8, .mpd, H.264 .mp4) for mpv-to-WebM conversion without yt-dlp.
     link is the key the add-on looks it up by (as the user saved it); video is the full address mpv opens."""
     q = _ensure_mpv(quality)
     vhelp = (_codec_help or ("", ""))[0]
     fps_cap = adaptive_fps(stream_count, vhelp, multi_fps=multi_fps) if (cap_fps or q == "auto") else 0
     video = video or link
-    _store_stream(link, video, None, {}, q, max_fps=fps_cap)
+    hdrs = dict(headers) if headers else {}
+    _store_stream(link, video, None, hdrs, q, max_fps=fps_cap)
     # A plain video file can restart at any time; a .m3u8/.mpd manifest may be live, so it can't.
     path = video.split("?", 1)[0].lower()
     is_vod = not path.endswith((".m3u8", ".mpd"))
     with _lock:
         _meta[link] = {"vod": is_vod, "duration": 0.0}  # set with the stream, so a redraw meanwhile sees a normal video
     if is_vod:
-        _set_duration(link, probe_duration(video))
+        _set_duration(link, probe_duration(video, hdrs))
     return ""
+
+
+_SNIFF_AD_RE = re.compile(r"(doubleclick|googlesyndication|popads|popcash|propellerads|exoclick|adsterra|taboola|outbrain|"
+                          r"preview|thumb|sprite|storyboard|banner|adserver|vast|vpaid)", re.I)
+
+
+def sniff_page_video(url: str) -> tuple:
+    """Universal fallback detector: fetch an ordinary webpage's HTML and look for og:video, <video>/<source>,
+    or embedded .m3u8/.mpd/.mp4/.webm stream URLs. Returns (media_url, title) or ('', ''). Slow: network."""
+    import html as _html
+    from urllib.parse import urljoin
+    if not isinstance(url, str) or not WEB_LINK.match(url):
+        return "", ""
+    req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as r:
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            if ctype.startswith("video/") or "mpegurl" in ctype or "dash+xml" in ctype:
+                return url, ""
+            if "html" not in ctype and "xml" not in ctype and ctype:
+                return "", ""
+            raw = r.read(524288).decode("utf-8", "replace")
+    except Exception:
+        return "", ""
+    tm = re.search(r"<title[^>]*>(.*?)</title>", raw, re.I | re.S)
+    title = _html.unescape(re.sub(r"\s+", " ", tm.group(1)).strip())[:200] if tm else ""
+    _media_ext_re = re.compile(r"\.(?:m3u8|mpd|mp4|webm|m4v|mov|flv|ogv)(?:[?#]|$)", re.I)
+    _html_embed_re = re.compile(r"(?:/embed/|/player/|\.(?:html?|php|aspx?|jsp)(?:[?#]|$))", re.I)
+    _video_mime_pfx = ("video/", "application/x-mpegurl", "application/vnd.apple.mpegurl", "application/dash+xml")
+    og_video_type = ""
+    og_tags = []
+    for m in re.finditer(r"<meta\b[^>]*>", raw, re.I):
+        tag = m.group(0)
+        pm = re.search(r"""(?:property|name)\s*=\s*["'](og:video:type|og:video(?::secure_url|:url)?|twitter:player:stream)["']""", tag, re.I)
+        cm = re.search(r"""content\s*=\s*["']([^"']+)["']""", tag, re.I)
+        if not (pm and cm):
+            continue
+        pname = pm.group(1).lower()
+        val = _html.unescape(cm.group(1)).strip()
+        if pname == "og:video:type":
+            og_video_type = val.lower()
+        else:
+            og_tags.append((pname, val))
+    cands = []
+    for pname, val in og_tags:
+        if _media_ext_re.search(val):
+            cands.append(val)
+        elif pname == "twitter:player:stream" and not _html_embed_re.search(val):
+            cands.append(val)
+        elif og_video_type.startswith(_video_mime_pfx) and not _html_embed_re.search(val):
+            cands.append(val)
+    for m in re.finditer(r"""<(?:video|source)\b[^>]*\bsrc\s*=\s*["']([^"']+)["']""", raw, re.I):
+        cands.append(_html.unescape(m.group(1)))
+    unesc = raw.replace(r"\/", "/")
+    for m in re.finditer(r"""https?://[^\s"'<>\\)]+?\.(?:m3u8|mpd|mp4|webm)(?:\?[^\s"'<>\\)]*)?""", unesc, re.I):
+        cands.append(_html.unescape(m.group(0)))
+    for cand in cands:
+        full = urljoin(url, cand.strip())
+        if WEB_LINK.match(full) and not _SNIFF_AD_RE.search(full):
+            return full, title
+    return "", ""
 
 
 def _set_duration(link: str, duration) -> None:
@@ -718,6 +812,93 @@ def direct_forget(link: str, give_up: bool = False) -> None:
 def is_bilibili(link: str) -> bool:
     host = (urlparse(link if "://" in (link or "") else f"https://{link}").hostname or "").lower()
     return host == "b23.tv" or host == "bilibili.com" or host.endswith(".bilibili.com")
+
+
+def bilibili_bvid(link: str) -> str:
+    if not is_bilibili(link) or "://" not in (link or ""):
+        return ""
+    u = urlparse(link)
+    m = re.search(r"\b(BV[0-9A-Za-z]{10})\b", u.path + "?" + u.query)
+    return m.group(1) if m else ""
+
+
+def bilibili_part(link: str) -> int:
+    if not is_bilibili(link) or "://" not in (link or ""):
+        return 1
+    p = parse_qs(urlparse(link).query).get("p", [""])[0]
+    return max(1, int(p)) if p.isdigit() else 1
+
+
+def note_bili_played(link: str) -> None:
+    bvid = bilibili_bvid(link)
+    if not bvid:
+        return
+    with _lock:
+        if bvid in _bili_recent:
+            _bili_recent.remove(bvid)
+        _bili_recent.append(bvid)
+        if len(_bili_recent) > UP_NEXT_MEMORY:
+            del _bili_recent[:-UP_NEXT_MEMORY]
+
+
+def cached_bili_up_next(link: str) -> tuple:
+    bvid = bilibili_bvid(link)
+    if not bvid:
+        return "", ""
+    part = bilibili_part(link)
+    with _lock:
+        hit = _bili_up_next.get((bvid, part), ("", ""))
+        if not hit[0]:
+            return "", ""
+        nbv = bilibili_bvid(hit[0])
+        if nbv and nbv != bvid and nbv in _bili_recent:
+            return "", ""
+        return hit
+
+
+def bili_up_next(link: str) -> tuple:
+    """Next video for a Bilibili link: next ?p= part in a multi-part video, else a related video not played lately."""
+    import json
+    bvid = bilibili_bvid(link)
+    if not bvid:
+        return "", ""
+    part = bilibili_part(link)
+    note_bili_played(link)
+    with _lock:
+        hit = _bili_up_next.get((bvid, part))
+        skip = set(_bili_recent) | {bvid}
+    if hit and (bilibili_bvid(hit[0]) == bvid or bilibili_bvid(hit[0]) not in skip):
+        return hit
+    headers = {"User-Agent": BROWSER_UA, "Referer": f"https://www.bilibili.com/video/{bvid}/"}
+    try:
+        req = urllib.request.Request(f"https://api.bilibili.com/x/player/pagelist?bvid={bvid}", headers=headers)
+        with urllib.request.urlopen(req, timeout=8) as r:
+            pages = json.loads(r.read().decode("utf-8", "replace")).get("data") or []
+        if isinstance(pages, list) and len(pages) > part:
+            nxt_p = part + 1
+            ptitle = str((pages[part] or {}).get("part") or "").strip()
+            res = (f"https://www.bilibili.com/video/{bvid}/?p={nxt_p}", (f"P{nxt_p}: {ptitle}" if ptitle else f"Part {nxt_p}")[:200])
+            with _lock:
+                _bili_up_next[(bvid, part)] = res
+            return res
+    except Exception:
+        pass
+    try:
+        req = urllib.request.Request(f"https://api.bilibili.com/x/web-interface/archive/related?bvid={bvid}", headers=headers)
+        with urllib.request.urlopen(req, timeout=8) as r:
+            rel = json.loads(r.read().decode("utf-8", "replace")).get("data") or []
+        items = [it for it in (rel if isinstance(rel, list) else []) if isinstance(it, dict) and isinstance(it.get("bvid"), str)]
+        pick = next((it for it in items if it["bvid"] not in skip), None)
+        if pick is None:
+            pick = next((it for it in items if it["bvid"] != bvid), None)
+        if pick:
+            res = (f"https://www.bilibili.com/video/{pick['bvid']}/", str(pick.get("title") or "")[:200])
+            with _lock:
+                _bili_up_next[(bvid, part)] = res
+            return res
+    except Exception:
+        pass
+    return "", ""
 
 
 def bilibili_link(link: str) -> str:
@@ -1127,7 +1308,8 @@ def _hls_master(video: str, audio: str) -> bytes:
     ).encode("utf-8")
 
 
-def convert_cmd(video: str, audio, headers: dict = None, quality: str = "auto", max_fps: int = 0, start: float = 0) -> list:
+def convert_cmd(video: str, audio, headers: dict = None, quality: str = "auto", max_fps: int = 0, start: float = 0,
+                speed: float = 1.0) -> list:
     cmd = mpv() + [
         "--no-config", "--really-quiet", "--no-terminal", "--no-ocopy-metadata", "--hwdec=auto-safe",
         video, "--o=-", "--of=webm", "--ofopts=live=1,cluster_time_limit=1000,fflags=+flush_packets,max_interleave_delta=500000",
@@ -1135,6 +1317,9 @@ def convert_cmd(video: str, audio, headers: dict = None, quality: str = "auto", 
     if start and start > 0:
         cmd.append(f"--start=+{float(start):.1f}")  # a normal video restarted at a time (seeking); live streams ignore it
         cmd.append("--hr-seek=no")  # from the nearest keyframe: ~1 s sooner on every screen change (measured)
+    if isinstance(speed, (int, float)) and 0.5 <= float(speed) <= 2.0 and abs(float(speed) - 1.0) > 0.01:
+        cmd.append(f"--vf-add=lavfi=[setpts=PTS/{float(speed):.2f}]")
+        cmd.append(f"--af=lavfi=[atempo={float(speed):.2f}]")
     cmd += _header_args(headers)
     if audio:
         cmd.append(f"--audio-file={audio}")
@@ -1156,7 +1341,7 @@ def _header_args(headers) -> list:
     return out
 
 
-def audio_cmd(audio: str, headers: dict = None, start: float = 0) -> list:
+def audio_cmd(audio: str, headers: dict = None, start: float = 0, speed: float = 1.0) -> list:
     """Sound only, as Opus (Vorbis where mpv has no Opus) in WebM: a few % of one core."""
     codecs("auto")  # reads which encoders this mpv has
     help_a = (_codec_help or ("", ""))[1]
@@ -1166,6 +1351,8 @@ def audio_cmd(audio: str, headers: dict = None, start: float = 0) -> list:
                    "--o=-", "--of=webm", "--ofopts=live=1,cluster_time_limit=1000,fflags=+flush_packets"] + oac
     if start and start > 0:
         cmd.append(f"--start=+{float(start):.1f}")
+    if isinstance(speed, (int, float)) and 0.5 <= float(speed) <= 2.0 and abs(float(speed) - 1.0) > 0.01:
+        cmd.append(f"--af=lavfi=[atempo={float(speed):.2f}]")
     return cmd + _header_args(headers)
 
 
@@ -1174,6 +1361,7 @@ class _Handler(BaseHTTPRequestHandler):
         path, _, query = self.path.partition("?")
         parts = path.strip("/").split("/")
         start = 0.0
+        speed = 1.0
         for pair in query.split("&"):
             key, _, value = pair.partition("=")
             if key == "start":
@@ -1181,6 +1369,11 @@ class _Handler(BaseHTTPRequestHandler):
                     start = max(0.0, min(float(value), 864000.0))
                 except ValueError:
                     start = 0.0
+            elif key == "speed":
+                try:
+                    speed = max(0.5, min(2.0, float(value)))
+                except ValueError:
+                    speed = 1.0
         if len(parts) == 3 and parts[0] == _token and parts[1] == "relay":
             return self._relay(parts[2])
         if len(parts) == 3 and parts[0] == _token and parts[1] == "audio":
@@ -1188,7 +1381,7 @@ class _Handler(BaseHTTPRequestHandler):
                 got = _auds.get(os.path.splitext(parts[2])[0])
             if not got:
                 return self.send_error(404)
-            return self._pipe(audio_cmd(got[0], got[1], start), "audio/webm")
+            return self._pipe(audio_cmd(got[0], got[1], start, speed=speed), "audio/webm")
         sid, ext = os.path.splitext(parts[1]) if len(parts) == 2 and parts[0] == _token else ("", "")
         with _lock:
             stream = _streams.get(sid) if ext in (".webm", ".m3u8") else None
@@ -1214,7 +1407,7 @@ class _Handler(BaseHTTPRequestHandler):
         quality = stream[3] if len(stream) > 3 else "auto"
         raw_fps = stream[4] if len(stream) > 4 else 0
         max_fps = (30 if raw_fps is True else (0 if raw_fps is False else int(raw_fps)))
-        return self._pipe(convert_cmd(video, audio, headers, quality, max_fps=max_fps, start=start), "video/webm")
+        return self._pipe(convert_cmd(video, audio, headers, quality, max_fps=max_fps, start=start, speed=speed), "video/webm")
 
     def _relay(self, rid: str):
         """A website's video file, passed through (with the headers the site wants; seeking works). Fetched in 2 MB

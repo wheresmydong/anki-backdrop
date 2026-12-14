@@ -46,6 +46,13 @@ aqt.mw.addonManager.writeConfig = lambda n, c: store.update(c)
 aqt.mw.state = "deckBrowser"
 ns["apply"]({"strength": 250, "plate_opacity": -10, "true_transparency": True, "volume": "50", "panel": 1, "picture": False, "evil": True, "quality": "720"})
 assert store["strength"] == 100 and store["plate_opacity"] == 0 and store["true_transparency"] is True and store["volume"] == 50 and store["panel"] is False and store["quality"] == "720" and "evil" not in store
+assert ns["conf"]()["auto_scale"] is True and ns["state"](True)["auto_scale"] is True
+ns["apply"]({"auto_scale": False})
+assert store["auto_scale"] is False and ns["state"](True)["auto_scale"] is False
+ns["apply"]({"auto_scale": "yes"})
+assert store["auto_scale"] is False
+ns["apply"]({"auto_scale": True})
+assert store["auto_scale"] is True
 ns["apply"]({"quality": "999", "volume": float("nan"), "true_transparency": "yes", "strength": 42})
 assert store["quality"] == "720" and store["strength"] == 42 and store["volume"] == 50 and store["true_transparency"] is True
 for i in range(7):
@@ -1096,4 +1103,149 @@ for _ in range(50):
 assert not live._procs, live._procs
 _srv.shutdown()
 live.convert_cmd = _orig_cmd
+
+# Browse safety helpers: block ad/pop-under domains, allow same-site user clicks and known auth hosts only.
+assert ns["_is_ad_host"]("ads.doubleclick.net") and ns["_is_ad_host"]("popads.net")
+assert not ns["_is_ad_host"]("www.youtube.com") and not ns["_is_ad_host"]("www.bilibili.com")
+assert ns["_should_allow_popup"]("https://www.youtube.com/watch?v=1", "https://m.youtube.com/watch?v=2", True)
+assert ns["_should_allow_popup"]("https://www.youtube.com/", "https://accounts.google.com/ServiceLogin", True)
+assert not ns["_should_allow_popup"]("https://www.youtube.com/", "https://sketchy-ads.example/offer", True)
+assert not ns["_should_allow_popup"]("https://www.youtube.com/", "https://www.youtube.com/watch?v=2", False)
+assert not ns["_should_allow_popup"]("https://site.example/", "https://popads.net/click", True)
+assert ns["_should_allow_popup"]("https://www.google.com/search?q=lofi", "https://www.bilibili.com/video/BV1xx411c7mD", True)
+assert not ns["_should_allow_popup"]("https://www.google.com/search?q=lofi", "https://ads.doubleclick.net/aclk", True)
+assert not ns["_should_allow_popup"]("https://www.google.com/search?q=lofi", "https://www.bilibili.com/video/BV1xx411c7mD", False)
+assert ns["_looks_like_media_url"]("https://cdn.example/live/stream.m3u8?token=abc")
+assert not ns["_looks_like_media_url"]("https://cdn.example/seg001.ts")
+assert not ns["_looks_like_media_url"]("https://doubleclick.net/ad.mp4")
+
+# Universal HTML sniffer: og:video, <video src>, embedded .m3u8, skipping ads; headers pass through register_direct.
+_orig_open_sniff = live.urllib.request.urlopen
+_orig_codecs_sniff = live.codecs
+_orig_which_sniff = live.shutil.which
+_orig_probe_sniff = live.probe_duration
+try:
+    class _SniffResp:
+        def __init__(self, body, ctype="text/html; charset=utf-8"):
+            self.body = body.encode("utf-8")
+            self.headers = {"Content-Type": ctype}
+        def read(self, n=-1): return self.body if n < 0 else self.body[:n]
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    live.urllib.request.urlopen = lambda req, timeout=0: _SniffResp(
+        '<title>EmbedSkip</title><meta property="og:video" content="https://example.org/embed/123">'
+        '<meta property="og:video:type" content="text/html">'
+        '<source src="https://cdn.example.org/fallback.mp4">'
+    )
+    assert live.sniff_page_video("https://example.org/page") == ("https://cdn.example.org/fallback.mp4", "EmbedSkip")
+    live.urllib.request.urlopen = lambda req, timeout=0: _SniffResp(
+        '<title>Cool &amp; Calm</title><meta property="og:video" content="https://cdn.example.com/v/main.m3u8">'
+    )
+    assert live.sniff_page_video("https://example.org/watch") == ("https://cdn.example.com/v/main.m3u8", "Cool & Calm")
+    live.urllib.request.urlopen = lambda req, timeout=0: _SniffResp(
+        '<title>Embedded</title><script>var s="https:\\/\\/doubleclick.net\\/ad.mp4"; var real="https:\\/\\/media.example.org\\/vid.mp4?t=1";</script>'
+    )
+    assert live.sniff_page_video("https://example.org/embed") == ("https://media.example.org/vid.mp4?t=1", "Embedded")
+    live.codecs = lambda q="auto", max_fps=0: ["--ovc=libvpx"]
+    live.shutil.which = lambda c: "/usr/bin/mpv"
+    live.probe_duration = lambda *a, **k: 0.0
+    live.register_direct("https://example.org/embed", "720", video="https://media.example.org/vid.mp4?t=1",
+                         headers={"Referer": "https://example.org/embed"})
+    _sid = live._links["https://example.org/embed"]
+    assert live._streams[_sid][2] == {"Referer": "https://example.org/embed"}
+    live.forget("https://example.org/embed")
+finally:
+    live.urllib.request.urlopen = _orig_open_sniff
+    live.codecs = _orig_codecs_sniff
+    live.shutil.which = _orig_which_sniff
+    live.probe_duration = _orig_probe_sniff
+
+# YouTube Up next anti-loop: A -> B -> C never bounces back to A even if B's end-screen points to A or A was cached.
+live._yt_recent.clear()
+live._yt_history.clear()
+live._up_next.clear()
+_orig_open_loop = live.urllib.request.urlopen
+try:
+    def _loop_open(req, timeout=0):
+        u = getattr(req, "full_url", str(req))
+        if "VID_AAAAAAA" in u:
+            body = '<script>var ytInitialPlayerResponse = ' + _json.dumps({"endscreen": {"endscreenRenderer": {"elements": [
+                {"endscreenElementRenderer": {"style": "VIDEO", "endpoint": {"watchEndpoint": {"videoId": "VID_BBBBBBB"}}, "title": {"simpleText": "Video B"}}},
+            ]}}}) + ';</script><script>var ytInitialData = {};</script>'
+        elif "VID_BBBBBBB" in u:
+            body = '<script>var ytInitialPlayerResponse = ' + _json.dumps({"endscreen": {"endscreenRenderer": {"elements": [
+                {"endscreenElementRenderer": {"style": "VIDEO", "endpoint": {"watchEndpoint": {"videoId": "VID_AAAAAAA"}}, "title": {"simpleText": "Video A"}}},
+                {"endscreenElementRenderer": {"style": "VIDEO", "endpoint": {"watchEndpoint": {"videoId": "VID_CCCCCCC"}}, "title": {"simpleText": "Video C"}}},
+            ]}}}) + ';</script><script>var ytInitialData = {};</script>'
+        else:
+            body = '<script>var ytInitialPlayerResponse = {};</script><script>var ytInitialData = {};</script>'
+        return _Resp(body)
+
+    live.urllib.request.urlopen = _loop_open
+    assert _real_up_next("https://www.youtube.com/watch?v=VID_AAAAAAA") == ("VID_BBBBBBB", "Video B")
+    # Even if A were previously cached for B, once A was played, B skips A and picks C!
+    live._up_next[("VID_BBBBBBB", True)] = ("VID_AAAAAAA", "Video A")
+    assert live.cached_up_next("https://www.youtube.com/watch?v=VID_BBBBBBB") == ("", "")
+    assert _real_up_next("https://www.youtube.com/watch?v=VID_BBBBBBB") == ("VID_CCCCCCC", "Video C")
+    live._up_next.clear()
+    live._yt_recent.clear()
+finally:
+    live.urllib.request.urlopen = _orig_open_loop
+
+# Bilibili Up next: multi-part (?p=1 -> ?p=2) and related videos with anti-loop memory.
+live._bili_up_next.clear()
+live._bili_recent.clear()
+_orig_open_bili = live.urllib.request.urlopen
+try:
+    def _bili_open(req, timeout=0):
+        u = getattr(req, "full_url", str(req))
+        if "pagelist" in u:
+            if "BV1Part00001" in u:
+                return _Resp(_json.dumps({"data": [{"part": "Intro"}, {"part": "Chapter 2"}]}))
+            return _Resp(_json.dumps({"data": [{"part": "Single"}]}))
+        if "related" in u:
+            return _Resp(_json.dumps({"data": [
+                {"bvid": "BV1Prev00000", "title": "Already Watched"},
+                {"bvid": "BV1Next00002", "title": "Fresh Related"},
+            ]}))
+        return _Resp("{}")
+
+    live.urllib.request.urlopen = _bili_open
+    assert live.bili_up_next("https://www.bilibili.com/video/BV1Part00001/") == ("https://www.bilibili.com/video/BV1Part00001/?p=2", "P2: Chapter 2")
+    live.note_bili_played("https://www.bilibili.com/video/BV1Prev00000/")
+    assert live.bili_up_next("https://www.bilibili.com/video/BV1Single001/") == ("https://www.bilibili.com/video/BV1Next00002/", "Fresh Related")
+    assert live.cached_bili_up_next("https://www.bilibili.com/video/BV1Single001/") == ("https://www.bilibili.com/video/BV1Next00002/", "Fresh Related")
+    # Queue always takes priority over Bilibili/universal Up next in _up_next_info.
+    store.clear()
+    ns["apply"]({"url": "https://www.bilibili.com/video/BV1Single001/"})
+    assert ns["_up_next_info"](ns["conf"](), "https://www.bilibili.com/video/BV1Single001/")["title"] == "Fresh Related"
+    ns["apply"]({"queue_add": {"url": "https://example.org/q", "title": "Queued Next"}})
+    assert ns["_up_next_info"](ns["conf"](), "https://www.bilibili.com/video/BV1Single001/")["title"] == "Queued Next"
+    ns["apply"]({"queue_clear": True})
+finally:
+    live.urllib.request.urlopen = _orig_open_bili
+    live._bili_up_next.clear()
+    live._bili_recent.clear()
+
+# Playback speed, customizable keys, and side_position validation, plus legacy empty-config defaults.
+store.clear()
+_def_c = ns["conf"]()
+assert (_def_c["auto_scale"] is True and _def_c["side_position"] == "right" and _def_c["peek_key"] == "P"
+        and _def_c["dialog_shortcut"] == "Ctrl+Shift+B" and _def_c["speeds"] == {}), _def_c
+live.codecs = lambda q="auto", max_fps=0: ["--ovc=libvpx"]
+_c_fast = live.convert_cmd("v", None, speed=1.5)
+assert "--vf-add=lavfi=[setpts=PTS/1.50]" in _c_fast and "--af=lavfi=[atempo=1.50]" in _c_fast, _c_fast
+_c_norm = live.convert_cmd("v", None, speed=1.0)
+assert not any("setpts=" in c or "atempo=" in c for c in _c_norm), _c_norm
+assert "--af=lavfi=[atempo=1.25]" in live.audio_cmd("a", speed=1.25)
+store.clear()
+ns["apply"]({"url": "https://example.com/v1.webm", "speeds": {"https://example.com/v1.webm": 1.5, "https://other": 2.0}})
+assert store["speeds"] == {"https://example.com/v1.webm": 1.5}
+assert ns["state"](True)["speeds"] == {"https://example.com/v1.webm": 1.5}
+ns["apply"]({"peek_key": "o", "side_position": "left", "dialog_shortcut": "Ctrl+Alt+B"})
+assert store["peek_key"] == "O" and store["side_position"] == "left" and store["dialog_shortcut"] == "Ctrl+Alt+B"
+ns["apply"]({"peek_key": "", "side_position": "bogus"})
+assert store["peek_key"] == "" and store["side_position"] == "left"
+assert ns["_norm_peek_key"]("badkey!") == "P" and ns["_norm_peek_key"]("`") == "`" and ns["_norm_peek_key"]("f8") == "F8"
 print("ok")

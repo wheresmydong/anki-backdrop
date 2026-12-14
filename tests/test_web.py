@@ -53,7 +53,7 @@ body::before {{ content: ''; position: fixed; inset: 0; background: red; z-index
 res = run_html(
     reviewer_html,
     """(() => {
-      backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false,
+      backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false, auto_scale:false,
         url:"https://example.com/v.webm", kind:"video", src:"", start:0,
         strength:100, volume:50, paused:true, title:"", recent:[]});
       const qa = document.getElementById("qa");
@@ -69,7 +69,7 @@ res = run_html(
       const afterTimerHeight = qa.getBoundingClientRect().height;
       qa.firstChild.textContent = "A ".repeat(200);
       const longWidth = qa.getBoundingClientRect().width;
-      backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false,
+      backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false, auto_scale:false,
         url:"https://example.com/v.webm", kind:"video", src:"", start:0,
         strength:100, volume:15, paused:true, title:"", recent:[]});
       const vidVol = document.querySelector("#bd-layer video").volume;
@@ -210,7 +210,7 @@ fit_res = run_html(
     f"<!doctype html><html><head><style>{CSS} * {{ transition: none !important; }}</style><script>{JS}</script></head>"
     "<body><div id='qa'>Card</div></body></html>",
     """(() => {
-      backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false,
+      backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false, auto_scale:false,
         url:"https://example.com/v.webm", kind:"video", src:"", start:0,
         strength:100, volume:50, paused:true, title:"", recent:[]});
       const vRect = document.querySelector("#bd-layer video").getBoundingClientRect();
@@ -1373,6 +1373,267 @@ assert any(p.startswith("/stall-live.webm?r=") for p in _requests), _requests
 print(f"watchdog: frozen converter reconnected after {_tm.monotonic() - t0:.0f} s")
 _ms.shutdown()
 _sh.rmtree(_media, ignore_errors=True)
+
+# 6. Auto-scale review cards (Backdrop + Side-by-side), AnKing #popup-container positioning, and collapsible Advanced sidebar.
+view_scale = QWebEngineView()
+view_scale.resize(900, 700)
+view_scale.show()
+page_scale = view_scale.page()
+loop_scale = QEventLoop()
+page_scale.loadFinished.connect(lambda _ok: loop_scale.quit())
+scale_html = f"""<!doctype html><html><head>
+<style>
+#popup-container {{
+  position: absolute; bottom: 30px; right: 10px; width: 480px; height: 340px;
+  display: block; background: #fff; border: 1px solid #d0d0d0; z-index: 110;
+}}
+</style>
+<style>{CSS} * {{ transition: none !important; }}</style><script>{JS}</script></head>
+<body>
+  <div id="qa">
+    <div id="card-text">Short card</div>
+    <div id="popup-container">Wiki</div>
+  </div>
+</body></html>"""
+page_scale.setHtml(scale_html)
+loop_scale.exec()
+
+
+def _scale_js(code):
+    out = []
+    lp = QEventLoop()
+    page_scale.runJavaScript(code, lambda v: (out.append(v), lp.quit()))
+    lp.exec()
+    return out[0] if out else None
+
+
+# 6a. Narrow/medium window (900x700) stays at 1.00x; collapsible Advanced starts collapsed and resets on close.
+r_narrow = _scale_js("""(() => {
+  window._scmds = [];
+  window.pycmd = (m) => window._scmds.push(m);
+  backdrop.start({on:true, plate:true, lite:false, picture:true, panel:true, side_by_side:false,
+    url:"https://example.com/v.webm", kind:"video", src:"", start:0,
+    strength:30, plate_opacity:70, volume:50, paused:true, title:"Vid", recent:[]});
+  const advBody = document.querySelector("#bd-panel .bd-adv-body");
+  const advBtn = document.querySelector("#bd-panel [data-act=toggle-adv]");
+  const slotsCard = document.querySelector("#bd-panel .bd-slots-card");
+  const volCard = document.querySelector("#bd-panel .bd-vol-card");
+  const initState = {
+    advHidden: advBody.hidden,
+    advExpanded: advBtn.getAttribute("aria-expanded"),
+    slotsVisible: !slotsCard.hidden && slotsCard.offsetHeight > 0,
+    volVisible: !volCard.hidden && volCard.offsetHeight > 0,
+  };
+  advBtn.click();
+  const openedState = { advHidden: advBody.hidden, advExpanded: advBtn.getAttribute("aria-expanded") };
+  // Close panel via toggle button and reopen -> Advanced resets to collapsed.
+  document.querySelector("#bd-panel .bd-head [data-act=toggle]").click();
+  document.querySelector("#bd-panel .bd-tab").click();
+  const resetState = { advHidden: advBody.hidden, advExpanded: advBtn.getAttribute("aria-expanded") };
+  // Close panel cleanly to measure 900x700 card width.
+  document.querySelector("#bd-panel .bd-head [data-act=toggle]").click();
+  const qa = document.getElementById("qa");
+  return {
+    initState, openedState, resetState,
+    scaled: document.documentElement.classList.contains("bd-scaled"),
+    qaWidth: Math.round(qa.getBoundingClientRect().width),
+  };
+})()""")
+assert r_narrow["initState"] == {"advHidden": True, "advExpanded": "false", "slotsVisible": True, "volVisible": True}, r_narrow
+assert r_narrow["openedState"] == {"advHidden": False, "advExpanded": "true"}, r_narrow
+assert r_narrow["resetState"] == {"advHidden": True, "advExpanded": "false"}, r_narrow
+assert r_narrow["scaled"] is False and r_narrow["qaWidth"] == 760, r_narrow
+
+# 6b. Side-by-side at 1280x800 (pane ~794px) stays at 1.00x.
+view_scale.resize(1280, 800)
+_wait(150)
+r_side_mid = _scale_js("""(() => {
+  backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false, side_by_side:true, side_width:38,
+    url:"https://example.com/v.webm", kind:"video", src:"", start:0,
+    strength:30, plate_opacity:70, volume:50, paused:true, title:"Vid", recent:[]});
+  return {
+    scaled: document.documentElement.classList.contains("bd-scaled"),
+    scaleVar: document.documentElement.style.getPropertyValue("--bd-card-scale"),
+  };
+})()""")
+assert r_side_mid["scaled"] is False and r_side_mid["scaleVar"] == "", r_side_mid
+
+# 6c. Large monitor (1920x1080): Backdrop scales up to 1.45x, Side-by-side scales cleanly inside left pane,
+#     Overview does NOT scale, and #popup-container stays pinned inside the study viewport without clipping.
+view_scale.resize(1920, 1080)
+_wait(150)
+r_big = _scale_js("""(() => {
+  window._scmds = [];
+  // 1) Backdrop mode, panel closed, short card.
+  backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false, side_by_side:false,
+    url:"https://example.com/v.webm", kind:"video", src:"", start:0,
+    strength:30, plate_opacity:70, volume:50, paused:true, title:"Vid", recent:[]});
+  const qa = document.getElementById("qa");
+  const pop = document.getElementById("popup-container");
+  const popRectShort = pop.getBoundingClientRect();
+  const bdShort = {
+    scaled: document.documentElement.classList.contains("bd-scaled"),
+    scale: document.documentElement.style.getPropertyValue("--bd-card-scale"),
+    qaW: qa.getBoundingClientRect().width,
+    qaRight: qa.getBoundingClientRect().right,
+    popPos: getComputedStyle(pop).position,
+    popW: popRectShort.width,
+    popTop: popRectShort.top,
+    popLeft: popRectShort.left,
+    popRight: popRectShort.right,
+    popBottom: popRectShort.bottom,
+    iw: window.innerWidth,
+    ih: window.innerHeight,
+  };
+  // Tall card (2000px): popup still stays at viewport bottom-right.
+  document.getElementById("card-text").style.height = "2000px";
+  const popRectTall = pop.getBoundingClientRect();
+  const bdTall = {
+    popRight: popRectTall.right,
+    popBottom: popRectTall.bottom,
+    popW: popRectTall.width,
+  };
+  document.getElementById("card-text").style.height = "";
+
+  // 2) Backdrop mode with sidebar open: card fits left of sidebar, popup clears sidebar.
+  backdrop.start({on:true, plate:true, lite:false, picture:true, panel:true, side_by_side:false,
+    url:"https://example.com/v.webm", kind:"video", src:"", start:0,
+    strength:30, plate_opacity:70, volume:50, paused:true, title:"Vid", recent:[]});
+  const qaPanel = qa.getBoundingClientRect();
+  const popPanel = pop.getBoundingClientRect();
+  const bdPanel = {
+    qaRight: qaPanel.right,
+    popRight: popPanel.right,
+    iw: window.innerWidth,
+  };
+
+  // 3) Toggle auto_scale off via Advanced sidebar checkbox -> returns to 760px and sends command.
+  document.querySelector("#bd-panel [data-act=toggle-adv]").click();
+  document.querySelector("#bd-panel input[data-key=auto_scale]").click();
+  const afterToggleOff = {
+    scaled: document.documentElement.classList.contains("bd-scaled"),
+    qaW: qa.getBoundingClientRect().width,
+    cmds: window._scmds.slice(),
+    popRight: pop.getBoundingClientRect().right,
+    popBottom: pop.getBoundingClientRect().bottom,
+  };
+
+  // 4) Side-by-side at 1920x1080 with auto_scale ON: card scales inside left pane, popup clears video pane.
+  backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false, side_by_side:true, side_width:38,
+    url:"https://example.com/v.webm", kind:"video", src:"", start:0,
+    strength:30, plate_opacity:70, volume:50, paused:true, title:"Vid", recent:[]});
+  const qaSide = qa.getBoundingClientRect();
+  const popSide = pop.getBoundingClientRect();
+  const layerSide = document.getElementById("bd-layer").getBoundingClientRect();
+  const sideBig = {
+    scaled: document.documentElement.classList.contains("bd-scaled"),
+    scale: document.documentElement.style.getPropertyValue("--bd-card-scale"),
+    qaRight: qaSide.right,
+    popRight: popSide.right,
+    popBottom: popSide.bottom,
+    popW: popSide.width,
+    layerLeft: layerSide.left,
+    iw: window.innerWidth,
+    ih: window.innerHeight,
+  };
+
+  // 5) Overview (plate: false) at 1920x1080 never scales.
+  backdrop.start({on:true, plate:false, lite:false, picture:true, panel:false, side_by_side:false,
+    url:"https://example.com/v.webm", kind:"video", src:"", start:0,
+    strength:30, plate_opacity:70, volume:50, paused:true, title:"Vid", recent:[]});
+  const overScaled = document.documentElement.classList.contains("bd-scaled");
+
+  return { bdShort, bdTall, bdPanel, afterToggleOff, sideBig, overScaled };
+})()""")
+s_short = r_big["bdShort"]
+exp_short = max(1.0, min(1.45, s_short["iw"] / 1200, s_short["ih"] / 740, (s_short["iw"] - 40) / 760))
+assert s_short["scaled"] is True and abs(float(s_short["scale"]) - exp_short) <= 0.005, (s_short, exp_short)
+assert abs(s_short["qaW"] * float(s_short["scale"]) - 760 * exp_short) <= 3, s_short
+assert s_short["qaRight"] * float(s_short["scale"]) <= s_short["iw"] + 2, s_short
+assert s_short["popPos"] == "fixed" and s_short["popTop"] >= 0 and s_short["popLeft"] >= 0, r_big
+assert abs(s_short["popW"] - 480) <= 3, r_big
+assert abs((s_short["iw"] - 10) - s_short["popRight"]) <= 3, r_big
+assert abs((s_short["ih"] - 30) - s_short["popBottom"]) <= 3, r_big
+assert abs(r_big["bdTall"]["popRight"] - s_short["popRight"]) <= 2 and abs(r_big["bdTall"]["popBottom"] - s_short["popBottom"]) <= 2, r_big
+exp_panel = max(1.0, min(1.45, (r_big["bdPanel"]["iw"] - 290) / 1200, s_short["ih"] / 740, (r_big["bdPanel"]["iw"] - 330) / 760))
+assert r_big["bdPanel"]["qaRight"] * exp_panel <= r_big["bdPanel"]["iw"] - 285 and r_big["bdPanel"]["popRight"] <= r_big["bdPanel"]["iw"] - 285, r_big
+assert r_big["afterToggleOff"]["scaled"] is False and abs(r_big["afterToggleOff"]["qaW"] - 760) <= 1, r_big
+assert 'backdrop:set:{"auto_scale":false}' in r_big["afterToggleOff"]["cmds"], r_big
+s_side = r_big["sideBig"]
+exp_side = max(1.0, min(1.45, (s_side["iw"] * 0.62) / 860, s_side["ih"] / 740))
+assert s_side["scaled"] is True and abs(float(s_side["scale"]) - exp_side) <= 0.005, (s_side, exp_side)
+assert s_side["qaRight"] * float(s_side["scale"]) <= s_side["layerLeft"] + 2, r_big
+assert abs((s_side["layerLeft"] - 10) - s_side["popRight"]) <= 3 and s_side["popRight"] < s_side["layerLeft"], r_big
+assert abs((s_side["ih"] - 30) - s_side["popBottom"]) <= 3 and abs(s_side["popW"] - 480) <= 3, r_big
+assert r_big["overScaled"] is False, r_big
+
+# 7. Left vs Right Side-by-side, Playback Speed inside seek drawer, Custom Peek key, and universal page ended.
+r_extra2 = _scale_js("""(() => {
+  window._scmds = [];
+  window.pycmd = (m) => window._scmds.push(m);
+  // 7a. Left Side-by-side: #bd-layer at left=0, body margin-left=sideW, #popup-container stays on right study side.
+  backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false, side_by_side:true, side_position:"left", side_width:35,
+    url:"https://example.com/v.webm", kind:"video", src:"", start:0, strength:30, plate_opacity:70, volume:50, paused:true, title:"Vid", recent:[]});
+  const lRect = document.getElementById("bd-layer").getBoundingClientRect();
+  const hRect = document.getElementById("bd-split-handle").getBoundingClientRect();
+  const popLeft = document.getElementById("popup-container").getBoundingClientRect();
+  const leftCheck = {
+    hasCls: document.documentElement.classList.contains("bd-side-left"),
+    layerLeft: lRect.left,
+    layerRight: lRect.right,
+    handleLeft: hRect.left,
+    popLeft: popLeft.left,
+    popRight: popLeft.right,
+    iw: window.innerWidth,
+  };
+
+  // 7b. Playback speed pills inside seek drawer + Sidebar "Video left"/"Video right" pills.
+  backdrop.start({on:true, plate:true, lite:false, picture:true, panel:true, side_by_side:true, side_position:"left", side_width:35,
+    url:"https://example.com/v.webm", kind:"video", src:"", start:0, live:false, strength:30, plate_opacity:70, volume:50, paused:true, title:"Vid", recent:[]});
+  document.querySelector("#bd-panel [data-act=toggle-adv]").click();
+  document.querySelector("#bd-panel [data-side-pos='right']").click();
+  const switchedRight = !document.documentElement.classList.contains("bd-side-left");
+  document.querySelector("#bd-panel .bd-slot-name").click();
+  const speedBtn = document.querySelector("#bd-panel .bd-speed-pill[data-speed='1.5']");
+  speedBtn.click();
+  const vidRate = document.querySelector("#bd-layer video").playbackRate;
+
+  // 7c. Custom Peek key ("O") triggers bd-peek while "P" is ignored, and hint displays O; "" disables peek.
+  backdrop.start({on:true, plate:true, lite:false, picture:true, panel:true, peek_key:"O",
+    url:"https://example.com/v.webm", kind:"video", src:"", start:0, strength:30, plate_opacity:70, volume:50, paused:true, title:"Vid", recent:[]});
+  const hintO = document.querySelector("#bd-panel .bd-hint").textContent;
+  document.dispatchEvent(new KeyboardEvent("keydown", {key: "p", code: "KeyP", bubbles: true}));
+  const pIgnored = !document.documentElement.classList.contains("bd-peek");
+  document.dispatchEvent(new KeyboardEvent("keydown", {key: "o", code: "KeyO", bubbles: true}));
+  const oPeeked = document.documentElement.classList.contains("bd-peek");
+  document.dispatchEvent(new KeyboardEvent("keyup", {key: "o", code: "KeyO", bubbles: true}));
+
+  backdrop.start({on:true, plate:true, lite:false, picture:true, panel:true, peek_key:"", auto_note:"720p",
+    url:"https://example.com/v.webm", kind:"video", src:"", start:0, strength:30, plate_opacity:70, volume:50, paused:true, title:"Vid", recent:[]});
+  const hintOff = document.querySelector("#bd-panel .bd-hint").textContent;
+  document.dispatchEvent(new KeyboardEvent("keydown", {key: "o", code: "KeyO", bubbles: true}));
+  const offIgnored = !document.documentElement.classList.contains("bd-peek");
+
+  // 7d. Universal page slot receiving bdBridge:"ended" triggers backdrop:ended:<url>, and syncChrome runs cleanly with YouTube slots + custom peek_key.
+  window._scmds.length = 0;
+  backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false, peek_key:"O",
+    url:"https://youtu.be/bbbbbbbbbb1", kind:"youtube", src:"about:blank", start:0, strength:30, plate_opacity:70, volume:50, paused:false, title:"YT", recent:[]});
+  backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false,
+    url:"https://example.org/watch", kind:"page", src:"about:blank", start:0, strength:30, plate_opacity:70, volume:50, paused:false, title:"Site", recent:[]});
+  const pageWin = document.querySelector("#bd-layer iframe").contentWindow;
+  window.dispatchEvent(new MessageEvent("message", { source: pageWin, data: { bdBridge: "ended" } }));
+  return { leftCheck, switchedRight, vidRate, cmds: window._scmds.slice(), hintO, pIgnored, oPeeked, hintOff, offIgnored };
+})()""")
+lc = r_extra2["leftCheck"]
+assert lc["hasCls"] is True and abs(lc["layerLeft"]) <= 1, lc
+assert abs(lc["layerRight"] - lc["iw"] * 0.35) <= 3 and lc["popLeft"] >= lc["layerRight"] - 2, lc
+assert abs((lc["iw"] - 10) - lc["popRight"]) <= 3, lc
+assert r_extra2["switchedRight"] is True and abs(r_extra2["vidRate"] - 1.5) < 0.01, r_extra2
+assert "Hold / 2× O to peek" in r_extra2["hintO"] and r_extra2["pIgnored"] and r_extra2["oPeeked"], r_extra2
+assert "peek" not in r_extra2["hintOff"].lower() and r_extra2["offIgnored"], r_extra2
+assert "backdrop:ended:https://example.org/watch" in r_extra2["cmds"], r_extra2
+
+view_scale.close()
 
 print("web ok", flush=True)
 # Leave without PyQt's exit-time cleanup: tearing down a WebEngine page at interpreter exit

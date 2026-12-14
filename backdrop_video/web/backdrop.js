@@ -7,6 +7,7 @@ window.backdrop = (() => {
   let renaming = null;  // {folder, url} of the saved link being renamed in the panel
   let replacing = null;  // {url, title}: max streams playing, picking which one this link replaces
   let layerRO = null;
+  let advOpen = false;
   const maxSlots = () => (cfg && cfg.side_by_side ? 3 : 4);
   const guessAspect = (url) => {
     const u = (url || "").toLowerCase();
@@ -66,10 +67,12 @@ window.backdrop = (() => {
     if (cfg.on && list.length) {
       root.classList.add("bd-on");
       root.classList.toggle("bd-side", !!cfg.side_by_side);
+      root.classList.toggle("bd-side-left", !!(cfg.side_by_side && cfg.side_position === "left"));
       root.style.setProperty("--bd-canvas", night() ? "#2c2c2c" : "#f5f5f5");
       syncSlots(list, !wasOn || !!cfg.rebuild);
       style(cfg.strength);
       setVolume(cfg.volume);
+      for (const s of slots) applySlotSpeed(s, false);
       readPlate();
       watchCards();
     } else {
@@ -79,6 +82,7 @@ window.backdrop = (() => {
     if (cfg.peek) peekHeld = true;
     applyPeek();
     layoutSlots();
+    updateCardScale();
     update();
   }
 
@@ -141,6 +145,13 @@ window.backdrop = (() => {
         slot.aconv = !!spec.aconv;
         slot.aBase = (spec.audio || "").split("?")[0];
         slot.aOff = slot.aconv ? Math.floor(spec.start || 0) : 0;
+        slot.speed = slotSpeed(slot.url);
+        if (slot.aconv && slot.speed !== 1 && spec.audio) {
+          au.src = spec.audio + (spec.audio.includes("?") ? "&" : "?") + "speed=" + slot.speed;
+        }
+        au.addEventListener("loadedmetadata", () => {
+          if (!slot.aconv && slot.speed && Math.abs(au.playbackRate - slot.speed) > 0.01) au.playbackRate = slot.speed;
+        });
         slot.follow = () => {
           if (!slot.audio || !media.getAttribute("src")) return;
           // A hidden Anki window may pause a silent video; the sound keeps going and the picture catches up later.
@@ -150,10 +161,11 @@ window.backdrop = (() => {
             if (media.paused || media.ended) { if (!au.paused) au.pause(); return; }
             if (slot.aRestart || media.seeking) return;
             if (au.paused) { au.play().catch(() => {}); return; }
-            const at = slot.aOff + au.currentTime;
+            const at = slot.aOff + au.currentTime * (slot.speed || 1);
             if (Math.abs(at - media.currentTime) > 0.25) { slot.aSync = true; media.currentTime = at; }
             return;
           }
+          if (Math.abs(au.playbackRate - media.playbackRate) > 0.01) au.playbackRate = media.playbackRate;
           if (Math.abs(au.currentTime - media.currentTime) > 0.3) au.currentTime = media.currentTime;
           if (media.paused || media.ended || media.readyState < 3) { if (!au.paused) au.pause(); }
           else if (au.paused) au.play().catch(() => {});
@@ -163,10 +175,11 @@ window.backdrop = (() => {
           // (it would otherwise pull the picture back to the old sound). Our own catch-up moves (aSync) don't count.
           media.addEventListener("seeking", () => {
             if (slot.aSync) { slot.aSync = false; return; }
-            if (!slot.audio || Math.abs(slot.aOff + au.currentTime - media.currentTime) < 1.5) return;
+            if (!slot.audio || Math.abs(slot.aOff + au.currentTime * (slot.speed || 1) - media.currentTime) < 1.5) return;
             slot.aRestart = true;
             slot.aOff = Math.floor(media.currentTime);
-            au.src = slot.aBase + "?start=" + slot.aOff;
+            const spd = (slot.speed && Math.abs(slot.speed - 1) > 0.01) ? "&speed=" + slot.speed : "";
+            au.src = slot.aBase + "?start=" + slot.aOff + spd;
             if (!media.paused) au.play().catch(() => {});
           });
           au.addEventListener("playing", () => { slot.aRestart = false; slot.follow(); });
@@ -184,7 +197,12 @@ window.backdrop = (() => {
       if (spec.live) media.crossOrigin = "anonymous";
       // A paused converted stream loads just long enough to show its frame, then lets the converter stop.
       slot.priming = !!(spec.live && still);
-      if (spec.src) media.src = spec.src;
+      slot.speed = slotSpeed(slot.url);
+      if (spec.src) {
+        media.src = (slot.vod && slot.speed !== 1)
+          ? spec.src + (spec.src.includes("?") ? "&" : "?") + "speed=" + slot.speed
+          : spec.src;
+      }
       media.addEventListener("loadeddata", () => {
         if (!slot.priming) return;
         slot.priming = false;
@@ -219,6 +237,7 @@ window.backdrop = (() => {
           updateSeek();
         }
         applySlotVolume(slot);
+        applySlotSpeed(slot, false);
       });
       media.addEventListener("durationchange", () => {
         if (!slot.live && Number.isFinite(media.duration) && media.duration > 0) {
@@ -230,7 +249,7 @@ window.backdrop = (() => {
       media.addEventListener("timeupdate", () => {
         if (!media.getAttribute("src") || slot.priming) return;  // unloaded (paused) or only showing a frame: keep the time
         if ((!slot.live || slot.vod) && !slot.seeking && !(slots[0] === slot && seeking)) {
-          slot.time = slot.offset + media.currentTime;
+          slot.time = slot.offset + media.currentTime * (slot.vod ? (slot.speed || 1) : 1);
           if (slots[0] === slot) time = slot.time;
           updateSeek();
         }
@@ -261,6 +280,7 @@ window.backdrop = (() => {
       media.tabIndex = -1;
       if (spec.kind === "page") {
         media.addEventListener("load", () => {
+          applySlotSpeed(slot, false);
           if (cfg.paused || slot.held) setTimeout(() => pauseSlot(slot), 1500);  // after the site starts its video
         });
       }
@@ -268,6 +288,7 @@ window.backdrop = (() => {
         media.addEventListener("load", () => {
           ytSend(slot, { event: "listening", id: "bd", channel: "widget" });
           applySlotVolume(slot);
+          applySlotSpeed(slot, false);
         });
       }
     }
@@ -475,7 +496,8 @@ window.backdrop = (() => {
       lastReportedLock = false;
       send("backdrop:peek_locked:0");
     }
-    root.classList.remove("bd-on", "bd-peek", "bd-stock-over", "bd-noglass", "bd-true-trans", "bd-break", "bd-side", "bd-resizing");
+    root.classList.remove("bd-on", "bd-peek", "bd-stock-over", "bd-noglass", "bd-true-trans", "bd-break", "bd-side", "bd-side-left", "bd-resizing", "bd-scaled");
+    root.style.removeProperty("--bd-card-scale");
   }
 
   // The card's or overview container's own background colour becomes the frosted plate, so text stays readable.
@@ -536,11 +558,92 @@ window.backdrop = (() => {
     }
   }
 
+  function updateCardScale() {
+    const active = !!(cfg && cfg.on && cfg.plate && cfg.auto_scale !== false && cfg.picture !== false
+      && !root.classList.contains("bd-break") && !root.classList.contains("bd-peek"));
+    if (!active) {
+      root.classList.remove("bd-scaled");
+      root.style.removeProperty("--bd-card-scale");
+      return;
+    }
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    let raw = 1;
+    if (root.classList.contains("bd-side")) {
+      const sideW = Math.max(18, Math.min(65, Math.round(typeof cfg.side_width === "number" ? cfg.side_width : 38)));
+      const panelPad = (root.classList.contains("bd-side-left") && cfg.panel && vw > 620) ? 290 : 0;
+      const availW = Math.max(320, vw * (1 - sideW / 100) - panelPad);
+      raw = Math.min(availW / 860, vh / 740);
+    } else {
+      const panelPad = (cfg.panel && vw > 620) ? 290 : 0;
+      const availW = Math.max(320, vw - panelPad);
+      const maxFitW = Math.max(1, (availW - 40) / 760);
+      raw = Math.min(availW / 1200, vh / 740, maxFitW);
+    }
+    const scale = Math.max(1, Math.min(1.45, raw));
+    if (scale > 1.005) {
+      root.style.setProperty("--bd-card-scale", scale.toFixed(3));
+      root.classList.add("bd-scaled");
+    } else {
+      root.classList.remove("bd-scaled");
+      root.style.removeProperty("--bd-card-scale");
+    }
+  }
+
+  function syncAdv() {
+    if (!panel) return;
+    const adv = panel.querySelector(".bd-adv");
+    const btn = panel.querySelector("[data-act=toggle-adv]");
+    const body = panel.querySelector(".bd-adv-body");
+    if (adv) adv.classList.toggle("bd-open", advOpen);
+    if (btn) btn.setAttribute("aria-expanded", advOpen ? "true" : "false");
+    if (body) body.hidden = !advOpen;
+  }
+
   // Each stream's own level (0–100, default 100) scales the main Volume.
   const slotLevel = (url) => {
     const v = cfg && cfg.volumes && cfg.volumes[url];
     return typeof v === "number" && v >= 0 && v <= 100 ? v : 100;
   };
+  const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+  const slotSpeed = (url) => {
+    const raw = cfg && cfg.speeds && cfg.speeds[url];
+    if (typeof raw !== "number" || !Number.isFinite(raw)) return 1;
+    const clamped = Math.max(0.5, Math.min(2, raw));
+    return SPEEDS.reduce((best, x) => (Math.abs(x - clamped) < Math.abs(best - clamped) ? x : best), 1);
+  };
+
+  function applySlotSpeed(slot, restartConv = false) {
+    if (!slot || !slot.media || !cfg) return;
+    const rate = slotSpeed(slot.url);
+    const changed = slot.speed !== rate;
+    slot.speed = rate;
+    if (slot.kind === "video") {
+      if (slot.live && slot.vod) {
+        if (restartConv && changed) restartAt(slot, slot.time || 0);
+        return;
+      }
+      if (slot.live) return;
+      slot.media.playbackRate = rate;
+      if (slot.audio) {
+        if (slot.aconv) {
+          if (restartConv && changed) {
+            slot.aRestart = true;
+            slot.aOff = Math.floor(slot.media.currentTime || slot.time || 0);
+            const spd = Math.abs(rate - 1) > 0.01 ? "&speed=" + rate : "";
+            slot.audio.src = slot.aBase + "?start=" + slot.aOff + spd;
+            if (!slot.media.paused) slot.audio.play().catch(() => {});
+          }
+        } else {
+          slot.audio.playbackRate = rate;
+        }
+      }
+    } else if (slot.kind === "youtube") {
+      ytSend(slot, { event: "command", func: "setPlaybackRate", args: [rate] });
+    } else if (slot.kind === "page" && slot.media.contentWindow) {
+      try { slot.media.contentWindow.postMessage({ bdBridge: "rate", r: rate }, "*"); } catch (_) {}
+    }
+  }
 
   function applySlotVolume(slot) {
     if (!slot || !slot.media || !cfg) return;
@@ -754,9 +857,10 @@ window.backdrop = (() => {
   });
   window.addEventListener("message", (e) => {
     const m = e.data;
-    if (!m || typeof m !== "object" || m.bdBridge !== "status") return;
+    if (!m || typeof m !== "object" || (m.bdBridge !== "status" && m.bdBridge !== "ended")) return;
     const s = slots.find((x) => x.kind === "page" && x.media && fromFrame(e.source, x.media.contentWindow));
     if (!s) return;
+    if (m.bdBridge === "ended") return endOf(s);
     const could = canSlotSeek(s);
     s.bridge = { at: Date.now(), live: !!m.live };
     const dur = Number(m.duration);
@@ -768,6 +872,11 @@ window.backdrop = (() => {
         e.source.postMessage({ bdBridge: "seek", t: s.start }, "*");
         t = s.start;
       }
+    }
+    if (!s.rateSynced) {
+      s.rateSynced = true;
+      const spd = slotSpeed(s.url);
+      if (Math.abs(spd - 1) > 0.01) e.source.postMessage({ bdBridge: "rate", r: spd }, "*");
     }
     if (Number.isFinite(t) && !s.seeking && !(slots[0] === s && seeking)) {
       s.time = Math.max(0, t);
@@ -792,6 +901,7 @@ window.backdrop = (() => {
     if (!slot.ytSynced && (msg.event === "onReady" || msg.event === "infoDelivery")) {
       slot.ytSynced = true;
       applySlotVolume(slot);
+      applySlotSpeed(slot, false);
     }
     const info = msg.info || {};
     // Live streams come only in H.264, which Anki's browser can't play; YouTube reports it here, not as onError.
@@ -845,6 +955,7 @@ window.backdrop = (() => {
     if (info.playerState === 1) {
       ytSend(slot, { event: "command", func: "unloadModule", args: ["captions"] });
       applySlotVolume(slot);
+      applySlotSpeed(slot, false);
     }
     if (info.playerState === 0 && !/[?&]list=/.test(slot.src) && !slot.endedSent) {  // ended (playlists go on themselves)
       slot.endedSent = true;
@@ -860,7 +971,9 @@ window.backdrop = (() => {
       if ((s.live && !s.vod) || s.isLiveStream || (s.kind === "page" && !canSlotSeek(s)) || s.held) continue;
       // A YouTube playlist reopens at its first video, so a later video's time isn't saved.
       if (s.kind === "youtube" && s.album && s.album.index !== s.firstIndex) continue;
-      if (s.kind === "video" && s.media && s.media.getAttribute("src") && !s.priming) s.time = s.offset + s.media.currentTime;
+      if (s.kind === "video" && s.media && s.media.getAttribute("src") && !s.priming) {
+        s.time = s.offset + s.media.currentTime * (s.vod ? (s.speed || 1) : 1);
+      }
       if (i === 0) time = s.time;
       if (s.time > 0) {
         if (i === 0 && slots.length === 1) send("backdrop:time:" + s.time);
@@ -927,7 +1040,11 @@ window.backdrop = (() => {
       const h = v0 && v0.videoWidth ? Math.min(v0.videoWidth, v0.videoHeight) : 0;  // short edge (vertical videos too)
       qBadge.textContent = [h ? `Playing ${h}p` : "", m ? m[0] : ""].filter(Boolean).join(" · ");
     }
-    if (hintEl) hintEl.textContent = note ? `Hold / 2× P to peek · ${note}` : "Hold / 2× P to peek";
+    if (hintEl) {
+      const pk = cfg && typeof cfg.peek_key === "string" ? cfg.peek_key : "P";
+      const peekHint = pk ? `Hold / 2× ${pk} to peek` : "";
+      hintEl.textContent = peekHint && note ? `${peekHint} · ${note}` : (peekHint || note);
+    }
   }
 
   // ---- Quick controls -------------------------------------------------------------------------
@@ -992,10 +1109,12 @@ window.backdrop = (() => {
         let curW = Math.max(18, Math.min(65, Math.round(typeof cfg?.side_width === "number" ? cfg.side_width : 38)));
         const move = (ev) => {
           const vw = Math.max(320, window.innerWidth || 1280);
-          curW = Math.max(18, Math.min(65, Math.round(((vw - ev.clientX) / vw) * 100)));
+          const onLeft = root.classList.contains("bd-side-left");
+          curW = Math.max(18, Math.min(65, Math.round(((onLeft ? ev.clientX : vw - ev.clientX) / vw) * 100)));
           if (cfg) cfg.side_width = curW;
           root.style.setProperty("--bd-side-w", curW + "vw");
           layoutSlots();
+          updateCardScale();
         };
         const up = () => {
           splitHandle.removeEventListener("pointermove", move);
@@ -1045,40 +1164,54 @@ window.backdrop = (() => {
               <button type="button" class="bd-primary-btn" data-act="browse">${svg("search")}<span>Browse Videos</span></button>
             </div>
           </div>
-          <div class="bd-card">
-            <div class="bd-card-head"><span class="bd-label">Display &amp; Sound</span></div>
-            <div class="bd-pills bd-mode-pills" role="group" aria-label="View layout">
-              <button type="button" class="bd-mode-pill" data-layout="backdrop" title="Blurred video behind your cards">Backdrop</button>
-              <button type="button" class="bd-mode-pill" data-layout="side" title="Split screen: cards on the left, interactive pane on the right (great for vertical/TikTok/apps)">Side by side</button>
-            </div>
-            <div class="bd-backdrop-only">
-              <label class="bd-slider"><span class="bd-slider-head"><span>Backdrop</span><span class="bd-val" data-val="strength"></span></span><input type="range" min="0" max="100" data-key="strength"></label>
-              <label class="bd-slider"><span class="bd-slider-head"><span>Study card</span><span class="bd-val" data-val="plate_opacity"></span></span><input type="range" min="0" max="100" data-key="plate_opacity"></label>
-              <label class="bd-check" title="Also fade card blur and border as you slide Study card down">
-                <input type="checkbox" data-key="true_transparency"><span>True transparency</span>
-              </label>
-            </div>
+          <div class="bd-card bd-vol-card">
             <label class="bd-slider"><span class="bd-slider-head"><span>Volume</span><span class="bd-val" data-val="volume"></span></span><input type="range" min="0" max="100" data-key="volume"></label>
           </div>
-          <div class="bd-card bd-quality" title="Highest quality to play. A video never plays above its own quality. Live streams (Twitch) use more battery at higher settings.">
-            <div class="bd-card-head"><span class="bd-label">Stream Quality</span><span class="bd-q-badge"></span></div>
-            <div class="bd-pills" role="group" aria-label="Stream quality">
-              <button type="button" class="bd-pill" data-quality="auto">Auto</button>
-              <button type="button" class="bd-pill" data-quality="360">360</button>
-              <button type="button" class="bd-pill" data-quality="480">480</button>
-              <button type="button" class="bd-pill" data-quality="720">720</button>
-              <button type="button" class="bd-pill" data-quality="1080">1080</button>
-              <button type="button" class="bd-pill" data-quality="1440">1440</button>
-              <button type="button" class="bd-pill" data-quality="2160" title="The video's own best quality (up to 4K). Never above what the video has">Max</button>
-            </div>
-            <div class="bd-sub-label" title="Lower uses less CPU and battery; the backdrop is blurred, so 24 or 30 usually looks the same.">Frame rate</div>
-            <div class="bd-pills" role="group" aria-label="Frame rate">
-              <button type="button" class="bd-pill" data-fps="auto" title="Picks 30–60 fps for you, based on your computer and how many videos are playing">Auto</button>
-              <button type="button" class="bd-pill" data-fps="15" title="Lowest that still looks like smooth motion. Saves the most CPU and battery; the blur hides the difference">15</button>
-              <button type="button" class="bd-pill" data-fps="24" title="Film rate. Most movies and many online videos are 24, so nothing is dropped">24</button>
-              <button type="button" class="bd-pill" data-fps="30" title="The usual rate for web videos and most live streams (Twitch, YouTube Live)">30</button>
-              <button type="button" class="bd-pill" data-fps="45" title="A middle step for 60 fps streams on slower computers">45</button>
-              <button type="button" class="bd-pill" data-fps="0" title="The stream's own frame rate, no limit (60 fps streams stay 60). Uses the most CPU">Source</button>
+          <div class="bd-card bd-adv">
+            <button type="button" class="bd-adv-toggle" data-act="toggle-adv" aria-expanded="false"><span>Advanced</span><span class="bd-adv-chev" aria-hidden="true">▸</span></button>
+            <div class="bd-adv-body" hidden>
+              <div class="bd-pills bd-mode-pills" role="group" aria-label="View layout">
+                <button type="button" class="bd-mode-pill" data-layout="backdrop" title="Blurred video behind your cards">Backdrop</button>
+                <button type="button" class="bd-mode-pill" data-layout="side" title="Split screen: cards beside an interactive video pane (great for vertical/TikTok/apps)">Side by side</button>
+              </div>
+              <div class="bd-side-only" hidden>
+                <div class="bd-pills bd-side-pos-pills" role="group" aria-label="Split side">
+                  <button type="button" class="bd-mode-pill" data-side-pos="left" title="Show video pane on the left, cards on the right">Video left</button>
+                  <button type="button" class="bd-mode-pill" data-side-pos="right" title="Show video pane on the right, cards on the left">Video right</button>
+                </div>
+              </div>
+              <div class="bd-backdrop-only">
+                <label class="bd-slider"><span class="bd-slider-head"><span>Backdrop</span><span class="bd-val" data-val="strength"></span></span><input type="range" min="0" max="100" data-key="strength"></label>
+                <label class="bd-slider"><span class="bd-slider-head"><span>Study card</span><span class="bd-val" data-val="plate_opacity"></span></span><input type="range" min="0" max="100" data-key="plate_opacity"></label>
+                <label class="bd-check" title="Also fade card blur and border as you slide Study card down">
+                  <input type="checkbox" data-key="true_transparency"><span>True transparency</span>
+                </label>
+              </div>
+              <label class="bd-check" title="Proportionally scale review cards up as the window gets larger (stays at 100% on smaller windows)">
+                <input type="checkbox" data-key="auto_scale"><span>Auto-scale card with window</span>
+              </label>
+              <div class="bd-adv-sep"></div>
+              <div class="bd-quality" title="Highest quality to play. A video never plays above its own quality. Live streams (Twitch) use more battery at higher settings.">
+                <div class="bd-card-head"><span class="bd-label">Stream Quality</span><span class="bd-q-badge"></span></div>
+                <div class="bd-pills" role="group" aria-label="Stream quality">
+                  <button type="button" class="bd-pill" data-quality="auto">Auto</button>
+                  <button type="button" class="bd-pill" data-quality="360">360</button>
+                  <button type="button" class="bd-pill" data-quality="480">480</button>
+                  <button type="button" class="bd-pill" data-quality="720">720</button>
+                  <button type="button" class="bd-pill" data-quality="1080">1080</button>
+                  <button type="button" class="bd-pill" data-quality="1440">1440</button>
+                  <button type="button" class="bd-pill" data-quality="2160" title="The video's own best quality (up to 4K). Never above what the video has">Max</button>
+                </div>
+                <div class="bd-sub-label" title="Lower uses less CPU and battery; the backdrop is blurred, so 24 or 30 usually looks the same.">Frame rate</div>
+                <div class="bd-pills" role="group" aria-label="Frame rate">
+                  <button type="button" class="bd-pill" data-fps="auto" title="Picks 30–60 fps for you, based on your computer and how many videos are playing">Auto</button>
+                  <button type="button" class="bd-pill" data-fps="15" title="Lowest that still looks like smooth motion. Saves the most CPU and battery; the blur hides the difference">15</button>
+                  <button type="button" class="bd-pill" data-fps="24" title="Film rate. Most movies and many online videos are 24, so nothing is dropped">24</button>
+                  <button type="button" class="bd-pill" data-fps="30" title="The usual rate for web videos and most live streams (Twitch, YouTube Live)">30</button>
+                  <button type="button" class="bd-pill" data-fps="45" title="A middle step for 60 fps streams on slower computers">45</button>
+                  <button type="button" class="bd-pill" data-fps="0" title="The stream's own frame rate, no limit (60 fps streams stay 60). Uses the most CPU">Source</button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -1104,9 +1237,14 @@ window.backdrop = (() => {
     // Buttons never take keyboard focus, so Space and the answer keys keep working on the card.
     panel.addEventListener("mousedown", (e) => { if (!e.target.closest("input[type=text], input[type=range]")) e.preventDefault(); });
     panel.addEventListener("click", (e) => {
-      const el = e.target.closest("[data-act], [data-url], [data-quality], [data-fps], [data-layout]");
+      const el = e.target.closest("[data-act], [data-url], [data-quality], [data-fps], [data-layout], [data-side-pos]");
       if (!el) return;
       const act = el.dataset.act;
+      if (act === "toggle-adv") {
+        advOpen = !advOpen;
+        syncAdv();
+        return;
+      }
       if (act === "switch-tab") {
         activeTab = el.dataset.tab === "library" ? "library" : "controls";
         update(true);
@@ -1140,6 +1278,18 @@ window.backdrop = (() => {
         const s = slots.find((x) => x.url === u);
         const delta = parseFloat(el.dataset.delta || "0");
         if (s && Number.isFinite(delta)) seekSlotTo(s, (s.time || 0) + delta);
+        return;
+      }
+      if (act === "speed-slot") {
+        const u = el.dataset.slotUrl;
+        const s = slots.find((x) => x.url === u);
+        const spd = parseFloat(el.dataset.speed || "1");
+        if (s && Number.isFinite(spd)) {
+          cfg.speeds = Object.assign({}, cfg.speeds || {}, { [s.url]: spd });
+          applySlotSpeed(s, true);
+          set({ speeds: { [s.url]: slotSpeed(s.url) } });
+          update(true);
+        }
         return;
       }
       if (act === "mute-slot") {
@@ -1305,10 +1455,21 @@ window.backdrop = (() => {
           kept.forEach((u) => selectedUrls.add(u));
         }
         root.classList.toggle("bd-side", !!(side && cfg.on && slots.length));
+        root.classList.toggle("bd-side-left", !!(side && cfg.side_position === "left" && cfg.on && slots.length));
         readPlate();
         layoutSlots();
+        updateCardScale();
         update();
         return set({ side_by_side: side });
+      }
+      if (el.dataset.sidePos) {
+        const pos = el.dataset.sidePos === "left" ? "left" : "right";
+        cfg.side_position = pos;
+        root.classList.toggle("bd-side-left", !!(cfg.side_by_side && pos === "left" && cfg.on && slots.length));
+        layoutSlots();
+        updateCardScale();
+        update();
+        return set({ side_position: pos });
       }
       if (el.dataset.fps) {
         cfg.fps = el.dataset.fps;
@@ -1324,7 +1485,10 @@ window.backdrop = (() => {
       }
       if (act === "toggle") {
         cfg.panel = !cfg.panel;
+        if (!cfg.panel) advOpen = false;
         root.classList.toggle("bd-panel-open", cfg.panel);
+        syncAdv();
+        updateCardScale();
         set({ panel: cfg.panel });
         if (cfg.panel) {
           send("backdrop:clip");
@@ -1343,6 +1507,7 @@ window.backdrop = (() => {
       if (act === "picture") {
         cfg.picture = cfg.picture === false;
         root.classList.toggle("bd-nopic", !cfg.picture);
+        updateCardScale();
         set({ picture: cfg.picture });
         update();
       }
@@ -1397,6 +1562,15 @@ window.backdrop = (() => {
         style(cfg.strength);
         set({ true_transparency: cfg.true_transparency });
         tt.blur();
+      });
+    }
+    const as = panel.querySelector("input[data-key=auto_scale]");
+    if (as) {
+      as.addEventListener("change", () => {
+        cfg.auto_scale = as.checked;
+        updateCardScale();
+        set({ auto_scale: cfg.auto_scale });
+        as.blur();
       });
     }
     const form = panel.querySelector(".bd-link");
@@ -1609,8 +1783,11 @@ window.backdrop = (() => {
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) return;
     for (const s of slots) {  // back on screen: the picture catches up with the sound
-      if (s.audio && s.media && !s.audio.paused && Math.abs((s.aOff || 0) + s.audio.currentTime - s.media.currentTime) > 0.3) {
-        s.media.currentTime = (s.aOff || 0) + s.audio.currentTime;
+      if (!s.audio || !s.media || s.audio.paused) continue;
+      const at = (s.aOff || 0) + s.audio.currentTime * (s.aconv ? (s.speed || 1) : 1);
+      if (Math.abs(at - s.media.currentTime) > 0.3) {
+        if (s.aconv) s.aSync = true;
+        s.media.currentTime = at;
         s.media.play().catch(() => {});
       }
     }
@@ -1971,15 +2148,22 @@ window.backdrop = (() => {
     }
     const tt = panel.querySelector("input[data-key=true_transparency]");
     if (tt) tt.checked = !!cfg.true_transparency;
+    const as = panel.querySelector("input[data-key=auto_scale]");
+    if (as) as.checked = cfg.auto_scale !== false;
+    syncAdv();
     updateSeek();
     const isSide = !!(cfg && cfg.side_by_side);
+    const sidePos = cfg && cfg.side_position === "left" ? "left" : "right";
     for (const el of panel.querySelectorAll(".bd-backdrop-only")) el.hidden = isSide;
+    for (const el of panel.querySelectorAll(".bd-side-only")) el.hidden = !isSide;
     const q = cfg.quality || "auto";
     const f = cfg.fps || "auto";
     for (const pill of panel.querySelectorAll(".bd-pill, .bd-mode-pill")) {
       const active = pill.dataset.layout
         ? pill.dataset.layout === (isSide ? "side" : "backdrop")
-        : (pill.dataset.fps ? pill.dataset.fps === f : pill.dataset.quality === q);
+        : (pill.dataset.sidePos
+          ? pill.dataset.sidePos === sidePos
+          : (pill.dataset.fps ? pill.dataset.fps === f : pill.dataset.quality === q));
       pill.classList.toggle("bd-active", active);
       pill.setAttribute("aria-pressed", active ? "true" : "false");
     }
@@ -2123,6 +2307,25 @@ window.backdrop = (() => {
             }
             seekCtrl.appendChild(fwdBtn);
             seekBar.append(seekHead, seekCtrl);
+            const speedRow = document.createElement("div");
+            speedRow.className = "bd-speed-row";
+            const speedLbl = document.createElement("span");
+            speedLbl.className = "bd-speed-lbl";
+            speedLbl.textContent = "Speed";
+            speedRow.appendChild(speedLbl);
+            const curSpd = slotSpeed(s.url);
+            for (const sp of SPEEDS) {
+              const sb = document.createElement("button");
+              sb.type = "button";
+              sb.className = "bd-speed-pill" + (Math.abs(curSpd - sp) < 0.01 ? " bd-active" : "");
+              sb.dataset.act = "speed-slot";
+              sb.dataset.slotUrl = s.url;
+              sb.dataset.speed = String(sp);
+              sb.textContent = sp + "×";
+              sb.setAttribute("aria-pressed", Math.abs(curSpd - sp) < 0.01 ? "true" : "false");
+              speedRow.appendChild(sb);
+            }
+            seekBar.appendChild(speedRow);
             if (s.album) {
               const pick = document.createElement("div");
               pick.className = "bd-album";
@@ -2368,7 +2571,10 @@ window.backdrop = (() => {
     const still = cfg.paused || s.held;
     s.media.autoplay = !still;
     s.priming = still;  // paused: show the new frame, then stop the converter
-    s.media.src = s.baseSrc + (s.offset ? "?start=" + s.offset : "");
+    const q = [];
+    if (s.offset) q.push("start=" + s.offset);
+    if (s.speed && Math.abs(s.speed - 1) > 0.01) q.push("speed=" + s.speed);
+    s.media.src = s.baseSrc + (q.length ? "?" + q.join("&") : "");
     if (!still) s.media.play().catch(() => {});
     releaseFrame(s);
   }
@@ -2440,6 +2646,7 @@ window.backdrop = (() => {
     const active = allowed && (peekHeld || peekLocked);
     root.classList.toggle("bd-peek", active);
     layoutSlots();
+    updateCardScale();
     const lockedNow = peekLocked && active;
     if (lockedNow !== lastReportedLock) {
       lastReportedLock = lockedNow;
@@ -2514,10 +2721,17 @@ window.backdrop = (() => {
     }
   }
 
-  // Hold P (or double-tap P to toggle) to clear the card and see the video; ignored while typing.
+  // Hold the configured peek key (or double-tap to toggle) to clear the card and see the video; ignored while typing.
   const isEditable = (el) => el && el.closest && el.closest("input, textarea, select, [contenteditable]");
   const typing = (e) => isEditable(e.target) || isEditable(document.activeElement);
-  const isP = (e) => e.code === "KeyP" || e.key === "p" || e.key === "P";
+  const isPeekKey = (e) => {
+    const k = cfg && typeof cfg.peek_key === "string" ? cfg.peek_key : "P";
+    if (!k) return false;
+    if (k === "`") return e.code === "Backquote" || e.key === "`";
+    if (/^[A-Z]$/.test(k)) return e.code === "Key" + k || (e.key || "").toUpperCase() === k;
+    if (/^[0-9]$/.test(k)) return e.code === "Digit" + k || e.key === k;
+    return (e.key || "").toUpperCase() === k.toUpperCase() || e.code === k;
+  };
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && peekLocked && !typing(e)) {
       e.preventDefault();
@@ -2525,10 +2739,10 @@ window.backdrop = (() => {
       peek(false);
       return;
     }
-    if (!isP(e) || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || typing(e)) return;
+    if (!isPeekKey(e) || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || typing(e)) return;
     if (!e.repeat) peekKey(true);
   }, true);
-  document.addEventListener("keyup", (e) => { if (isP(e)) peekKey(false); }, true);
+  document.addEventListener("keyup", (e) => { if (isPeekKey(e)) peekKey(false); }, true);
   document.addEventListener("pointerdown", (e) => {
     if (!cfg || !cfg.panel || !panel || panel.contains(e.target)) return;
     closePanel();
@@ -2546,16 +2760,19 @@ window.backdrop = (() => {
   setTimeout(reportFocus, 0);
   document.addEventListener("focusout", () => setTimeout(reportFocus, 0), true);
   window.addEventListener("pagehide", stop);
-  window.addEventListener("resize", layoutSlots);
+  window.addEventListener("resize", () => { layoutSlots(); updateCardScale(); });
   window.addEventListener("focus", () => { if (cfg && cfg.panel) send("backdrop:clip"); });
 
   function closePanel() {
     if (!cfg) return;
     cfg.panel = false;
+    advOpen = false;
     savingItem = null;
     addingFolder = false;
     confirmDeleteFolder = null;
     root.classList.remove("bd-panel-open");
+    syncAdv();
+    updateCardScale();
   }
 
   // During a break with 2+ streams: click a stream to fill the screen with it (the others pause and go quiet),
@@ -2603,12 +2820,18 @@ window.backdrop = (() => {
   // Websites' own title, buttons and pause screens: hidden in the break grid (2+ streams) or once the mouse rests
   // in Break mode, and restored on mouse/key activity or when leaving Break (via the bridge in __init__.py).
   const chromeShown = new Map();
+  const bridgePeekSent = new Map();
   function syncChrome() {
     const inBreak = root.classList.contains("bd-break");
     const grid = inBreak && slots.length > 1;
     const idle = inBreak && root.classList.contains("bd-idle");
+    const pk = cfg && typeof cfg.peek_key === "string" ? cfg.peek_key : "P";
     for (const s of slots) {
       if ((s.kind !== "page" && s.kind !== "youtube") || !s.media || !s.media.contentWindow) continue;
+      if (bridgePeekSent.get(s.media) !== pk) {
+        bridgePeekSent.set(s.media, pk);
+        try { s.media.contentWindow.postMessage({ bdBridge: "config", peekKey: pk }, "*"); } catch (_) {}
+      }
       const show = !((grid && zoomed !== s.url) || idle);
       if (show && (!chromeShown.has(s.media) || chromeShown.get(s.media) === true)) continue;  // already showing
       chromeShown.set(s.media, show);
@@ -2746,6 +2969,7 @@ window.backdrop = (() => {
     if (!active) { clearTimeout(idleTimer); root.classList.remove("bd-idle"); }
     breakTiles(active);
     layoutSlots();
+    updateCardScale();
     if (!breakPill) return;
     const txt = breakPill.querySelector(".bd-break-text");
     if (!active) {

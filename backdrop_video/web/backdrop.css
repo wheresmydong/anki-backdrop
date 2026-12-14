@@ -133,6 +133,42 @@
   transition: opacity 0.3s, border-color 0.25s, box-shadow 0.25s;
 }
 
+:root.bd-on.bd-plate.bd-scaled:not(.bd-nopic):not(.bd-break):not(.bd-peek) #qa {
+  zoom: var(--bd-card-scale, 1);
+}
+
+/* AnKing's W-key Wikipedia popup lives inside #qa with position:absolute; pin it to the study viewport corner
+   so #qa's position:relative never clips it off short cards, hides it below long cards, or overlaps the side video pane. */
+:root.bd-on.bd-plate:not(.bd-nopic):not(.bd-break):not(.bd-peek) #popup-container {
+  position: fixed !important;
+  bottom: 30px !important;
+  right: 10px !important;
+  z-index: 2147482990 !important;
+  max-width: calc(100vw - 20px) !important;
+  max-height: calc(100vh - 60px) !important;
+}
+:root.bd-on.bd-plate.bd-scaled:not(.bd-nopic):not(.bd-break):not(.bd-peek) #popup-container {
+  zoom: calc(1 / var(--bd-card-scale, 1));
+}
+:root.bd-on.bd-plate.bd-side:not(.bd-nopic):not(.bd-break):not(.bd-peek) #popup-container {
+  right: calc(var(--bd-side-w, 38vw) + 10px) !important;
+  max-width: calc(100vw - var(--bd-side-w, 38vw) - 20px) !important;
+}
+:root.bd-on.bd-plate.bd-side.bd-side-left:not(.bd-nopic):not(.bd-break):not(.bd-peek) #popup-container {
+  right: 10px !important;
+  max-width: calc(100vw - var(--bd-side-w, 38vw) - 20px) !important;
+}
+@media (min-width: 621px) {
+  :root.bd-on.bd-plate.bd-panel-open:not(.bd-nopic):not(.bd-side):not(.bd-break):not(.bd-peek) #popup-container,
+  :root.bd-on.bd-plate.bd-panel-open.bd-side.bd-side-left:not(.bd-nopic):not(.bd-break):not(.bd-peek) #popup-container {
+    right: 290px !important;
+    max-width: calc(100vw - 300px) !important;
+  }
+  :root.bd-on.bd-plate.bd-panel-open.bd-side.bd-side-left:not(.bd-nopic):not(.bd-break):not(.bd-peek) #popup-container {
+    max-width: calc(100vw - var(--bd-side-w, 38vw) - 300px) !important;
+  }
+}
+
 :root.bd-on.bd-plate:not(.bd-nopic):not(.bd-side) #qa::before {
   content: "";
   position: absolute;
@@ -1244,6 +1280,18 @@
   box-sizing: border-box !important;
   overflow-x: hidden;
 }
+:root.bd-on.bd-side.bd-side-left:not(.bd-nopic):not(.bd-break):not(.bd-peek) body {
+  margin-left: var(--bd-side-w, 38vw) !important;
+  margin-right: 0 !important;
+}
+:root.bd-on.bd-side.bd-side-left.bd-panel-open:not(.bd-nopic):not(.bd-break):not(.bd-peek) body {
+  padding-right: 290px !important;
+}
+@media (max-width: 620px) {
+  :root.bd-on.bd-side.bd-side-left.bd-panel-open:not(.bd-nopic):not(.bd-break):not(.bd-peek) body {
+    padding-right: 0 !important;
+  }
+}
 :root.bd-on.bd-side:not(.bd-nopic):not(.bd-break):not(.bd-peek) #bd-layer {
   left: auto;
   right: 0;
@@ -1253,6 +1301,12 @@
   background: #000;
   box-sizing: border-box;
   border-left: 1px solid rgba(128, 128, 128, 0.28);
+}
+:root.bd-on.bd-side.bd-side-left:not(.bd-nopic):not(.bd-break):not(.bd-peek) #bd-layer {
+  left: 0;
+  right: auto;
+  border-left: 0;
+  border-right: 1px solid rgba(128, 128, 128, 0.28);
 }
 :root.bd-on.bd-side:not(.bd-nopic):not(.bd-break):not(.bd-peek) #bd-layer .bd-slot > * {
   opacity: 1 !important;
@@ -1290,6 +1344,11 @@
 :root.bd-on.bd-side:not(.bd-nopic):not(.bd-break):not(.bd-peek) #bd-split-handle {
   display: block;
 }
+:root.bd-on.bd-side.bd-side-left:not(.bd-nopic):not(.bd-break):not(.bd-peek) #bd-split-handle {
+  right: auto;
+  left: var(--bd-side-w, 38vw);
+  transform: translateX(-3px);
+}
 #bd-split-handle:hover,
 :root.bd-resizing #bd-split-handle {
   background: rgba(59, 130, 246, 0.65);
@@ -1300,8 +1359,88 @@
 #bd-panel .bd-mode-pills {
   margin-bottom: 9px;
 }
-#bd-panel .bd-backdrop-only[hidden] {
+#bd-panel .bd-backdrop-only[hidden],
+#bd-panel .bd-side-only[hidden] {
   display: none;
+}
+#bd-panel .bd-side-pos-pills {
+  margin-top: -3px;
+  margin-bottom: 9px;
+}
+#bd-panel .bd-speed-row {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  margin-top: 4px;
+}
+#bd-panel .bd-speed-lbl {
+  font-size: 10.5px;
+  color: var(--bd-dim);
+  margin-right: 2px;
+  flex: none;
+}
+#bd-panel .bd-speed-pill {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 2px 1px;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  color: var(--bd-dim);
+  background: var(--bd-bg);
+  border: 1px solid var(--bd-line);
+  border-radius: 5px;
+}
+#bd-panel .bd-speed-pill:hover {
+  background: var(--bd-hover);
+  color: var(--bd-fg);
+}
+#bd-panel .bd-speed-pill.bd-active {
+  color: var(--bd-accent);
+  background: var(--bd-accent-soft);
+  border-color: var(--bd-accent);
+  font-weight: 600;
+}
+#bd-panel .bd-vol-card .bd-slider {
+  margin-bottom: 0;
+}
+#bd-panel .bd-adv-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 0;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--bd-dim);
+}
+#bd-panel .bd-adv-toggle:hover {
+  color: var(--bd-fg);
+}
+#bd-panel .bd-adv-chev {
+  font-size: 11px;
+  line-height: 1;
+  transition: transform 0.15s;
+}
+#bd-panel .bd-adv.bd-open .bd-adv-chev {
+  transform: rotate(90deg);
+}
+#bd-panel .bd-adv-body {
+  margin-top: 9px;
+  padding-top: 9px;
+  border-top: 1px solid var(--bd-surface-line);
+}
+#bd-panel .bd-adv-body[hidden] {
+  display: none;
+}
+#bd-panel .bd-adv-sep {
+  margin: 9px 0;
+  border-top: 1px solid var(--bd-surface-line);
+}
+#bd-panel .bd-quality .bd-card-head {
+  margin-bottom: 6px;
 }
 
 /* Up next (under Now Playing): one quiet line; shuffle only for playlists. */

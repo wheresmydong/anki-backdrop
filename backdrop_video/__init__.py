@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 from urllib.parse import parse_qs, quote_plus, urlparse
 
@@ -39,11 +40,52 @@ OTHER_ADDONS = [
 ]
 DONATE_URL = "https://ko-fi.com/wheresmydong"  # Support link shown in Settings
 DEFAULTS = {"url": "", "urls": [], "muted": [], "on": False, "strength": 30, "plate_opacity": 70,
-            "true_transparency": False, "side_by_side": False, "side_width": 38, "volume": 50, "time": 0, "paused": False, "picture": True,
-            "panel": False, "quality": "auto", "multi_fps": "auto", "suppress_ytdlp_prompt": False,
-            "title": "", "recent": [], "folders": [], "album_pos": {}, "held": [], "volumes": {}, "quick_links": [], "break_minutes": 0, "stay_signed_in": False,
+            "true_transparency": False, "auto_scale": True, "side_by_side": False, "side_position": "right",
+            "side_width": 38, "peek_key": "P", "dialog_shortcut": "Ctrl+Shift+B", "volume": 50, "time": 0,
+            "paused": False, "picture": True, "panel": False, "quality": "auto", "multi_fps": "auto",
+            "suppress_ytdlp_prompt": False, "title": "", "recent": [], "folders": [], "album_pos": {},
+            "held": [], "volumes": {}, "speeds": {}, "quick_links": [], "break_minutes": 0, "stay_signed_in": False,
             "convert_links": [],  # YouTube links that play only on YouTube: next time they go straight to the converter
             "end_mode": "upnext", "queue": [], "shuffle": {}}
+VALID_SPEEDS = (0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
+_PEEK_PUNCT = frozenset("`-=[]\\;',./")
+PEEK_KEY_CHOICES = [("P (default)", "P"), ("` (Backtick)", "`"), ("O", "O"), ("K", "K"), ("L", "L"),
+                    ("F8", "F8"), ("F9", "F9"), ("Off", "")]
+
+
+def _norm_speed(v) -> float:
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+        clamped = max(0.5, min(2.0, float(v)))
+        return min(VALID_SPEEDS, key=lambda x: abs(x - clamped))
+    return 1.0
+
+
+def _norm_peek_key(v) -> str:
+    if not isinstance(v, str):
+        return "P"
+    s = v.strip()
+    if s == "":
+        return ""
+    if len(s) == 1:
+        u = s.upper()
+        if ("A" <= u <= "Z") or ("0" <= u <= "9") or (s in _PEEK_PUNCT):
+            return u
+    if re.fullmatch(r"F([1-9]|1[0-2])", s, re.I):
+        return s.upper()
+    return "P"
+
+
+def _norm_shortcut(v) -> str:
+    if not isinstance(v, str):
+        return "Ctrl+Shift+B"
+    s = v.strip()
+    if s == "":
+        return ""
+    return s if len(s) <= 40 else "Ctrl+Shift+B"
+
+
+def _norm_side_pos(v) -> str:
+    return "left" if v == "left" else "right"
 # When a video ends: YouTube's own next video, the next of your queued and saved links, or the same video again.
 # "upnext" (the default) plays the creator's own end-screen video first: YouTube's autoplay follows your whole watch
 # history (a calming video can lead to a lecture), the creator's picks keep the mood. "youtube" is autoplay only.
@@ -163,6 +205,101 @@ def save(**changes) -> None:
 
 
 _signin_profile = None
+_otr_profile = None
+_det_lock = threading.Lock()
+_detected_media = {}  # norm(page_url) -> {"url": media_url, "referer": page_url, "at": monotonic()}
+
+AD_DOMAINS = frozenset({
+    "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com",
+    "popads.net", "popcash.net", "propellerads.com", "exoclick.com", "juicyads.com", "adsterra.com",
+    "highperformanceformat.com", "hilltopads.net", "clickadu.com", "monetag.com", "trafficjunky.com",
+    "trafficstars.com", "outbrain.com", "taboola.com", "mgid.com", "revcontent.com", "adnxs.com",
+    "criteo.com", "rubiconproject.com", "pubmatic.com", "openx.net", "casalemedia.com",
+    "amazon-adsystem.com", "moatads.com", "scorecardresearch.com", "quantserve.com", "hotjar.com",
+    "pushwoosh.com", "onesignal.com", "tsyndicate.com", "acscdn.com", "a-ads.com", "ad-maven.com",
+    "admaven.com", "onclickalgo.com", "onclickmax.com", "onclkds.com", "pemsrv.com", "realsrv.com",
+    "magsrv.com", "dtscout.com", "histats.com", "mc.yandex.ru", "adroll.com", "serving-sys.com",
+    "2mdn.net", "zedo.com", "bidswitch.net", "sharethrough.com", "lijit.com", "tapad.com",
+    "yieldmo.com", "smartadserver.com", "adform.net", "mediavine.com", "adthrive.com", "ezoic.net",
+    "infolinks.com", "chitika.com", "buysellads.com", "carbonads.net",
+})
+ALLOWED_AUTH_POPUP_HOSTS = frozenset({
+    "accounts.google.com", "login.live.com", "appleid.apple.com", "passport.bilibili.com",
+    "passport.twitch.tv", "id.twitch.tv", "github.com", "apple.com",
+})
+_TWO_PART_TLDS = frozenset({"co.uk", "org.uk", "ac.uk", "com.cn", "net.cn", "org.cn", "co.jp", "com.au", "com.br", "co.kr"})
+_MEDIA_URL_RE = re.compile(r"\.(m3u8|mpd|mp4|webm|flv)(?:$|[?#&])", re.I)
+_MEDIA_SKIP_RE = re.compile(r"(\.(ts|m4s|aac|vtt|jpg|jpeg|png|webp|gif)(?:$|\?)|preview|thumb|sprite|storyboard|adserver|vast|vpaid)", re.I)
+
+
+def _is_ad_host(host: str) -> bool:
+    h = (host or "").strip(".").lower()
+    if not h:
+        return False
+    parts = h.split(".")
+    for i in range(len(parts) - 1):
+        if ".".join(parts[i:]) in AD_DOMAINS:
+            return True
+    return False
+
+
+def _base_domain(url_or_host: str) -> str:
+    s = (url_or_host or "").strip()
+    if not s:
+        return ""
+    host = (urlparse(s if "://" in s else "https://" + s).hostname or "").lower().strip(".")
+    if not host:
+        return ""
+    parts = host.split(".")
+    if len(parts) <= 2:
+        return host
+    if ".".join(parts[-2:]) in _TWO_PART_TLDS and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+def _should_allow_popup(current_url: str, target_url: str, user_initiated: bool) -> bool:
+    """Allow user-clicked same-site links or known login pop-ups; block surprise or cross-site ad pop-ups."""
+    t = (target_url or "").strip()
+    if not t.lower().startswith(("http://", "https://")):
+        return False
+    thost = (urlparse(t).hostname or "").lower()
+    if not thost or _is_ad_host(thost) or not user_initiated:
+        return False
+    if thost in ALLOWED_AUTH_POPUP_HOSTS:
+        return True
+    cur_base = _base_domain(current_url)
+    tgt_base = _base_domain(thost)
+    if cur_base in ("google.com", "duckduckgo.com", "bing.com"):
+        return True
+    return bool(cur_base and cur_base == tgt_base)
+
+
+def _looks_like_media_url(url: str) -> bool:
+    s = (url or "").strip()
+    if not s.lower().startswith(("http://", "https://")) or len(s) > 2000:
+        return False
+    host = (urlparse(s).hostname or "").lower()
+    if _is_ad_host(host) or _MEDIA_SKIP_RE.search(s):
+        return False
+    return bool(_MEDIA_URL_RE.search(s))
+
+
+def _record_detected_media(page_url: str, media_url: str) -> None:
+    if not page_url or not media_url:
+        return
+    key = _norm_url(page_url)
+    if not key.startswith(("http://", "https://")):
+        return
+    is_manifest = bool(LIVE_MEDIA.search(urlparse(media_url).path))
+    with _det_lock:
+        cur = _detected_media.get(key)
+        if cur and not is_manifest and LIVE_MEDIA.search(urlparse(cur["url"]).path):
+            return  # keep manifest over plain fragment/file
+        _detected_media[key] = {"url": media_url, "referer": page_url, "at": time.monotonic()}
+        if len(_detected_media) > 50:
+            oldest = min(_detected_media, key=lambda k: _detected_media[k]["at"])
+            _detected_media.pop(oldest, None)
 
 
 def _signin_dir() -> str:
@@ -171,14 +308,91 @@ def _signin_dir() -> str:
     return os.path.join(mw.pm.base, "backdrop_browser")
 
 
+def _protect_signin_files(path: str) -> None:
+    if os.name == "nt":
+        return
+    try:
+        os.chmod(path, 0o700)
+        cookies = os.path.join(path, "Cookies")
+        if os.path.exists(cookies):
+            os.chmod(cookies, 0o600)
+    except OSError:
+        pass
+
+
+def _harden_profile(prof) -> None:
+    """Attach ad/pop-under blocking, automatic download prevention, and media sniffing to a Browse profile."""
+    if prof is None or getattr(prof, "_bd_hardened", False):
+        return
+    prof._bd_hardened = True
+    try:
+        from PyQt6.QtWebEngineCore import QWebEngineSettings, QWebEngineUrlRequestInterceptor
+
+        class _SafetyInterceptor(QWebEngineUrlRequestInterceptor):
+            def interceptRequest(self, info):
+                try:
+                    qurl = info.requestUrl()
+                    scheme = qurl.scheme().lower()
+                    if scheme not in ("http", "https", "data", "blob", "about", "ws", "wss"):
+                        info.block(True)
+                        return
+                    host = (qurl.host() or "").lower()
+                    if scheme in ("http", "https") and _is_ad_host(host):
+                        info.block(True)
+                        return
+                    url_s = qurl.toString()
+                    first = info.firstPartyUrl().toString()
+                    if scheme in ("http", "https") and first.startswith(("http://", "https://")) and _looks_like_media_url(url_s):
+                        _record_detected_media(first, url_s)
+                except Exception:
+                    pass
+
+        interceptor = _SafetyInterceptor(prof)
+        prof._bd_interceptor = interceptor
+        prof.setUrlRequestInterceptor(interceptor)
+
+        def on_download(item):
+            try:
+                fname = item.downloadFileName() or "file"
+            except Exception:
+                fname = "file"
+            try:
+                item.cancel()
+            except Exception:
+                pass
+            if _browse is not None and hasattr(_browse, "_show_blocked"):
+                try:
+                    _browse._show_blocked(f"Blocked automatic download: {fname}")
+                except Exception:
+                    pass
+
+        prof.downloadRequested.connect(on_download)
+        s = prof.settings()
+        WA = QWebEngineSettings.WebAttribute
+        for name in ("AllowRunningInsecureContent", "LocalContentCanAccessRemoteUrls", "LocalContentCanAccessFileUrls", "PluginsEnabled"):
+            attr = getattr(WA, name, None)
+            if attr is not None:
+                s.setAttribute(attr, False)
+    except Exception:
+        pass
+
+
 def _browse_profile():
-    """With "Stay signed in" on: one browser profile for the Browse window whose logins are kept on this computer."""
-    global _signin_profile
-    if not conf().get("stay_signed_in"):
-        return None
-    if _signin_profile is None:
+    """Always use an isolated, hardened profile for Browse (off-the-record by default, or saved locally when Stay signed in is on)."""
+    global _signin_profile, _otr_profile
+    try:
         from PyQt6.QtWebEngineCore import QWebEngineProfile
-        path = _signin_dir()
+    except Exception:
+        return None
+    if not conf().get("stay_signed_in"):
+        if _otr_profile is None:
+            _otr_profile = QWebEngineProfile(mw)
+        _harden_profile(_otr_profile)
+        return _otr_profile
+    path = _signin_dir()
+    if _signin_profile is not None and not _signin_profile.persistentStoragePath().startswith(path):
+        _signin_profile = None
+    if _signin_profile is None:
         os.makedirs(path, exist_ok=True)
         prof = QWebEngineProfile("backdrop-browse", mw)
         prof.setPersistentStoragePath(path)
@@ -186,6 +400,8 @@ def _browse_profile():
         # Keep the site's login cookie even when the site meant it for one visit only.
         prof.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies)
         _signin_profile = prof
+    _protect_signin_files(path)
+    _harden_profile(_signin_profile)
     return _signin_profile
 
 
@@ -618,6 +834,7 @@ def _up_next_info(c: dict, url: str):
     """What plays after the first video, for the "Up next" line: {"title", "queued", "shuffle", "repeat"} or None."""
     q = _queue(c)
     lst = live.yt_list(url)
+    alb = live.album(url)
     info = {"queued": len(q), "shuffle": lst["shuffle"] if lst and lst["count"] > 1 else None, "title": "", "repeat": False}
     mode = _end_mode(c)
     if q:
@@ -626,8 +843,21 @@ def _up_next_info(c: dict, url: str):
         info["repeat"] = True
     elif lst and lst["count"] > 1 and not lst["at_end"]:
         info["title"] = lst["next_title"]
+    elif alb and alb["count"] > 1 and alb["index"] + 1 < alb["count"]:
+        info["title"] = f"Video {alb['index'] + 2} of {alb['count']}"
+    elif mode in UP_NEXT_MODES and live.is_bilibili(url) and live.bilibili_bvid(url):
+        nxt_u, nxt_t = live.cached_bili_up_next(url)
+        if not nxt_u and (live.ready(url) or live.direct(url)):
+            _prefetch_up_next(url)
+        if not nxt_u and not (live.ready(url) or live.direct(url)):
+            nxt = _next_saved(c, url)
+            if not nxt:
+                return None if info["shuffle"] is None else {**info, "repeat": True}
+            info["title"] = nxt["title"] or nxt["url"]
+            return info
+        info["title"] = nxt_t or (nxt_u if nxt_u else "")
     elif mode == "saved" or not live.is_youtube(url):
-        nxt = _next_saved(c, url) if mode == "saved" else {}
+        nxt = _next_saved(c, url)
         if not nxt:
             return None if info["shuffle"] is None else {**info, "repeat": True}
         info["title"] = nxt["title"] or nxt["url"]
@@ -645,10 +875,12 @@ def _up_next_info(c: dict, url: str):
 
 
 def _prefetch_up_next(url: str) -> None:
-    """Read YouTube's Up next for the playing video in the background, then redraw the panel line."""
+    """Read YouTube or Bilibili Up next for the playing video in the background, then redraw the panel line."""
     if url in _upnext_looking:
         return
-    _check_youtube_login()
+    is_bili = live.is_bilibili(url) and bool(live.bilibili_bvid(url))
+    if not is_bili:
+        _check_youtube_login()
     _upnext_looking.add(url)
 
     def done(fut):
@@ -660,8 +892,11 @@ def _prefetch_up_next(url: str) -> None:
         if got[0] and url in active_urls() and conf()["on"]:
             refresh()
 
-    creator = _end_mode() == "upnext"
-    mw.taskman.run_in_background(lambda: live.yt_up_next(url, creator), done)
+    if is_bili:
+        mw.taskman.run_in_background(lambda: live.bili_up_next(url), done)
+    else:
+        creator = _end_mode() == "upnext"
+        mw.taskman.run_in_background(lambda: live.yt_up_next(url, creator), done)
 
 
 def _pomodoro_state() -> dict:
@@ -810,13 +1045,18 @@ def exit_break() -> None:
 def state(plate: bool) -> dict:
     c = conf()
     urls = active_urls(c)
-    s = {k: c[k] for k in ("url", "strength", "plate_opacity", "true_transparency", "side_by_side", "side_width", "volume", "paused", "picture", "panel", "quality", "title", "recent")}
+    s = {k: c[k] for k in ("url", "strength", "plate_opacity", "true_transparency", "auto_scale", "side_by_side",
+                           "side_width", "volume", "paused", "picture", "panel", "quality", "title", "recent")}
+    s["side_position"] = _norm_side_pos(c.get("side_position"))
+    s["peek_key"] = _norm_peek_key(c.get("peek_key", "P"))
     s["folders"] = _sanitize_folders(c.get("folders"))
     s["urls"] = urls
     s["muted"] = [u for u in (c.get("muted") or []) if isinstance(u, str) and u in urls]
     s["held"] = [u for u in (c.get("held") or []) if isinstance(u, str) and u in urls]  # videos paused on their own
     vols = c.get("volumes") if isinstance(c.get("volumes"), dict) else {}
     s["volumes"] = {u: v for u, v in vols.items() if u in urls and isinstance(v, int) and 0 <= v <= 100}  # each stream's own level
+    spds = c.get("speeds") if isinstance(c.get("speeds"), dict) else {}
+    s["speeds"] = {u: _norm_speed(v) for u, v in spds.items() if u in urls and isinstance(v, (int, float)) and not isinstance(v, bool)}
     s["break_info"] = _break_info()
     s["fps"] = _fps_choice(c)
     s["live_status"] = {u: st for u in _saved_links(c) if (st := live.cached_status(u))}
@@ -1145,7 +1385,12 @@ def go_live(url: str, quiet: bool = False, direct: bool = False, asked: bool = F
     if url in _looking or live.ready(url) or live.direct(url):
         return
     parsed_src = source(url, 0)["src"]
-    use_direct = direct or (url in _direct_urls) or bool(LIVE_MEDIA.search(urlparse(parsed_src).path))
+    with _det_lock:
+        det = dict(_detected_media.get(_norm_url(url)) or {})
+    det_fresh = det if det and time.monotonic() - det.get("at", 0) < 1800 else None
+    use_direct = (direct or (url in _direct_urls) or bool(LIVE_MEDIA.search(urlparse(parsed_src).path))
+                  or bool(det_fresh and not STREAM_SITES.search(urlparse(parsed_src).hostname or "")
+                          and not os.path.exists(live.helper_path(ADDON_DIR))))
     if not use_direct:
         if sys.version_info < (3, 10):  # yt-dlp needs Anki 23.10+; say so before offering a download that can't work
             if not quiet:
@@ -1179,8 +1424,10 @@ def go_live(url: str, quiet: bool = False, direct: bool = False, asked: bool = F
     def task():
         if use_direct:
             # Keyed by the link as saved (so ready()/state() find it); mpv gets the full https:// address.
+            v_src = det_fresh["url"] if (det_fresh and not LIVE_MEDIA.search(urlparse(parsed_src).path) and not direct and url not in _direct_urls) else parsed_src
+            hdrs = {"Referer": det_fresh["referer"]} if v_src != parsed_src and det_fresh else None
             return live.register_direct(
-                url, quality, stream_count=stream_count, cap_fps=cap_fps, multi_fps=multi_fps, video=parsed_src
+                url, quality, stream_count=stream_count, cap_fps=cap_fps, multi_fps=multi_fps, video=v_src, headers=hdrs
             )
         try:
             live.download_helper(ADDON_DIR, if_missing=True)
@@ -1195,6 +1442,22 @@ def go_live(url: str, quiet: bool = False, direct: bool = False, asked: bool = F
         try:
             return live.find(ADDON_DIR, url, quality, stream_count=stream_count, cap_fps=cap_fps, multi_fps=multi_fps)
         except Exception as e:
+            # Universal fallback: if yt-dlp doesn't know this webpage, use a stream sniffed by Browse or HTML scraping.
+            if (not live.is_youtube(url) and str(e) not in ("old-python", "no-mpv", "no-encoder")
+                    and live.classify(e) != "offline"):
+                if det_fresh:
+                    live.register_direct(
+                        url, quality, stream_count=stream_count, cap_fps=cap_fps, multi_fps=multi_fps,
+                        video=det_fresh["url"], headers={"Referer": det_fresh["referer"]},
+                    )
+                    return ""
+                sniffed_url, sniffed_title = live.sniff_page_video(url)
+                if sniffed_url:
+                    live.register_direct(
+                        url, quality, stream_count=stream_count, cap_fps=cap_fps, multi_fps=multi_fps,
+                        video=sniffed_url, headers={"Referer": url},
+                    )
+                    return sniffed_title
             # Sites change often and yt-dlp keeps up, so a day-old helper is updated once and retried.
             # Never reload yt-dlp mid-session just because a stream/channel is offline.
             if (str(e) in ("old-python", "no-mpv", "no-encoder")
@@ -1243,6 +1506,8 @@ def go_live(url: str, quiet: bool = False, direct: bool = False, asked: bool = F
             if title:
                 set_title(title, url)
             refresh()
+            if live.is_bilibili(url) and live.bilibili_bvid(url) and _end_mode(c) in UP_NEXT_MODES:
+                _prefetch_up_next(url)
 
     mw.taskman.run_in_background(task, done)
 
@@ -1291,7 +1556,7 @@ def _swap_to(old: str, new: str, title: str = "", remember: bool = True) -> None
 
 def advance(url: str, natural: bool = True) -> None:
     """A video ended (natural) or Skip › was clicked: the queue first, then the rest of a playlist, then what
-    Settings → When a video ends says (YouTube's Up next, the next saved link, or the same video again)."""
+    Settings → When a video ends says (YouTube/Bilibili Up next, the next saved link, or the same video again)."""
     c = conf()
     if not c["on"] or url not in active_urls(c):
         return
@@ -1308,6 +1573,28 @@ def advance(url: str, natural: bool = True) -> None:
     lst = live.yt_list(url)
     if lst and lst["count"] > 1 and (not lst["at_end"] or mode == "repeat"):
         return switch_album(url, 1)
+    alb = live.album(url)
+    if alb and alb["count"] > 1 and (alb["index"] + 1 < alb["count"] or mode == "repeat"):
+        return switch_album(url, 1)
+    if mode in UP_NEXT_MODES and live.is_bilibili(url) and live.bilibili_bvid(url):
+        def done_bili(fut):
+            try:
+                nxt_u, nxt_t = fut.result()
+            except Exception:
+                nxt_u, nxt_t = "", ""
+            if nxt_u:
+                _swap_to(url, nxt_u, nxt_t, remember=False)
+            elif natural:
+                _js_repeat(url)
+            else:
+                nxt = _next_saved(c, url)
+                if nxt:
+                    _swap_to(url, nxt["url"], nxt["title"])
+                else:
+                    tooltip("Couldn't find Bilibili's next video.", period=4000)
+
+        mw.taskman.run_in_background(lambda: live.bili_up_next(url), done_bili)
+        return
     if mode in UP_NEXT_MODES and live.is_youtube(url):
         _check_youtube_login()
 
@@ -1325,7 +1612,7 @@ def advance(url: str, natural: bool = True) -> None:
         creator = mode == "upnext"
         mw.taskman.run_in_background(lambda: live.yt_up_next(url, creator), done)
         return
-    nxt = _next_saved(c, url) if mode == "saved" or not natural else {}
+    nxt = _next_saved(c, url)
     if nxt:
         return _swap_to(url, nxt["url"], nxt["title"])
     if natural:
@@ -1542,6 +1829,13 @@ def check_live(urls: list) -> None:
         fut.add_done_callback(lambda f, u=u: mw.taskman.run_on_main(lambda: report(u, f)))
 
 
+def _note_played(url: str) -> None:
+    if live.is_youtube(url):
+        live.note_yt_played(url)
+    elif live.is_bilibili(url):
+        live.note_bili_played(url)
+
+
 def play_url(url: str) -> None:
     """Start a link as the single active backdrop, remembering it at the top of the recent list."""
     global position
@@ -1549,6 +1843,7 @@ def play_url(url: str) -> None:
     _not_live.discard(url)
     _declined_urls.discard(url)
     live.forget(url)
+    _note_played(url)
     c = conf()
     for prev in active_urls(c):
         if prev != url:
@@ -1612,6 +1907,7 @@ def add_url(url: str) -> bool:
     _not_live.discard(url)
     _declined_urls.discard(url)
     live.forget(url)
+    _note_played(url)
     _positions.pop(url, None)
     new_urls = cur + [url]
     muted = [u for u in (c.get("muted") or []) if u != url and u in new_urls]
@@ -1641,6 +1937,7 @@ def replace_url(old: str, new: str, remember: bool = True) -> bool:
         _positions.pop(u, None)
     _not_live.discard(new)
     _declined_urls.discard(new)
+    _note_played(new)
     new_urls = [new if u == old else u for u in cur]
     keep = lambda key: [u for u in (c.get(key) or []) if u in new_urls and u != new]
     recent = _remember_recent(c, new) if remember else list(c.get("recent") or [])
@@ -1786,7 +2083,7 @@ def apply(changes: dict) -> None:
             unsave_item.get("folder", ""), unsave_item.get("url", "")
         ) or folder_changed
     flags = {k: v for k, v in changes.items()
-             if k in ("on", "paused", "picture", "panel", "true_transparency", "side_by_side") and isinstance(v, bool)}
+             if k in ("on", "paused", "picture", "panel", "true_transparency", "auto_scale", "side_by_side") and isinstance(v, bool)}
     if flags.get("on"):
         flags["paused"] = False
     numbers = {k: max(0, min(100, int(v))) for k, v in changes.items()
@@ -1821,6 +2118,26 @@ def apply(changes: dict) -> None:
             old = conf().get("volumes") if isinstance(conf().get("volumes"), dict) else {}
             kept = {u: v for u, v in old.items() if u not in got and isinstance(u, str)}
             extra["volumes"] = dict(list({**kept, **got}.items())[-50:])  # the 50 most recently set
+    if isinstance(changes.get("speeds"), dict):
+        active = set(active_urls())
+        got_s = {u: _norm_speed(v) for u, v in changes["speeds"].items()
+                 if isinstance(u, str) and u in active and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)}
+        if got_s:
+            old_s = conf().get("speeds") if isinstance(conf().get("speeds"), dict) else {}
+            kept_s = {u: v for u, v in old_s.items() if u not in got_s and isinstance(u, str)}
+            extra["speeds"] = dict(list({**kept_s, **got_s}.items())[-50:])
+    if "side_position" in changes and isinstance(changes["side_position"], str) and changes["side_position"] in ("left", "right"):
+        extra["side_position"] = changes["side_position"]
+    if "peek_key" in changes and isinstance(changes["peek_key"], str):
+        extra["peek_key"] = _norm_peek_key(changes["peek_key"])
+    if "dialog_shortcut" in changes and isinstance(changes["dialog_shortcut"], str):
+        extra["dialog_shortcut"] = _norm_shortcut(changes["dialog_shortcut"])
+        act = globals().get("action")
+        if act is not None and hasattr(act, "setShortcut"):
+            try:
+                act.setShortcut(extra["dialog_shortcut"])
+            except Exception:
+                pass
     if changes.get("break_minutes") in BREAK_MINUTES and not isinstance(changes.get("break_minutes"), bool):
         extra["break_minutes"] = changes["break_minutes"]  # kept for the next break too
         _countdown_from = time.monotonic()  # picking a length mid-break starts it from now
@@ -1838,14 +2155,16 @@ def apply(changes: dict) -> None:
         extra["held"] = [u for u in changes["held"] if isinstance(u, str) and u in active][:MAX_STREAMS]
     save(**flags, **numbers, **extra)
     if _dialog is not None:
-        for key in ("true_transparency", "side_by_side"):
+        for key in ("true_transparency", "side_by_side", "auto_scale"):
             if key in flags:
                 cb = getattr(_dialog, key)
                 cb.blockSignals(True)
                 cb.setChecked(flags[key])
                 cb.blockSignals(False)
     target_new = url or added_url
-    if target_new or played_multi or removed_url or forgot_recent or folder_changed or "on" in flags or "side_by_side" in flags or "urls" in extra:
+    if (target_new or played_multi or removed_url or forgot_recent or folder_changed
+            or "on" in flags or "side_by_side" in flags or "urls" in extra
+            or "side_position" in extra or "peek_key" in extra):
         refresh(ask_live=bool(target_new or played_multi), only_url=None if played_multi else (target_new or None))
     quality = changes.get("quality")
     if isinstance(quality, str) and quality in VALID_QUALITIES:
@@ -2027,6 +2346,47 @@ class BackdropDialog(QDialog):
         self.side_by_side.setChecked(bool(c.get("side_by_side")))
         self.side_by_side.setToolTip("Show up to 3 videos in a resizable pane beside your cards instead of behind them (auto-fits vertical TikTok/Shorts).")
         self.side_by_side.toggled.connect(self._toggle_side_by_side)
+        self.side_position = QComboBox()
+        self.side_position.addItem("Video on right (default)", "right")
+        self.side_position.addItem("Video on left", "left")
+        self.side_position.setToolTip("Which side shows the video pane in Side by side mode.")
+        self.side_position.currentIndexChanged.connect(lambda _i: self.live(side_position=self.side_position.currentData()))
+        self.auto_scale = QCheckBox("Auto-scale card with window")
+        self.auto_scale.setChecked(bool(c.get("auto_scale", True)))
+        self.auto_scale.setToolTip("Proportionally scale review cards up as the window gets larger (stays at 100% on smaller windows).")
+        self.auto_scale.toggled.connect(lambda v: self.live(auto_scale=bool(v)))
+        self.peek_key = QComboBox()
+        for label, value in PEEK_KEY_CHOICES:
+            self.peek_key.addItem(label, value)
+        cur_pk = _norm_peek_key(c.get("peek_key", "P"))
+        if self.peek_key.findData(cur_pk) < 0:
+            self.peek_key.addItem(cur_pk, cur_pk)
+        self.peek_key.setToolTip("Hold (or double-tap) this key while studying to clear the card and peek at the video.")
+        self.peek_key.currentIndexChanged.connect(lambda _i: self.live(peek_key=self.peek_key.currentData()))
+        try:
+            from aqt.qt import QKeySequence, QKeySequenceEdit
+        except Exception:
+            QKeySequence = QKeySequenceEdit = None
+        if QKeySequenceEdit is not None:
+            self.dialog_shortcut = QKeySequenceEdit(QKeySequence(_norm_shortcut(c.get("dialog_shortcut"))))
+            if hasattr(self.dialog_shortcut, "setMaximumSequenceLength"):
+                self.dialog_shortcut.setMaximumSequenceLength(1)
+            self.dialog_shortcut.keySequenceChanged.connect(
+                lambda seq: None if self._syncing else apply({"dialog_shortcut": seq.toString()})
+            )
+        else:
+            self.dialog_shortcut = QLineEdit(_norm_shortcut(c.get("dialog_shortcut")))
+            self.dialog_shortcut.editingFinished.connect(
+                lambda: None if self._syncing else apply({"dialog_shortcut": self.dialog_shortcut.text()})
+            )
+        self.dialog_shortcut.setToolTip("Shortcut to open Backdrop Video settings (Tools → Backdrop Video…).")
+        reset_sc = QPushButton("Reset")
+        reset_sc.setAutoDefault(False)
+        reset_sc.setToolTip("Reset shortcut to Ctrl+Shift+B")
+        reset_sc.clicked.connect(lambda: (apply({"dialog_shortcut": "Ctrl+Shift+B"}), self.sync_from_config()))
+        sc_row = QHBoxLayout()
+        sc_row.addWidget(self.dialog_shortcut, 1)
+        sc_row.addWidget(reset_sc)
         self.volume = self.slider(c["volume"], lambda v: self.live(volume=v))
         self.volume.setAccessibleName("Volume")
         self.quality = QComboBox()
@@ -2066,10 +2426,14 @@ class BackdropDialog(QDialog):
         form.addRow("Study card", self.labelled(self.plate_opacity, "Clear", "Solid"))
         form.addRow("", self.true_transparency)
         form.addRow("", self.side_by_side)
+        form.addRow("Side position", self.side_position)
+        form.addRow("", self.auto_scale)
         form.addRow("Volume", self.volume)
         form.addRow("Stream quality", self.quality)
         form.addRow("Frame rate", self.fps)
         form.addRow("When a video ends", self.end_mode)
+        form.addRow("Peek key", self.peek_key)
+        form.addRow("Settings shortcut", sc_row)
         form.addRow("Live helper", self.helper_btn)
         form.addRow("", helper_note)
         set_lay.addLayout(form)
@@ -2173,7 +2537,7 @@ class BackdropDialog(QDialog):
                     widget.blockSignals(True)
                     widget.setValue(val)
                     widget.blockSignals(False)
-            for attr in ("true_transparency", "side_by_side"):
+            for attr in ("true_transparency", "side_by_side", "auto_scale"):
                 cb = getattr(self, attr)
                 want = bool(c.get(attr))
                 if cb.isChecked() != want:
@@ -2195,14 +2559,37 @@ class BackdropDialog(QDialog):
                 self.fps.blockSignals(True)
                 self.fps.setCurrentIndex(f_idx)
                 self.fps.blockSignals(False)
+            sp_idx = self.side_position.findData(_norm_side_pos(c.get("side_position")))
+            if sp_idx >= 0 and self.side_position.currentIndex() != sp_idx:
+                self.side_position.blockSignals(True)
+                self.side_position.setCurrentIndex(sp_idx)
+                self.side_position.blockSignals(False)
+            pk = _norm_peek_key(c.get("peek_key", "P"))
+            pk_idx = self.peek_key.findData(pk)
+            if pk_idx < 0:
+                self.peek_key.addItem(pk, pk)
+                pk_idx = self.peek_key.findData(pk)
+            if pk_idx >= 0 and self.peek_key.currentIndex() != pk_idx:
+                self.peek_key.blockSignals(True)
+                self.peek_key.setCurrentIndex(pk_idx)
+                self.peek_key.blockSignals(False)
+            sc = _norm_shortcut(c.get("dialog_shortcut"))
+            self.dialog_shortcut.blockSignals(True)
+            if hasattr(self.dialog_shortcut, "setKeySequence"):
+                from aqt.qt import QKeySequence
+                self.dialog_shortcut.setKeySequence(QKeySequence(sc))
+            else:
+                self.dialog_shortcut.setText(sc)
+            self.dialog_shortcut.blockSignals(False)
             self.off.setEnabled(bool(c["on"]))
             urls = active_urls(c)
             note = live.effective_note(
                 c["quality"], max(1, len(urls)), multi_fps=_fps_choice(c),
                 fps_list=live.active_fps(urls) if c["on"] else None,
             )
+            peek_note = f" Hold or double-tap {pk} to peek." if pk else ""
             self.status_hint.setText(
-                f"Active settings: {note}. Use the right-edge tab while studying for quick controls. Hold or double-tap P to peek."
+                f"Active settings: {note}. Use the right-edge tab while studying for quick controls.{peek_note}"
             )
             folders = _sanitize_folders(c.get("folders"))
             prev = select_folder if select_folder is not None else self._current_folder_name()
@@ -2448,6 +2835,43 @@ def open_browse(url: str = None) -> None:
     dlg.setWindowTitle("Backdrop Video — Find a Video or Stream")
     dlg.resize(980, 680)
 
+    from aqt.qt import QWidget as _QW
+    safety_bar = _QW(dlg)
+    safety_bar.setVisible(False)
+    safety_bar.setStyleSheet("QWidget { background: rgba(245, 158, 11, 0.16); border: 1px solid rgba(245, 158, 11, 0.45); border-radius: 6px; padding: 2px 6px; }")
+    safety_lay = QHBoxLayout(safety_bar)
+    safety_lay.setContentsMargins(6, 3, 6, 3)
+    safety_lbl = QLabel()
+    safety_lbl.setStyleSheet("border: 0; background: transparent;")
+    allow_popup_btn = QPushButton("Allow once")
+    allow_popup_btn.setAutoDefault(False)
+    allow_popup_btn.setVisible(False)
+    dismiss_safety_btn = QPushButton("×")
+    dismiss_safety_btn.setAutoDefault(False)
+    dismiss_safety_btn.setFixedWidth(24)
+    dismiss_safety_btn.setStyleSheet("border: 0; background: transparent; font-weight: 700;")
+    safety_lay.addWidget(safety_lbl, 1)
+    safety_lay.addWidget(allow_popup_btn)
+    safety_lay.addWidget(dismiss_safety_btn)
+    _pending_popup = [""]
+
+    def show_blocked(msg: str, allow_url: str = "") -> None:
+        _pending_popup[0] = allow_url if isinstance(allow_url, str) and allow_url.lower().startswith(("http://", "https://")) else ""
+        safety_lbl.setText(msg)
+        allow_popup_btn.setVisible(bool(_pending_popup[0]))
+        safety_bar.setVisible(True)
+
+    dismiss_safety_btn.clicked.connect(lambda: safety_bar.setVisible(False))
+
+    def _allow_once() -> None:
+        u = _pending_popup[0]
+        _pending_popup[0] = ""
+        safety_bar.setVisible(False)
+        if u:
+            open_tab(u, switch=True)
+
+    allow_popup_btn.clicked.connect(_allow_once)
+
     tabs = QTabWidget(dlg)
     tabs.setTabsClosable(True)
     tabs.setMovable(True)
@@ -2472,14 +2896,58 @@ def open_browse(url: str = None) -> None:
         t = t or "New Tab"
         return (t[:22] + "…") if len(t) > 23 else t
 
+    class _BrowsePage(QWebEnginePage):
+        def acceptNavigationRequest(self, url, nav_type, is_main_frame):
+            if is_main_frame:
+                scheme = url.scheme().lower()
+                if scheme not in ("http", "https", "about", "blob"):
+                    show_blocked(f"Blocked navigation to unsupported link ({scheme})")
+                    return False
+                host = (url.host() or "").lower()
+                if scheme in ("http", "https") and _is_ad_host(host):
+                    show_blocked(f"Blocked navigation to {host}")
+                    return False
+            return super().acceptNavigationRequest(url, nav_type, is_main_frame)
+
     class _BrowseView(QWebEngineView):
         def __init__(self, parent=None):
             super().__init__(parent)
             prof = _browse_profile()
-            if prof is not None:
-                self.setPage(QWebEnginePage(prof, self))
+            page = _BrowsePage(prof, self) if prof is not None else _BrowsePage(self)
+            self.setPage(page)
+            try:
+                page.featurePermissionRequested.connect(
+                    lambda origin, feat: page.setFeaturePermission(
+                        origin, feat, QWebEnginePage.PermissionPolicy.PermissionDeniedByUser
+                    )
+                )
+            except Exception:
+                pass
+            if hasattr(page, "newWindowRequested"):
+                def on_new_window(req, view_ref=self):
+                    try:
+                        req_url = req.requestedUrl().toString()
+                        cur_url = view_ref.url().toString()
+                        user_init = bool(req.isUserInitiated())
+                        if _should_allow_popup(cur_url, req_url, user_init):
+                            bg = req.destination() == QWebEnginePage.WebWindowType.WebBrowserBackgroundTab
+                            nv = open_tab(None, switch=not bg)
+                            req.openIn(nv.page())
+                        else:
+                            host = urlparse(req_url).hostname or req_url
+                            if req_url.lower().startswith(("http://", "https://")):
+                                show_blocked(f"Blocked pop-up to {host}", allow_url=req_url)
+                            else:
+                                show_blocked(f"Blocked pop-up ({urlparse(req_url).scheme or 'link'})")
+                    except Exception:
+                        pass
+
+                page.newWindowRequested.connect(on_new_window)
 
         def createWindow(self, win_type):
+            # Fallback only on older Qt without newWindowRequested.
+            if hasattr(self.page(), "newWindowRequested"):
+                return None
             if win_type == QWebEnginePage.WebWindowType.WebBrowserBackgroundTab:
                 return open_tab(None, switch=False)
             if win_type == QWebEnginePage.WebWindowType.WebBrowserTab:
@@ -2555,6 +3023,7 @@ def open_browse(url: str = None) -> None:
     sites_bar.addLayout(quick_box)
 
     def jump(u: str) -> None:
+        safety_bar.setVisible(False)
         if current_view():
             current_view().setUrl(QUrl(u))
 
@@ -2713,6 +3182,7 @@ def open_browse(url: str = None) -> None:
     lay = QVBoxLayout(dlg)
     lay.addLayout(sites_bar)
     lay.addLayout(bar)
+    lay.addWidget(safety_bar)
     lay.addWidget(tabs, 1)
     lay.addLayout(bottom_bar)
 
@@ -2721,6 +3191,7 @@ def open_browse(url: str = None) -> None:
         txt = addr.text().strip()
         if not v or not txt:
             return
+        safety_bar.setVisible(False)
         if txt.lower().startswith(("http://", "https://")):
             url = txt
         elif " " not in txt and "." in txt:
@@ -2874,6 +3345,9 @@ def open_browse(url: str = None) -> None:
     dlg._pick_replace = pick_replace
     dlg._play_btn = play_b
     dlg._save_current_to = save_current_to
+    dlg._safety_bar = safety_bar
+    dlg._allow_popup_btn = allow_popup_btn
+    dlg._show_blocked = show_blocked
     open_tab(target or _browse_start_url(), switch=True)
     sync_buttons()
     _browse = dlg
@@ -2933,32 +3407,52 @@ BRIDGE_JS = r"""
       (document.head || document.documentElement).appendChild(s);
     }
   };
+  let peekK = "P";
+  const hooked = new WeakSet();
+  const hookVideo = (v) => {
+    if (!v || hooked.has(v)) return;
+    hooked.add(v);
+    v.addEventListener("ended", () => {
+      if (v === pick()) try { window.top.postMessage({ bdBridge: "ended" }, "*"); } catch (_) {}
+    });
+  };
   window.addEventListener("message", (e) => {
     const m = e.data;
-    if (!m || typeof m !== "object" || typeof m.bdBridge !== "string" || m.bdBridge === "status") return;
+    if (!m || typeof m !== "object" || typeof m.bdBridge !== "string" || m.bdBridge === "status" || m.bdBridge === "ended") return;
     for (const f of document.querySelectorAll("iframe")) {
       try { f.contentWindow && f.contentWindow.postMessage(m, "*"); } catch (_) {}
+    }
+    if (m.bdBridge === "config") {
+      if (typeof m.peekKey === "string") peekK = m.peekKey;
+      return;
     }
     if (m.bdBridge === "chrome") return solo(!m.show);
     const v = pick();
     if (!v) return;
+    hookVideo(v);
     if (m.bdBridge === "seek" && isFinite(m.t) && isFinite(v.duration)) {
       v.currentTime = Math.max(0, Math.min(v.duration - 1, m.t));
     }
     if (m.bdBridge === "pause") v.pause();  // the website keeps showing that frame
     if (m.bdBridge === "volume" && isFinite(m.v)) { v.volume = Math.max(0, Math.min(1, m.v)); v.muted = m.v === 0; }
+    if (m.bdBridge === "rate" && isFinite(m.r)) { v.playbackRate = Math.max(0.5, Math.min(2.0, m.r)); }
     if (m.bdBridge === "play") v.play().catch(() => {});
     try {
       window.top.postMessage({ bdBridge: "status", time: v.currentTime || 0,
         duration: isFinite(v.duration) ? v.duration : 0, live: v.duration === Infinity }, "*");
     } catch (_) {}
   });
-  // Hold P while this website has the keyboard (it focused itself): the card page can't see keys typed here, so pass
-  // them up. A real text box keeps its P (Anki itself already stops P from reaching a website's text box).
-  const isP = (e) => e.code === "KeyP" || e.key === "p" || e.key === "P";
+  // Hold the configured peek key while this website has focus: pass it up to the card page (unless typing).
+  const isPeekKey = (e) => {
+    if (!peekK) return false;
+    if (peekK === "`") return e.code === "Backquote" || e.key === "`";
+    if (/^[A-Z]$/.test(peekK)) return e.code === "Key" + peekK || (e.key || "").toUpperCase() === peekK;
+    if (/^[0-9]$/.test(peekK)) return e.code === "Digit" + peekK || e.key === peekK;
+    return (e.key || "").toUpperCase() === peekK.toUpperCase() || e.code === peekK;
+  };
   const typing = () => { const a = document.activeElement; return !!(a && a.closest && a.closest("input, textarea, select, [contenteditable]")); };
   const peekKey = (on) => (e) => {
-    if (!isP(e) || typing() || (on && (e.repeat || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey))) return;
+    if (!isPeekKey(e) || typing() || (on && (e.repeat || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey))) return;
     e.preventDefault();
     e.stopImmediatePropagation();
     try { window.top.postMessage({ bdBridge: "peek", on: on }, "*"); } catch (_) {}
@@ -3050,7 +3544,7 @@ def _install_peek_filter() -> None:
             if fw is not None and obj is not fw:
                 return False  # process propagated key events once, on the focused widget
             if (t in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress) and _break_mode and mw.state == "review"
-                    and not self._is_p(event)):
+                    and not self._is_peek_key(event)):
                 # A break on the card screen: Space, 1–4 and the other card keys (Anki's shortcuts, hence
                 # ShortcutOverride) mustn't act on the hidden card. Esc ends the break; Ctrl/Cmd/Alt shortcuts still work.
                 mods = event.modifiers() & ~(Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.KeypadModifier)
@@ -3072,7 +3566,7 @@ def _install_peek_filter() -> None:
                         mw.web.eval("window.backdrop && backdrop.peek(false)")
                     event.accept()
                     return True
-            if t not in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) or not self._is_p(event):
+            if t not in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) or not self._is_peek_key(event):
                 return False
             in_web = self._in_widget(fw, mw.web)
             # Focus inside a backdrop website: the key would go to that site, so Python handles P and keeps it from the site.
@@ -3097,14 +3591,31 @@ def _install_peek_filter() -> None:
             return swallow
 
         @staticmethod
-        def _is_p(event) -> bool:
-            if event.key() == Qt.Key.Key_P:
-                return True
-            try:  # other keyboard layouts: the physical P key
-                native = event.nativeVirtualKey()
-            except Exception:  # noqa: BLE001
+        def _is_peek_key(event) -> bool:
+            pk = _norm_peek_key(quick_conf().get("peek_key", "P"))
+            if not pk:
                 return False
-            return (sys.platform == "darwin" and native == 35) or (sys.platform == "win32" and native == 0x50)
+            if pk == "P":
+                if event.key() == Qt.Key.Key_P:
+                    return True
+                try:  # other keyboard layouts: the physical P key
+                    native = event.nativeVirtualKey()
+                except Exception:  # noqa: BLE001
+                    return False
+                return (sys.platform == "darwin" and native == 35) or (sys.platform == "win32" and native == 0x50)
+            punct_map = {
+                "`": Qt.Key.Key_QuoteLeft, "-": Qt.Key.Key_Minus, "=": Qt.Key.Key_Equal,
+                "[": Qt.Key.Key_BracketLeft, "]": Qt.Key.Key_BracketRight, "\\": Qt.Key.Key_Backslash,
+                ";": Qt.Key.Key_Semicolon, "'": Qt.Key.Key_Apostrophe, ",": Qt.Key.Key_Comma,
+                ".": Qt.Key.Key_Period, "/": Qt.Key.Key_Slash,
+            }
+            qt_k = punct_map.get(pk) or getattr(Qt.Key, f"Key_{pk}", None)
+            if qt_k is not None and event.key() == qt_k:
+                return True
+            try:
+                return (event.text() or "").strip().upper() == pk
+            except Exception:
+                return False
 
     _peek_filter = _PeekFilter()
     mw.app.installEventFilter(_peek_filter)
@@ -3114,7 +3625,7 @@ _install_peek_filter()
 _install_bridge()
 gui_hooks.main_window_did_init.append(_install_bridge)
 action = mw.form.menuTools.addAction("Backdrop Video…")
-action.setShortcut("Ctrl+Shift+B")
+action.setShortcut(_norm_shortcut(conf().get("dialog_shortcut")) or "")
 action.triggered.connect(open_dialog)
 mw.addonManager.setConfigAction(__name__, open_dialog)
 gui_hooks.webview_will_set_content.append(on_set_content)

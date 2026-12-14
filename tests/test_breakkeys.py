@@ -68,4 +68,18 @@ assert esc_hits == [1], esc_hits
 evals.clear()
 QTest.keyClick(target, Qt.Key.Key_P)  # single press+release on non-web focus widget fires peekKey(true) & peekKey(false) once each
 assert evals == ["window.backdrop && backdrop.peekKey(true)", "window.backdrop && backdrop.peekKey(false)"], evals
+
+# Custom peek key ("O") and disabled peek key ("").
+evals.clear()
+b.save(peek_key="O")
+QTest.keyClick(target, Qt.Key.Key_P)
+assert evals == [], evals
+QTest.keyClick(target, Qt.Key.Key_O)
+assert evals == ["window.backdrop && backdrop.peekKey(true)", "window.backdrop && backdrop.peekKey(false)"], evals
+evals.clear()
+b.save(peek_key="")
+QTest.keyClick(target, Qt.Key.Key_O)
+QTest.keyClick(target, Qt.Key.Key_P)
+assert evals == [], evals
+b.save(peek_key="P")
 print("break keys ok")

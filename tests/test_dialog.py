@@ -35,8 +35,20 @@ assert any(f["name"] == "Saved" and f["items"][0]["url"] == "https://youtu.be/M7
 d.folder_list.setCurrentRow(0)
 d.play_selected()
 assert cfg["on"] is True and cfg["url"] == "https://youtu.be/M7lc1UVf-VE", cfg
-d.strength.setValue(80); d.plate_opacity.setValue(45); d.true_transparency.setChecked(True); d.volume.setValue(10); d.quality.setCurrentIndex(d.quality.findData("720")); d.turn_off()
-assert cfg["on"] is False and cfg["strength"] == 80 and cfg["plate_opacity"] == 45 and cfg["true_transparency"] is True and cfg["volume"] == 10 and cfg["quality"] == "720", cfg
+assert d.auto_scale.isChecked() is True
+assert d.side_position.currentData() == "right"
+assert d.peek_key.currentData() == "P"
+d.strength.setValue(80); d.plate_opacity.setValue(45); d.true_transparency.setChecked(True); d.auto_scale.setChecked(False); d.volume.setValue(10); d.quality.setCurrentIndex(d.quality.findData("720"))
+d.side_position.setCurrentIndex(d.side_position.findData("left"))
+d.peek_key.setCurrentIndex(d.peek_key.findData("O"))
+d.turn_off()
+assert cfg["on"] is False and cfg["strength"] == 80 and cfg["plate_opacity"] == 45 and cfg["true_transparency"] is True and cfg["auto_scale"] is False and cfg["volume"] == 10 and cfg["quality"] == "720", cfg
+assert cfg["side_position"] == "left" and cfg["peek_key"] == "O", cfg
+assert any('"auto_scale": false' in e for e in evals) and any('"side_position": "left"' in e for e in evals) and any('"peek_key": "O"' in e for e in evals)
+d.auto_scale.setChecked(True)
+d.side_position.setCurrentIndex(d.side_position.findData("right"))
+d.peek_key.setCurrentIndex(d.peek_key.findData("P"))
+assert cfg["auto_scale"] is True and cfg["side_position"] == "right" and cfg["peek_key"] == "P"
 assert any(f["name"] == "Saved" for f in cfg["folders"]), cfg  # turning off never deletes folders
 assert d.helper_btn is not None and "yt-dlp" in d.helper_btn.text()
 assert d.more_btn is not None and "More Add-ons" in d.more_btn.text()
@@ -97,11 +109,22 @@ b.open_browse()
 texts = [w.text() for w in b._browse.findChildren(_QPB)]
 assert "Kick" not in texts and "My Site" in texts and "+" in texts and "YouTube" in texts, texts
 stay = [w for w in b._browse.findChildren(_QCB) if w.text() == "Stay signed in"][0]
-assert not stay.isChecked() and b._browse._tabs.widget(0).page().profile().isOffTheRecord()
+otr_prof = b._browse._tabs.widget(0).page().profile()
+assert not stay.isChecked() and otr_prof.isOffTheRecord() and getattr(otr_prof, "_bd_hardened", False)
+# Safety shield banner: blocked pop-up shows bar + "Allow once", clicking opens a new tab.
+b._browse._show_blocked("Blocked pop-up to sketchy.example", allow_url="https://sketchy.example/ok")
+assert not b._browse._safety_bar.isHidden() and not b._browse._allow_popup_btn.isHidden()
+tabs_before = b._browse._tabs.count()
+b._browse._allow_popup_btn.click()
+assert b._browse._tabs.count() == tabs_before + 1 and b._browse._safety_bar.isHidden()
+b._browse._close_tab(b._browse._tabs.count() - 1)
 stay.setChecked(True)  # applies to new tabs (and the page you're on)
 b._browse._open_tab("https://example.com/a", switch=True)
 prof = b._browse._tabs.currentWidget().page().profile()
 assert cfg["stay_signed_in"] is True and not prof.isOffTheRecord() and prof.persistentStoragePath().startswith(base), prof.persistentStoragePath()
+assert getattr(prof, "_bd_hardened", False) is True
+if os.name != "nt":
+    assert (os.stat(os.path.join(base, "backdrop_browser")).st_mode & 0o777) == 0o700
 assert os.path.isdir(os.path.join(base, "backdrop_browser"))
 b._browse.close(); app.processEvents()
 cfg.update(stay_signed_in=False)
