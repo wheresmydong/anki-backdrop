@@ -59,6 +59,7 @@ window.backdrop = (() => {
     root.classList.toggle("bd-plate", !!cfg.plate);
     root.classList.toggle("bd-lite", !!cfg.lite);
     root.classList.toggle("bd-nopic", cfg.picture === false);
+    root.classList.toggle("bd-fill", cfg.fill_screen !== false);
     root.classList.toggle("bd-panel-open", !!cfg.panel);
     const sideW = Math.max(18, Math.min(65, Math.round(typeof cfg.side_width === "number" ? cfg.side_width : 38)));
     root.style.setProperty("--bd-side-w", sideW + "vw");
@@ -300,6 +301,16 @@ window.backdrop = (() => {
 
   function layoutSlots() {
     if (!layer || !slots.length) return;
+    for (const s of slots) {
+      s.el.classList.remove("bd-no-cover");
+      if (s.media) {
+        s.media.style.inset = "";
+        s.media.style.width = "";
+        s.media.style.height = "";
+        s.media.style.left = "";
+        s.media.style.top = "";
+      }
+    }
     const inSide = root.classList.contains("bd-side") && !root.classList.contains("bd-break")
       && !root.classList.contains("bd-peek") && !zoomed;
     if (!inSide) {
@@ -308,6 +319,28 @@ window.backdrop = (() => {
       for (const s of slots) {
         s.el.style.gridColumn = "";
         s.el.style.gridRow = "";
+      }
+      if (!root.classList.contains("bd-side") && slots.length === 1 && cfg && cfg.fill_screen !== false) {
+        const r = layer.getBoundingClientRect();
+        const W = r.width > 20 ? r.width : (window.innerWidth || 1280);
+        const H = r.height > 20 ? r.height : (window.innerHeight || 800);
+        const s0 = slots[0];
+        const portrait = (s0.aspect > 0 && s0.aspect < 0.85) || /\/shorts\/|tiktok\.com/i.test(s0.url || "");
+        if (s0.kind === "video" && portrait && W > H * 1.1) {
+          s0.el.classList.add("bd-no-cover");
+        }
+        if (s0.kind === "youtube" && !/\/shorts\//i.test(s0.url || "") && s0.media) {
+          const a = 16 / 9;
+          let iw = W, ih = H;
+          if (W / H > a) ih = Math.ceil(W / a);
+          else iw = Math.ceil(H * a);
+          const m = s0.media;
+          m.style.inset = "auto";
+          m.style.width = iw + "px";
+          m.style.height = ih + "px";
+          m.style.left = Math.round((W - iw) / 2) + "px";
+          m.style.top = Math.round((H - ih) / 2) + "px";
+        }
       }
       return;
     }
@@ -496,7 +529,7 @@ window.backdrop = (() => {
       lastReportedLock = false;
       send("backdrop:peek_locked:0");
     }
-    root.classList.remove("bd-on", "bd-peek", "bd-stock-over", "bd-noglass", "bd-true-trans", "bd-break", "bd-side", "bd-side-left", "bd-resizing", "bd-scaled");
+    root.classList.remove("bd-on", "bd-peek", "bd-stock-over", "bd-noglass", "bd-true-trans", "bd-break", "bd-side", "bd-side-left", "bd-resizing", "bd-scaled", "bd-fill");
     root.style.removeProperty("--bd-card-scale");
   }
 
@@ -558,30 +591,56 @@ window.backdrop = (() => {
     }
   }
 
+  function manualCardScale() {
+    const raw = cfg && cfg.card_scale;
+    return (typeof raw === "number" && Number.isFinite(raw))
+      ? Math.max(70, Math.min(180, Math.round(raw)))
+      : 100;
+  }
+
+  function syncCardScaleUI() {
+    if (!panel || !cfg) return;
+    const auto = cfg.auto_scale !== false;
+    const pct = manualCardScale();
+    const wrap = panel.querySelector(".bd-card-size-wrap");
+    if (wrap) wrap.hidden = auto;
+    const rng = panel.querySelector('input[data-key="card_scale"]');
+    if (rng && document.activeElement !== rng) rng.value = String(pct);
+    const valEl = panel.querySelector('[data-val="card_scale"]');
+    if (valEl) valEl.textContent = pct + "%";
+    const rst = panel.querySelector('[data-act="reset-card-scale"]');
+    if (rst) rst.disabled = pct === 100;
+  }
+
   function updateCardScale() {
-    const active = !!(cfg && cfg.on && cfg.plate && cfg.auto_scale !== false && cfg.picture !== false
+    const active = !!(cfg && cfg.on && cfg.plate && cfg.picture !== false
       && !root.classList.contains("bd-break") && !root.classList.contains("bd-peek"));
     if (!active) {
       root.classList.remove("bd-scaled");
       root.style.removeProperty("--bd-card-scale");
       return;
     }
-    const vw = window.innerWidth || 1280;
-    const vh = window.innerHeight || 800;
-    let raw = 1;
-    if (root.classList.contains("bd-side")) {
-      const sideW = Math.max(18, Math.min(65, Math.round(typeof cfg.side_width === "number" ? cfg.side_width : 38)));
-      const panelPad = (root.classList.contains("bd-side-left") && cfg.panel && vw > 620) ? 290 : 0;
-      const availW = Math.max(320, vw * (1 - sideW / 100) - panelPad);
-      raw = Math.min(availW / 860, vh / 740);
+    let scale = 1;
+    if (cfg.auto_scale !== false) {
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 800;
+      let raw = 1;
+      if (root.classList.contains("bd-side")) {
+        const sideW = Math.max(18, Math.min(65, Math.round(typeof cfg.side_width === "number" ? cfg.side_width : 38)));
+        const panelPad = (root.classList.contains("bd-side-left") && cfg.panel && vw > 620) ? 290 : 0;
+        const availW = Math.max(320, vw * (1 - sideW / 100) - panelPad);
+        raw = Math.min(availW / 860, vh / 740);
+      } else {
+        const panelPad = (cfg.panel && vw > 620) ? 290 : 0;
+        const availW = Math.max(320, vw - panelPad);
+        const maxFitW = Math.max(1, (availW - 40) / 760);
+        raw = Math.min(availW / 1200, vh / 740, maxFitW);
+      }
+      scale = Math.max(1, Math.min(1.45, raw));
     } else {
-      const panelPad = (cfg.panel && vw > 620) ? 290 : 0;
-      const availW = Math.max(320, vw - panelPad);
-      const maxFitW = Math.max(1, (availW - 40) / 760);
-      raw = Math.min(availW / 1200, vh / 740, maxFitW);
+      scale = manualCardScale() / 100;
     }
-    const scale = Math.max(1, Math.min(1.45, raw));
-    if (scale > 1.005) {
+    if (Math.abs(scale - 1) > 0.005) {
       root.style.setProperty("--bd-card-scale", scale.toFixed(3));
       root.classList.add("bd-scaled");
     } else {
@@ -1186,10 +1245,25 @@ window.backdrop = (() => {
                 <label class="bd-check" title="Also fade card blur and border as you slide Study card down">
                   <input type="checkbox" data-key="true_transparency"><span>True transparency</span>
                 </label>
+                <label class="bd-check" title="Fill the whole background edge-to-edge (trims a little top/bottom or sides when the window shape differs from the video)">
+                  <input type="checkbox" data-key="fill_screen"><span>Fill screen (no borders)</span>
+                </label>
               </div>
               <label class="bd-check" title="Proportionally scale review cards up as the window gets larger (stays at 100% on smaller windows)">
                 <input type="checkbox" data-key="auto_scale"><span>Auto-scale card with window</span>
               </label>
+              <div class="bd-card-size-wrap" hidden>
+                <div class="bd-slider">
+                  <span class="bd-slider-head">
+                    <span>Card size</span>
+                    <span class="bd-size-meta">
+                      <span class="bd-val" data-val="card_scale">100%</span>
+                      <button type="button" class="bd-mini-btn" data-act="reset-card-scale" title="Reset card size to Anki's normal 100%">Reset</button>
+                    </span>
+                  </span>
+                  <input type="range" min="70" max="180" step="5" data-key="card_scale" aria-label="Card size">
+                </div>
+              </div>
               <div class="bd-adv-sep"></div>
               <div class="bd-quality" title="Highest quality to play. A video never plays above its own quality. Live streams (Twitch) use more battery at higher settings.">
                 <div class="bd-card-head"><span class="bd-label">Stream Quality</span><span class="bd-q-badge"></span></div>
@@ -1243,6 +1317,13 @@ window.backdrop = (() => {
       if (act === "toggle-adv") {
         advOpen = !advOpen;
         syncAdv();
+        return;
+      }
+      if (act === "reset-card-scale") {
+        cfg.card_scale = 100;
+        syncCardScaleUI();
+        updateCardScale();
+        set({ card_scale: 100 });
         return;
       }
       if (act === "switch-tab") {
@@ -1534,12 +1615,19 @@ window.backdrop = (() => {
     document.addEventListener("keydown", (e) => { if (menu && e.key === "Escape") closeMenu(); }, true);
     for (const range of panel.querySelectorAll("input[type=range]")) {
       const key = range.dataset.key;
+      if (!key) continue;
       range.addEventListener("input", () => {
+        if (key === "card_scale") {
+          cfg.card_scale = Math.max(70, Math.min(180, Math.round(+range.value)));
+          syncCardScaleUI();
+          updateCardScale();
+          return;
+        }
         cfg[key] = +range.value;
         const valEl = panel.querySelector(`[data-val="${key}"]`);
         if (valEl) valEl.textContent = cfg[key] + "%";
         if (key === "strength" || key === "plate_opacity") style(cfg.strength);
-        else {
+        else if (key === "volume") {
           setVolume(cfg.volume);
           if (slots.length === 1) {
             const sv = panel.querySelector(".bd-slot-vol");
@@ -1550,7 +1638,8 @@ window.backdrop = (() => {
         }
       });
       range.addEventListener("change", () => {
-        set({ [key]: +range.value });
+        const val = key === "card_scale" ? manualCardScale() : +range.value;
+        set({ [key]: val });
         range.blur();
       });
       range.addEventListener("pointerup", () => range.blur());
@@ -1564,10 +1653,21 @@ window.backdrop = (() => {
         tt.blur();
       });
     }
+    const fs = panel.querySelector("input[data-key=fill_screen]");
+    if (fs) {
+      fs.addEventListener("change", () => {
+        cfg.fill_screen = fs.checked;
+        root.classList.toggle("bd-fill", cfg.fill_screen);
+        layoutSlots();
+        set({ fill_screen: cfg.fill_screen });
+        fs.blur();
+      });
+    }
     const as = panel.querySelector("input[data-key=auto_scale]");
     if (as) {
       as.addEventListener("change", () => {
         cfg.auto_scale = as.checked;
+        syncCardScaleUI();
         updateCardScale();
         set({ auto_scale: cfg.auto_scale });
         as.blur();
@@ -2142,14 +2242,19 @@ window.backdrop = (() => {
       addBtn.title = `Add alongside current video (up to ${cap})`;
     }
     for (const range of panel.querySelectorAll("input[type=range]")) {
-      if (range.dataset.key !== "seek" && document.activeElement !== range) range.value = cfg[range.dataset.key];
-      const valEl = panel.querySelector(`[data-val="${range.dataset.key}"]`);
-      if (valEl && typeof cfg[range.dataset.key] === "number") valEl.textContent = cfg[range.dataset.key] + "%";
+      const key = range.dataset.key;
+      if (!key || key === "seek" || key === "card_scale") continue;
+      if (document.activeElement !== range) range.value = cfg[key];
+      const valEl = panel.querySelector(`[data-val="${key}"]`);
+      if (valEl && typeof cfg[key] === "number") valEl.textContent = cfg[key] + "%";
     }
     const tt = panel.querySelector("input[data-key=true_transparency]");
     if (tt) tt.checked = !!cfg.true_transparency;
+    const fs = panel.querySelector("input[data-key=fill_screen]");
+    if (fs) fs.checked = cfg.fill_screen !== false;
     const as = panel.querySelector("input[data-key=auto_scale]");
     if (as) as.checked = cfg.auto_scale !== false;
+    syncCardScaleUI();
     syncAdv();
     updateSeek();
     const isSide = !!(cfg && cfg.side_by_side);

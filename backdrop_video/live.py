@@ -124,6 +124,7 @@ _yt_history = {}  # page link -> recently played video ids, so Up next doesn't b
 _yt_recent = []  # rolling global memory of last UP_NEXT_MEMORY watched YouTube IDs (stops A -> B -> A loops)
 _up_next = {}  # (video id, creator first?) -> (next video id, title)
 _from_creator = set()  # _up_next keys whose pick is one of the creator's end-screen videos (sign-in doesn't matter)
+_up_next_fallback = set()  # _up_next keys chosen as least-recently-watched when all candidates were already in skip
 _bili_up_next = {}  # (bvid, part) -> (next_url, next_title)
 _bili_recent = []  # rolling global memory of last UP_NEXT_MEMORY watched Bilibili BV IDs
 _dd = {}  # page link -> {"video", "audio", "aconv", "height", "duration"}: a website's video Anki plays itself
@@ -288,6 +289,29 @@ def note_yt_played(link_or_id: str) -> None:
         _yt_recent.append(vid)
         if len(_yt_recent) > UP_NEXT_MEMORY:
             del _yt_recent[:-UP_NEXT_MEMORY]
+        for k in [k for k in _up_next_fallback if _up_next.get(k, ("",))[0] == vid]:
+            _up_next_fallback.discard(k)
+
+
+def yt_recent() -> list:
+    with _lock:
+        return list(_yt_recent)
+
+
+def seed_yt_recent(ids) -> None:
+    """Seed rolling memory from saved config IDs, keeping any IDs already recorded this session newest."""
+    if not isinstance(ids, list):
+        return
+    valid = [x.strip() for x in ids if isinstance(x, str) and re.fullmatch(r"[\w-]{11}", x.strip())]
+    if not valid:
+        return
+    with _lock:
+        merged = []
+        for x in valid + list(_yt_recent):
+            if x in merged:
+                merged.remove(x)
+            merged.append(x)
+        _yt_recent[:] = merged[-UP_NEXT_MEMORY:]
 
 
 def yt_direct(link: str) -> dict:
@@ -360,10 +384,12 @@ def _end_screen(html: str) -> list:
     return out
 
 
-def _watch_page_next(vid: str, skip: set, creator: bool = True) -> tuple:
+def _watch_page_next(vid: str, skip: set, creator: bool = True, recent_order: list = None) -> tuple:
     """What plays after a video, read from its watch page. creator: the first of the creator's own end-screen
     videos not played lately (fixed choices that keep the mood), else YouTube's autoplay pick (personal, and it
-    can change between page loads), else the first related video not played lately. Returns (id, title) or ("", "")."""
+    can change between page loads), else the first related video not played lately. If every candidate was
+    played lately, falls back to the least-recently-watched candidate != vid in the same single fetch.
+    Returns (id, title[, True][, fallback]) or ("", "")."""
     with _lock:
         cookie = _yt_cookie or "CONSENT=YES+1"  # signed in: your own Up next, as in your browser
     req = urllib.request.Request(f"https://www.youtube.com/watch?v={vid}",
@@ -371,20 +397,26 @@ def _watch_page_next(vid: str, skip: set, creator: bool = True) -> tuple:
                                           "Cookie": cookie})
     with urllib.request.urlopen(req, timeout=15) as r:
         html = r.read().decode("utf-8", "replace")
-    if creator:
-        for v, title in _end_screen(html):
-            if v != vid and v not in skip:
-                return v, title or _yt_title(v), True
+    end_picks = [(v, title) for v, title in _end_screen(html) if v != vid] if creator else []
+    for v, title in end_picks:
+        if v not in skip:
+            return v, title or _yt_title(v), True
     m = re.search(r"var ytInitialData = (\{.*?\});</script>", html, re.S)
-    if not m:
-        return "", ""
-    import json
-    data = json.loads(m.group(1))
+    data = {}
+    if m:
+        import json
+        try:
+            parsed = json.loads(m.group(1))
+            if isinstance(parsed, dict):
+                data = parsed
+        except ValueError:
+            data = {}
     two = (data.get("contents") or {}).get("twoColumnWatchNextResults") or {}
     picks = []
     try:
         auto = two["autoplay"]["autoplay"]["sets"][0]["autoplayVideo"]["watchEndpoint"]["videoId"]
-        picks.append(auto)
+        if isinstance(auto, str) and re.fullmatch(r"[\w-]{11}", auto):
+            picks.append(auto)
     except (KeyError, IndexError, TypeError):
         pass
     titles = {}
@@ -416,6 +448,20 @@ def _watch_page_next(vid: str, skip: set, creator: bool = True) -> tuple:
     for p in picks:
         if p != vid and p not in skip:
             return p, titles.get(p) or _yt_title(p)
+    # Single-fetch fallback: all candidates are in skip — pick the least-recently-watched candidate != vid.
+    cands, seen_c = [], set()
+    for v, title in end_picks:
+        if v not in seen_c:
+            seen_c.add(v)
+            cands.append((v, title, True))
+    for p in picks:
+        if p != vid and p not in seen_c:
+            seen_c.add(p)
+            cands.append((p, titles.get(p) or "", False))
+    if cands:
+        order = list(recent_order or [])
+        cid, title, is_creator = min(cands, key=lambda c: order.index(c[0]) if c[0] in order else -1)
+        return (cid, title or _yt_title(cid), True, True) if is_creator else (cid, title or _yt_title(cid), False, True)
     return "", ""
 
 
@@ -444,18 +490,21 @@ def yt_up_next(link: str, creator: bool = True) -> tuple:
             if len(_yt_recent) > UP_NEXT_MEMORY:
                 del _yt_recent[:-UP_NEXT_MEMORY]
         hit = _up_next.get((vid, creator))
-        skip = set(_yt_recent) | set(_yt_history.get(link, [])) | ({vid} if vid else set())
+        order = list(_yt_recent)
+        skip = set(order) | set(_yt_history.get(link, [])) | ({vid} if vid else set())
+        is_fb = (vid, creator) in _up_next_fallback
     if not vid:
         return "", ""
-    if hit and hit[0] not in skip:
+    if hit and (hit[0] not in skip or (is_fb and hit[0] != vid)):
         return hit
-    got = _watch_page_next(vid, skip, creator)
-    if not got[0] and len(skip) > 1:
-        got = _watch_page_next(vid, {vid}, creator)
+    got = _watch_page_next(vid, skip, creator, recent_order=order)
     if got[0]:
+        is_creator = len(got) > 2 and bool(got[2])
+        is_fallback = len(got) > 3 and bool(got[3])
         with _lock:
             _up_next[(vid, creator)] = got[:2]
-            (_from_creator.add if len(got) > 2 and got[2] else _from_creator.discard)((vid, creator))
+            (_from_creator.add if is_creator else _from_creator.discard)((vid, creator))
+            (_up_next_fallback.add if is_fallback else _up_next_fallback.discard)((vid, creator))
     return got[:2]
 
 
@@ -473,6 +522,8 @@ def cached_up_next(link: str, creator: bool = True) -> tuple:
         hit = _up_next.get((vid, creator), ("", ""))
         if not hit[0]:
             return ("", "")
+        if (vid, creator) in _up_next_fallback:
+            return hit if hit[0] != vid else ("", "")
         skip = set(_yt_recent) | set(_yt_history.get(link, [])) | ({vid} if vid else set())
         return ("", "") if hit[0] in skip else hit
 
@@ -866,7 +917,8 @@ def bili_up_next(link: str) -> tuple:
     note_bili_played(link)
     with _lock:
         hit = _bili_up_next.get((bvid, part))
-        skip = set(_bili_recent) | {bvid}
+        order = list(_bili_recent)
+        skip = set(order) | {bvid}
     if hit and (bilibili_bvid(hit[0]) == bvid or bilibili_bvid(hit[0]) not in skip):
         return hit
     headers = {"User-Agent": BROWSER_UA, "Referer": f"https://www.bilibili.com/video/{bvid}/"}
@@ -890,7 +942,9 @@ def bili_up_next(link: str) -> tuple:
         items = [it for it in (rel if isinstance(rel, list) else []) if isinstance(it, dict) and isinstance(it.get("bvid"), str)]
         pick = next((it for it in items if it["bvid"] not in skip), None)
         if pick is None:
-            pick = next((it for it in items if it["bvid"] != bvid), None)
+            others = [it for it in items if it["bvid"] != bvid]
+            if others:
+                pick = min(others, key=lambda it: order.index(it["bvid"]) if it["bvid"] in order else -1)
         if pick:
             res = (f"https://www.bilibili.com/video/{pick['bvid']}/", str(pick.get("title") or "")[:200])
             with _lock:

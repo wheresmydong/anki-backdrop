@@ -36,19 +36,30 @@ d.folder_list.setCurrentRow(0)
 d.play_selected()
 assert cfg["on"] is True and cfg["url"] == "https://youtu.be/M7lc1UVf-VE", cfg
 assert d.auto_scale.isChecked() is True
+assert d.fill_screen.isChecked() is True
+assert d.card_scale_box.isHidden() is True
+assert d.card_scale.value() == 100 and d.card_scale_reset.isEnabled() is False
 assert d.side_position.currentData() == "right"
 assert d.peek_key.currentData() == "P"
-d.strength.setValue(80); d.plate_opacity.setValue(45); d.true_transparency.setChecked(True); d.auto_scale.setChecked(False); d.volume.setValue(10); d.quality.setCurrentIndex(d.quality.findData("720"))
+d.strength.setValue(80); d.plate_opacity.setValue(45); d.true_transparency.setChecked(True); d.fill_screen.setChecked(False); d.auto_scale.setChecked(False); d.volume.setValue(10); d.quality.setCurrentIndex(d.quality.findData("720"))
+assert d.card_scale_box.isHidden() is False
+d.card_scale.setValue(140)
+assert cfg["card_scale"] == 140 and d.card_scale_lbl.text() == "140%" and d.card_scale_reset.isEnabled() is True
+assert any('"card_scale": 140' in e for e in evals)
+d.card_scale_reset.click()
+assert cfg["card_scale"] == 100 and d.card_scale.value() == 100 and d.card_scale_lbl.text() == "100%" and d.card_scale_reset.isEnabled() is False
 d.side_position.setCurrentIndex(d.side_position.findData("left"))
 d.peek_key.setCurrentIndex(d.peek_key.findData("O"))
 d.turn_off()
-assert cfg["on"] is False and cfg["strength"] == 80 and cfg["plate_opacity"] == 45 and cfg["true_transparency"] is True and cfg["auto_scale"] is False and cfg["volume"] == 10 and cfg["quality"] == "720", cfg
+assert cfg["on"] is False and cfg["strength"] == 80 and cfg["plate_opacity"] == 45 and cfg["true_transparency"] is True and cfg["fill_screen"] is False and cfg["auto_scale"] is False and cfg["volume"] == 10 and cfg["quality"] == "720", cfg
 assert cfg["side_position"] == "left" and cfg["peek_key"] == "O", cfg
-assert any('"auto_scale": false' in e for e in evals) and any('"side_position": "left"' in e for e in evals) and any('"peek_key": "O"' in e for e in evals)
+assert any('"auto_scale": false' in e for e in evals) and any('"fill_screen": false' in e for e in evals) and any('"side_position": "left"' in e for e in evals) and any('"peek_key": "O"' in e for e in evals)
+d.fill_screen.setChecked(True)
 d.auto_scale.setChecked(True)
+assert d.card_scale_box.isHidden() is True
 d.side_position.setCurrentIndex(d.side_position.findData("right"))
 d.peek_key.setCurrentIndex(d.peek_key.findData("P"))
-assert cfg["auto_scale"] is True and cfg["side_position"] == "right" and cfg["peek_key"] == "P"
+assert cfg["fill_screen"] is True and cfg["auto_scale"] is True and cfg["side_position"] == "right" and cfg["peek_key"] == "P"
 assert any(f["name"] == "Saved" for f in cfg["folders"]), cfg  # turning off never deletes folders
 assert d.helper_btn is not None and "yt-dlp" in d.helper_btn.text()
 assert d.more_btn is not None and "More Add-ons" in d.more_btn.text()

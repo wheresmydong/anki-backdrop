@@ -205,18 +205,50 @@ assert panel_res["afterSeekLabel"] == "5:00 / 10:00", panel_res
 assert any(c == "backdrop:time:300" for c in panel_res["cmds"]), panel_res
 assert panel_res["ytLiveSeekHidden"] is True, panel_res
 
-# 5. Zero crop/zoom when clear, page iframes never overscan, peek resets zoom, and window resize fits 100vw x 100vh.
+# 5. Edge-to-edge fill_screen (cover when on, contain when off/side/multi), page iframes never overscan, and window resize fits 100vw x 100vh.
 fit_res = run_html(
     f"<!doctype html><html><head><style>{CSS} * {{ transition: none !important; }}</style><script>{JS}</script></head>"
     "<body><div id='qa'>Card</div></body></html>",
     """(() => {
+      // Single video with fill_screen default (true) covers viewport edge-to-edge.
       backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false, auto_scale:false,
         url:"https://example.com/v.webm", kind:"video", src:"", start:0,
         strength:100, volume:50, paused:true, title:"", recent:[]});
       const vRect = document.querySelector("#bd-layer video").getBoundingClientRect();
       const vCs = getComputedStyle(document.querySelector("#bd-layer video"));
-      const objectFit = vCs.objectFit;
+      const fillOnClass = document.documentElement.classList.contains("bd-fill");
+      const objectFitCover = vCs.objectFit;
       const videoTransform = vCs.transform;
+      // Turning fill_screen off restores object-fit: contain.
+      backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false, auto_scale:false, fill_screen:false,
+        url:"https://example.com/v.webm", kind:"video", src:"", start:0,
+        strength:100, volume:50, paused:true, title:"", recent:[]});
+      const objectFitContain = getComputedStyle(document.querySelector("#bd-layer video")).objectFit;
+      // Side-by-side and multi-video (2+) stay object-fit: contain even when fill_screen is true.
+      backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false, auto_scale:false, fill_screen:true, side_by_side:true,
+        url:"https://example.com/v.webm", kind:"video", src:"", start:0,
+        strength:100, volume:50, paused:true, title:"", recent:[]});
+      const objectFitSide = getComputedStyle(document.querySelector("#bd-layer video")).objectFit;
+      backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false, auto_scale:false, fill_screen:true, side_by_side:false,
+        url:"u1", urls:["u1","u2"], streams:[{url:"u1", kind:"video", src:"", start:0}, {url:"u2", kind:"video", src:"", start:0}],
+        strength:100, volume:50, paused:true, title:"", recent:[]});
+      const objectFitMulti = getComputedStyle(document.querySelector("#bd-layer video")).objectFit;
+      // Single YouTube embed iframe covers a non-16:9 viewport when fill_screen is true, and resets when false.
+      backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false, auto_scale:false, fill_screen:true,
+        url:"https://youtu.be/M7lc1UVf-VE", kind:"youtube", src:"about:blank", start:0,
+        strength:100, volume:50, paused:true, title:"", recent:[]});
+      const ytCoverRect = document.querySelector("#bd-layer iframe").getBoundingClientRect();
+      backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false, auto_scale:false, fill_screen:false,
+        url:"https://youtu.be/M7lc1UVf-VE", kind:"youtube", src:"about:blank", start:0,
+        strength:100, volume:50, paused:true, title:"", recent:[]});
+      const ytContainRect = document.querySelector("#bd-layer iframe").getBoundingClientRect();
+      // Vertical Short/TikTok <video> on a landscape viewport gets bd-no-cover -> object-fit: contain (no harsh crop).
+      backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false, auto_scale:false, fill_screen:true,
+        url:"https://www.youtube.com/shorts/dQw4w9WgXcQ", kind:"video", src:"", start:0,
+        strength:100, volume:50, paused:true, title:"", recent:[]});
+      const shortSlot = document.querySelector("#bd-layer .bd-slot");
+      const shortNoCover = shortSlot.classList.contains("bd-no-cover");
+      const shortObjectFit = getComputedStyle(shortSlot.querySelector("video")).objectFit;
       backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false,
         url:"https://example.com/live", kind:"page", src:"about:blank", start:0,
         strength:30, volume:50, paused:false, title:"", recent:[]});
@@ -225,14 +257,27 @@ fit_res = run_html(
       return {
         vw: window.innerWidth, vh: window.innerHeight,
         vRect: {w: Math.round(vRect.width), h: Math.round(vRect.height)},
-        objectFit,
+        fillOnClass,
+        objectFitCover,
+        objectFitContain,
+        objectFitSide,
+        objectFitMulti,
+        ytCover: {w: Math.round(ytCoverRect.width), h: Math.round(ytCoverRect.height), left: Math.round(ytCoverRect.left)},
+        ytContain: {w: Math.round(ytContainRect.width), h: Math.round(ytContainRect.height), left: Math.round(ytContainRect.left)},
+        shortNoCover,
+        shortObjectFit,
         videoTransform,
         clearScale: pageScale,
         pRect: {w: Math.round(pRect.width), h: Math.round(pRect.height)},
       };
     })()""",
 )
-assert fit_res["vRect"] == {"w": 1280, "h": 800} and fit_res["objectFit"] == "contain", fit_res
+assert fit_res["vRect"] == {"w": 1280, "h": 800} and fit_res["fillOnClass"] is True, fit_res
+assert fit_res["objectFitCover"] == "cover" and fit_res["objectFitContain"] == "contain", fit_res
+assert fit_res["objectFitSide"] == "contain" and fit_res["objectFitMulti"] == "contain", fit_res
+assert fit_res["ytCover"]["w"] >= 1422 and fit_res["ytCover"]["h"] == 800 and fit_res["ytCover"]["left"] < 0, fit_res
+assert fit_res["ytContain"] == {"w": 1280, "h": 800, "left": 0}, fit_res
+assert fit_res["shortNoCover"] is True and fit_res["shortObjectFit"] == "contain", fit_res
 assert fit_res["pRect"] == {"w": 1280, "h": 800} and fit_res["clearScale"] == "1.000", fit_res
 
 view2 = QWebEngineView()
@@ -1464,6 +1509,11 @@ view_scale.resize(1920, 1080)
 _wait(150)
 r_big = _scale_js("""(() => {
   window._scmds = [];
+  const _zp = document.createElement("div");
+  _zp.style.cssText = "position:fixed;width:100px;height:1px;zoom:2;visibility:hidden;pointer-events:none;";
+  document.body.appendChild(_zp);
+  const zoomInRect = _zp.getBoundingClientRect().width > 150;
+  _zp.remove();
   // 1) Backdrop mode, panel closed, short card.
   backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false, side_by_side:false,
     url:"https://example.com/v.webm", kind:"video", src:"", start:0,
@@ -1543,26 +1593,29 @@ r_big = _scale_js("""(() => {
     strength:30, plate_opacity:70, volume:50, paused:true, title:"Vid", recent:[]});
   const overScaled = document.documentElement.classList.contains("bd-scaled");
 
-  return { bdShort, bdTall, bdPanel, afterToggleOff, sideBig, overScaled };
+  return { zoomInRect, bdShort, bdTall, bdPanel, afterToggleOff, sideBig, overScaled };
 })()""")
 s_short = r_big["bdShort"]
 exp_short = max(1.0, min(1.45, s_short["iw"] / 1200, s_short["ih"] / 740, (s_short["iw"] - 40) / 760))
 assert s_short["scaled"] is True and abs(float(s_short["scale"]) - exp_short) <= 0.005, (s_short, exp_short)
-assert abs(s_short["qaW"] * float(s_short["scale"]) - 760 * exp_short) <= 3, s_short
-assert s_short["qaRight"] * float(s_short["scale"]) <= s_short["iw"] + 2, s_short
+_m_short = 1.0 if r_big["zoomInRect"] else float(s_short["scale"])
+assert abs(s_short["qaW"] * _m_short - 760 * exp_short) <= 3, s_short
+assert s_short["qaRight"] * _m_short <= s_short["iw"] + 2, s_short
 assert s_short["popPos"] == "fixed" and s_short["popTop"] >= 0 and s_short["popLeft"] >= 0, r_big
 assert abs(s_short["popW"] - 480) <= 3, r_big
 assert abs((s_short["iw"] - 10) - s_short["popRight"]) <= 3, r_big
 assert abs((s_short["ih"] - 30) - s_short["popBottom"]) <= 3, r_big
 assert abs(r_big["bdTall"]["popRight"] - s_short["popRight"]) <= 2 and abs(r_big["bdTall"]["popBottom"] - s_short["popBottom"]) <= 2, r_big
 exp_panel = max(1.0, min(1.45, (r_big["bdPanel"]["iw"] - 290) / 1200, s_short["ih"] / 740, (r_big["bdPanel"]["iw"] - 330) / 760))
-assert r_big["bdPanel"]["qaRight"] * exp_panel <= r_big["bdPanel"]["iw"] - 285 and r_big["bdPanel"]["popRight"] <= r_big["bdPanel"]["iw"] - 285, r_big
+_m_panel = 1.0 if r_big["zoomInRect"] else exp_panel
+assert r_big["bdPanel"]["qaRight"] * _m_panel <= r_big["bdPanel"]["iw"] - 285 and r_big["bdPanel"]["popRight"] <= r_big["bdPanel"]["iw"] - 285, r_big
 assert r_big["afterToggleOff"]["scaled"] is False and abs(r_big["afterToggleOff"]["qaW"] - 760) <= 1, r_big
 assert 'backdrop:set:{"auto_scale":false}' in r_big["afterToggleOff"]["cmds"], r_big
 s_side = r_big["sideBig"]
 exp_side = max(1.0, min(1.45, (s_side["iw"] * 0.62) / 860, s_side["ih"] / 740))
 assert s_side["scaled"] is True and abs(float(s_side["scale"]) - exp_side) <= 0.005, (s_side, exp_side)
-assert s_side["qaRight"] * float(s_side["scale"]) <= s_side["layerLeft"] + 2, r_big
+_m_side = 1.0 if r_big["zoomInRect"] else float(s_side["scale"])
+assert s_side["qaRight"] * _m_side <= s_side["layerLeft"] + 2, r_big
 assert abs((s_side["layerLeft"] - 10) - s_side["popRight"]) <= 3 and s_side["popRight"] < s_side["layerLeft"], r_big
 assert abs((s_side["ih"] - 30) - s_side["popBottom"]) <= 3 and abs(s_side["popW"] - 480) <= 3, r_big
 assert r_big["overScaled"] is False, r_big
@@ -1632,6 +1685,108 @@ assert r_extra2["switchedRight"] is True and abs(r_extra2["vidRate"] - 1.5) < 0.
 assert "Hold / 2× O to peek" in r_extra2["hintO"] and r_extra2["pIgnored"] and r_extra2["oPeeked"], r_extra2
 assert "peek" not in r_extra2["hintOff"].lower() and r_extra2["offIgnored"], r_extra2
 assert "backdrop:ended:https://example.org/watch" in r_extra2["cmds"], r_extra2
+
+# 8. Manual card_scale slider + Reset button (under Advanced when auto_scale is off), plus fill_screen sidebar toggle.
+view_scale.resize(900, 700)
+_wait(150)
+r_manual = _scale_js("""(() => {
+  window._scmds = [];
+  window.pycmd = (m) => window._scmds.push(m);
+  const _zp = document.createElement("div");
+  _zp.style.cssText = "position:fixed;width:100px;height:1px;zoom:2;visibility:hidden;pointer-events:none;";
+  document.body.appendChild(_zp);
+  const zoomInRect = _zp.getBoundingClientRect().width > 150;
+  _zp.remove();
+  backdrop.start({on:true, plate:true, lite:false, picture:true, panel:true, side_by_side:false, auto_scale:true, fill_screen:true, card_scale:100,
+    url:"https://example.com/v.webm", kind:"video", src:"", start:0, strength:30, plate_opacity:70, volume:42, paused:true, title:"Vid", recent:[]});
+  document.querySelector("#bd-panel [data-act=toggle-adv]").click();
+  const wrap = document.querySelector("#bd-panel .bd-card-size-wrap");
+  const rng = document.querySelector("#bd-panel input[data-key=card_scale]");
+  const lbl = document.querySelector("#bd-panel [data-val=card_scale]");
+  const rst = document.querySelector("#bd-panel [data-act=reset-card-scale]");
+  const hiddenWhileAuto = wrap.hidden;
+
+  // Toggle auto_scale OFF -> slider pops up at 100%, Reset disabled, card at normal 100%.
+  document.querySelector("#bd-panel input[data-key=auto_scale]").click();
+  const afterUncheck = { hidden: wrap.hidden, val: rng.value, lbl: lbl.textContent, rstDisabled: rst.disabled, scaled: document.documentElement.classList.contains("bd-scaled") };
+
+  // Slide up to 145% and down to 80%: updates scale, Reset enabled, volume untouched, #popup-container unscaled.
+  rng.value = "145";
+  rng.dispatchEvent(new Event("input", {bubbles: true}));
+  rng.dispatchEvent(new Event("change", {bubbles: true}));
+  const qa = document.getElementById("qa");
+  const pop = document.getElementById("popup-container");
+  const up145 = {
+    scaled: document.documentElement.classList.contains("bd-scaled"),
+    scaleVar: document.documentElement.style.getPropertyValue("--bd-card-scale"),
+    lbl: lbl.textContent,
+    rstDisabled: rst.disabled,
+    volText: document.querySelector("#bd-panel [data-val=volume]").textContent,
+    popW: Math.round(pop.getBoundingClientRect().width),
+    qaOverflow: qa.getBoundingClientRect().right * (zoomInRect ? 1 : 1.45) > window.innerWidth + 2,
+  };
+  rng.value = "80";
+  rng.dispatchEvent(new Event("input", {bubbles: true}));
+  rng.dispatchEvent(new Event("change", {bubbles: true}));
+  const down80 = {
+    scaled: document.documentElement.classList.contains("bd-scaled"),
+    scaleVar: document.documentElement.style.getPropertyValue("--bd-card-scale"),
+    lbl: lbl.textContent,
+    rstDisabled: rst.disabled,
+  };
+  // Max 180% on 900x700 does not overflow horizontally past available width (900 - 290 sidebar).
+  rng.value = "180";
+  rng.dispatchEvent(new Event("input", {bubbles: true}));
+  const max180Narrow = {
+    qaRightScaled: Math.round(qa.getBoundingClientRect().right * (zoomInRect ? 1 : 1.8)),
+    availW: window.innerWidth - 290,
+  };
+
+  // Click Reset -> snaps back to 100%, disables Reset, removes bd-scaled & --bd-card-scale.
+  rst.click();
+  document.querySelector("#bd-panel .bd-head [data-act=toggle]").click();
+  const qaWidthClosed = Math.round(qa.getBoundingClientRect().width);
+  document.querySelector("#bd-panel .bd-tab").click();
+  document.querySelector("#bd-panel [data-act=toggle-adv]").click();
+  const afterReset = {
+    val: rng.value, lbl: lbl.textContent, rstDisabled: rst.disabled,
+    scaled: document.documentElement.classList.contains("bd-scaled"),
+    scaleVar: document.documentElement.style.getPropertyValue("--bd-card-scale"),
+    qaWidth: qaWidthClosed,
+  };
+
+  // Toggle fill_screen OFF in Advanced -> bd-fill removed, objectFit contain, sends command.
+  document.querySelector("#bd-panel input[data-key=fill_screen]").click();
+  const afterFillOff = {
+    hasFill: document.documentElement.classList.contains("bd-fill"),
+    objectFit: getComputedStyle(document.querySelector("#bd-layer video")).objectFit,
+  };
+
+  // Manual scale works in Side-by-side, clears during Peek/Break/Hide, restores after, and never scales Overview.
+  backdrop.start({on:true, plate:true, lite:false, picture:true, panel:false, side_by_side:true, auto_scale:false, card_scale:130,
+    url:"https://example.com/v.webm", kind:"video", src:"", start:0, strength:30, plate_opacity:70, volume:50, paused:true, title:"Vid", recent:[]});
+  const sideScale = document.documentElement.style.getPropertyValue("--bd-card-scale");
+  backdrop.peek(true);
+  const peekScaled = document.documentElement.classList.contains("bd-scaled");
+  backdrop.peek(false);
+  const afterPeekScale = document.documentElement.style.getPropertyValue("--bd-card-scale");
+  backdrop.start({on:true, plate:false, lite:false, picture:true, panel:false, side_by_side:false, auto_scale:false, card_scale:130,
+    url:"https://example.com/v.webm", kind:"video", src:"", start:0, strength:30, plate_opacity:70, volume:50, paused:true, title:"Vid", recent:[]});
+  const overManualScaled = document.documentElement.classList.contains("bd-scaled");
+
+  return { hiddenWhileAuto, afterUncheck, up145, down80, max180Narrow, afterReset, afterFillOff, sideScale, peekScaled, afterPeekScale, overManualScaled, cmds: window._scmds.slice() };
+})()""")
+assert r_manual["hiddenWhileAuto"] is True, r_manual
+assert r_manual["afterUncheck"] == {"hidden": False, "val": "100", "lbl": "100%", "rstDisabled": True, "scaled": False}, r_manual
+assert r_manual["up145"]["scaled"] is True and r_manual["up145"]["scaleVar"] == "1.450" and r_manual["up145"]["lbl"] == "145%" and not r_manual["up145"]["rstDisabled"], r_manual
+assert r_manual["up145"]["volText"] == "42%" and abs(r_manual["up145"]["popW"] - 480) <= 3 and not r_manual["up145"]["qaOverflow"], r_manual
+assert r_manual["down80"] == {"scaled": True, "scaleVar": "0.800", "lbl": "80%", "rstDisabled": False}, r_manual
+assert r_manual["max180Narrow"]["qaRightScaled"] <= r_manual["max180Narrow"]["availW"] + 2, r_manual
+assert r_manual["afterReset"] == {"val": "100", "lbl": "100%", "rstDisabled": True, "scaled": False, "scaleVar": "", "qaWidth": 760}, r_manual
+assert r_manual["afterFillOff"] == {"hasFill": False, "objectFit": "contain"}, r_manual
+assert r_manual["sideScale"] == "1.300" and r_manual["peekScaled"] is False and r_manual["afterPeekScale"] == "1.300" and r_manual["overManualScaled"] is False, r_manual
+assert 'backdrop:set:{"card_scale":145}' in r_manual["cmds"] and 'backdrop:set:{"card_scale":80}' in r_manual["cmds"], r_manual
+assert 'backdrop:set:{"card_scale":100}' in r_manual["cmds"] and 'backdrop:set:{"fill_screen":false}' in r_manual["cmds"], r_manual
 
 view_scale.close()
 

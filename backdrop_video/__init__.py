@@ -31,6 +31,9 @@ TIKTOK_ID = re.compile(r"tiktok\.com/@[^/]+/video/(\d+)", re.I)
 MAX_STREAMS = 4
 MAX_SIDE_STREAMS = 3
 SIDE_MIN_WIDTH = 18
+CARD_SCALE_MIN = 70
+CARD_SCALE_MAX = 180
+CARD_SCALE_DEFAULT = 100
 MAX_FOLDERS = 30
 MAX_FOLDER_ITEMS = 50
 OTHER_ADDONS = [
@@ -40,13 +43,14 @@ OTHER_ADDONS = [
 ]
 DONATE_URL = "https://ko-fi.com/wheresmydong"  # Support link shown in Settings
 DEFAULTS = {"url": "", "urls": [], "muted": [], "on": False, "strength": 30, "plate_opacity": 70,
-            "true_transparency": False, "auto_scale": True, "side_by_side": False, "side_position": "right",
+            "true_transparency": False, "auto_scale": True, "fill_screen": True, "card_scale": CARD_SCALE_DEFAULT,
+            "side_by_side": False, "side_position": "right",
             "side_width": 38, "peek_key": "P", "dialog_shortcut": "Ctrl+Shift+B", "volume": 50, "time": 0,
             "paused": False, "picture": True, "panel": False, "quality": "auto", "multi_fps": "auto",
             "suppress_ytdlp_prompt": False, "title": "", "recent": [], "folders": [], "album_pos": {},
             "held": [], "volumes": {}, "speeds": {}, "quick_links": [], "break_minutes": 0, "stay_signed_in": False,
             "convert_links": [],  # YouTube links that play only on YouTube: next time they go straight to the converter
-            "end_mode": "upnext", "queue": [], "shuffle": {}}
+            "end_mode": "upnext", "queue": [], "shuffle": {}, "yt_recent": []}
 VALID_SPEEDS = (0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
 _PEEK_PUNCT = frozenset("`-=[]\\;',./")
 PEEK_KEY_CHOICES = [("P (default)", "P"), ("` (Backtick)", "`"), ("O", "O"), ("K", "K"), ("L", "L"),
@@ -58,6 +62,12 @@ def _norm_speed(v) -> float:
         clamped = max(0.5, min(2.0, float(v)))
         return min(VALID_SPEEDS, key=lambda x: abs(x - clamped))
     return 1.0
+
+
+def _norm_card_scale(v) -> int:
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+        return max(CARD_SCALE_MIN, min(CARD_SCALE_MAX, int(round(v))))
+    return CARD_SCALE_DEFAULT
 
 
 def _norm_peek_key(v) -> str:
@@ -139,6 +149,8 @@ _yt_embed = set()  # YouTube links played by YouTube's own player this session (
 _yt_live = set()  # YouTube links that turned out to be live streams (the converter plays those)
 _yt_retried = {}  # link -> when its direct files were last looked up again after an error
 _upnext_looking = set()  # links whose YouTube "Up next" is being read
+_advancing = set()  # links currently looking up their next video in advance()
+_yt_recent_seeded = False
 NEED_HELPER = "To play it in Anki, download the free yt-dlp helper in Tools → Backdrop Video…"
 
 
@@ -469,7 +481,28 @@ def youtube_sign_in() -> None:
     tooltip("Sign in to YouTube here once. YouTube's suggestions in Up next will then be picked for you.", period=6000)
 
 
+def _ensure_yt_recent_seeded() -> None:
+    global _yt_recent_seeded
+    if _yt_recent_seeded:
+        return
+    _yt_recent_seeded = True
+    try:
+        live.seed_yt_recent(conf().get("yt_recent"))
+    except Exception:
+        pass
+
+
+def _persist_yt_recent() -> None:
+    cur = live.yt_recent()
+    try:
+        if cur != (conf().get("yt_recent") or []):
+            save(yt_recent=cur)
+    except Exception:
+        pass
+
+
 def on_profile_did_open() -> None:
+    _ensure_yt_recent_seeded()
     if not conf().get("stay_signed_in"):
         shutil.rmtree(_signin_dir(), ignore_errors=True)
 
@@ -878,6 +911,9 @@ def _prefetch_up_next(url: str) -> None:
     """Read YouTube or Bilibili Up next for the playing video in the background, then redraw the panel line."""
     if url in _upnext_looking:
         return
+    _ensure_yt_recent_seeded()
+    for active_u in active_urls():
+        _note_played(active_u)
     is_bili = live.is_bilibili(url) and bool(live.bilibili_bvid(url))
     if not is_bili:
         _check_youtube_login()
@@ -1045,8 +1081,9 @@ def exit_break() -> None:
 def state(plate: bool) -> dict:
     c = conf()
     urls = active_urls(c)
-    s = {k: c[k] for k in ("url", "strength", "plate_opacity", "true_transparency", "auto_scale", "side_by_side",
-                           "side_width", "volume", "paused", "picture", "panel", "quality", "title", "recent")}
+    s = {k: c[k] for k in ("url", "strength", "plate_opacity", "true_transparency", "auto_scale", "fill_screen",
+                           "side_by_side", "side_width", "volume", "paused", "picture", "panel", "quality", "title", "recent")}
+    s["card_scale"] = _norm_card_scale(c.get("card_scale", CARD_SCALE_DEFAULT))
     s["side_position"] = _norm_side_pos(c.get("side_position"))
     s["peek_key"] = _norm_peek_key(c.get("peek_key", "P"))
     s["folders"] = _sanitize_folders(c.get("folders"))
@@ -1538,6 +1575,7 @@ def go_yt(url: str) -> None:
         if c["on"] and url in active_urls(c):
             if title and not live.yt_list(url):
                 set_title(title, url)
+            _persist_yt_recent()
             refresh()
             if _end_mode(c) in UP_NEXT_MODES:
                 _prefetch_up_next(url)
@@ -1560,6 +1598,9 @@ def advance(url: str, natural: bool = True) -> None:
     c = conf()
     if not c["on"] or url not in active_urls(c):
         return
+    _ensure_yt_recent_seeded()
+    for active_u in active_urls(c):
+        _note_played(active_u)
     q = _queue(c)
     if q:
         save(queue=q[1:])
@@ -1577,7 +1618,15 @@ def advance(url: str, natural: bool = True) -> None:
     if alb and alb["count"] > 1 and (alb["index"] + 1 < alb["count"] or mode == "repeat"):
         return switch_album(url, 1)
     if mode in UP_NEXT_MODES and live.is_bilibili(url) and live.bilibili_bvid(url):
+        if url in _advancing:
+            return
+        _advancing.add(url)
+
         def done_bili(fut):
+            _advancing.discard(url)
+            c2 = conf()
+            if not c2["on"] or url not in active_urls(c2):
+                return
             try:
                 nxt_u, nxt_t = fut.result()
             except Exception:
@@ -1587,7 +1636,7 @@ def advance(url: str, natural: bool = True) -> None:
             elif natural:
                 _js_repeat(url)
             else:
-                nxt = _next_saved(c, url)
+                nxt = _next_saved(c2, url)
                 if nxt:
                     _swap_to(url, nxt["url"], nxt["title"])
                 else:
@@ -1596,9 +1645,16 @@ def advance(url: str, natural: bool = True) -> None:
         mw.taskman.run_in_background(lambda: live.bili_up_next(url), done_bili)
         return
     if mode in UP_NEXT_MODES and live.is_youtube(url):
+        if url in _advancing:
+            return
+        _advancing.add(url)
         _check_youtube_login()
 
         def done(fut):
+            _advancing.discard(url)
+            c2 = conf()
+            if not c2["on"] or url not in active_urls(c2):
+                return
             try:
                 vid, title = fut.result()
             except Exception:
@@ -1830,8 +1886,10 @@ def check_live(urls: list) -> None:
 
 
 def _note_played(url: str) -> None:
+    _ensure_yt_recent_seeded()
     if live.is_youtube(url):
         live.note_yt_played(url)
+        _persist_yt_recent()
     elif live.is_bilibili(url):
         live.note_bili_played(url)
 
@@ -2083,13 +2141,16 @@ def apply(changes: dict) -> None:
             unsave_item.get("folder", ""), unsave_item.get("url", "")
         ) or folder_changed
     flags = {k: v for k, v in changes.items()
-             if k in ("on", "paused", "picture", "panel", "true_transparency", "auto_scale", "side_by_side") and isinstance(v, bool)}
+             if k in ("on", "paused", "picture", "panel", "true_transparency", "auto_scale", "fill_screen", "side_by_side") and isinstance(v, bool)}
     if flags.get("on"):
         flags["paused"] = False
     numbers = {k: max(0, min(100, int(v))) for k, v in changes.items()
                if k in ("strength", "plate_opacity", "volume") and isinstance(v, (int, float))
                and not isinstance(v, bool) and math.isfinite(v)}
     extra = {}
+    cs = changes.get("card_scale")
+    if isinstance(cs, (int, float)) and not isinstance(cs, bool) and math.isfinite(cs):
+        extra["card_scale"] = _norm_card_scale(cs)
     sw = changes.get("side_width")
     if isinstance(sw, (int, float)) and not isinstance(sw, bool) and math.isfinite(sw):
         extra["side_width"] = max(SIDE_MIN_WIDTH, min(65, int(sw)))
@@ -2155,12 +2216,14 @@ def apply(changes: dict) -> None:
         extra["held"] = [u for u in changes["held"] if isinstance(u, str) and u in active][:MAX_STREAMS]
     save(**flags, **numbers, **extra)
     if _dialog is not None:
-        for key in ("true_transparency", "side_by_side", "auto_scale"):
+        for key in ("true_transparency", "side_by_side", "auto_scale", "fill_screen"):
             if key in flags:
                 cb = getattr(_dialog, key)
                 cb.blockSignals(True)
                 cb.setChecked(flags[key])
                 cb.blockSignals(False)
+        if "auto_scale" in flags or "card_scale" in extra:
+            _dialog._sync_card_scale_ui(conf())
     target_new = url or added_url
     if (target_new or played_multi or removed_url or forgot_recent or folder_changed
             or "on" in flags or "side_by_side" in flags or "urls" in extra
@@ -2253,7 +2316,7 @@ def clipboard_link() -> str:
 class BackdropDialog(QDialog):
     def __init__(self):
         super().__init__(mw)
-        from aqt.qt import QAbstractItemView, QGroupBox, QListWidget
+        from aqt.qt import QAbstractItemView, QGroupBox, QListWidget, QWidget
         self.setWindowTitle("Backdrop Video")
         self.resize(780, 440)
         self._syncing = False
@@ -2342,6 +2405,10 @@ class BackdropDialog(QDialog):
         self.true_transparency.setChecked(bool(c.get("true_transparency")))
         self.true_transparency.setToolTip("Also fade study card blur and border as you slide Study card down.")
         self.true_transparency.toggled.connect(lambda v: self.live(true_transparency=bool(v)))
+        self.fill_screen = QCheckBox("Fill screen (crop to fit)")
+        self.fill_screen.setChecked(bool(c.get("fill_screen", True)))
+        self.fill_screen.setToolTip("Fill the whole background edge-to-edge in Backdrop mode (trims a little top/bottom or sides when the window shape differs from the video). Uncheck for zero crop.")
+        self.fill_screen.toggled.connect(lambda v: self.live(fill_screen=bool(v)))
         self.side_by_side = QCheckBox("Side by side (split view)")
         self.side_by_side.setChecked(bool(c.get("side_by_side")))
         self.side_by_side.setToolTip("Show up to 3 videos in a resizable pane beside your cards instead of behind them (auto-fits vertical TikTok/Shorts).")
@@ -2354,7 +2421,28 @@ class BackdropDialog(QDialog):
         self.auto_scale = QCheckBox("Auto-scale card with window")
         self.auto_scale.setChecked(bool(c.get("auto_scale", True)))
         self.auto_scale.setToolTip("Proportionally scale review cards up as the window gets larger (stays at 100% on smaller windows).")
-        self.auto_scale.toggled.connect(lambda v: self.live(auto_scale=bool(v)))
+        self.auto_scale.toggled.connect(self._toggle_auto_scale)
+        self.card_scale_box = QWidget()
+        cs_lay = QHBoxLayout(self.card_scale_box)
+        cs_lay.setContentsMargins(0, 0, 0, 0)
+        cs_lay.addWidget(QLabel("Card size"))
+        self.card_scale = QSlider(Qt.Orientation.Horizontal)
+        self.card_scale.setRange(CARD_SCALE_MIN, CARD_SCALE_MAX)
+        self.card_scale.setSingleStep(5)
+        self.card_scale.setPageStep(10)
+        self.card_scale.setAccessibleName("Card size")
+        self.card_scale.setValue(_norm_card_scale(c.get("card_scale", CARD_SCALE_DEFAULT)))
+        self.card_scale.valueChanged.connect(self._set_card_scale)
+        self.card_scale_lbl = QLabel("100%")
+        self.card_scale_lbl.setMinimumWidth(36)
+        self.card_scale_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.card_scale_reset = QPushButton("Reset")
+        self.card_scale_reset.setAutoDefault(False)
+        self.card_scale_reset.setToolTip("Reset card size to Anki's normal 100%")
+        self.card_scale_reset.clicked.connect(lambda: self._set_card_scale(CARD_SCALE_DEFAULT))
+        cs_lay.addWidget(self.card_scale, 1)
+        cs_lay.addWidget(self.card_scale_lbl)
+        cs_lay.addWidget(self.card_scale_reset)
         self.peek_key = QComboBox()
         for label, value in PEEK_KEY_CHOICES:
             self.peek_key.addItem(label, value)
@@ -2425,9 +2513,11 @@ class BackdropDialog(QDialog):
         form.addRow("Backdrop", self.labelled(self.strength, "Faint", "Clear"))
         form.addRow("Study card", self.labelled(self.plate_opacity, "Clear", "Solid"))
         form.addRow("", self.true_transparency)
+        form.addRow("", self.fill_screen)
         form.addRow("", self.side_by_side)
         form.addRow("Side position", self.side_position)
         form.addRow("", self.auto_scale)
+        form.addRow("", self.card_scale_box)
         form.addRow("Volume", self.volume)
         form.addRow("Stream quality", self.quality)
         form.addRow("Frame rate", self.fps)
@@ -2473,6 +2563,35 @@ class BackdropDialog(QDialog):
         if self._syncing:
             return
         apply({"side_by_side": bool(on)})
+
+    def _toggle_auto_scale(self, on: bool) -> None:
+        if self._syncing:
+            return
+        self.live(auto_scale=bool(on))
+        self._sync_card_scale_ui(conf())
+
+    def _set_card_scale(self, v: int) -> None:
+        if self._syncing:
+            return
+        val = _norm_card_scale(v)
+        if self.card_scale.value() != val:
+            self.card_scale.blockSignals(True)
+            self.card_scale.setValue(val)
+            self.card_scale.blockSignals(False)
+        self.card_scale_lbl.setText(f"{val}%")
+        self.card_scale_reset.setEnabled(val != CARD_SCALE_DEFAULT)
+        self.live(card_scale=val)
+
+    def _sync_card_scale_ui(self, c: dict) -> None:
+        val = _norm_card_scale(c.get("card_scale", CARD_SCALE_DEFAULT))
+        auto = bool(c.get("auto_scale", True))
+        self.card_scale_box.setVisible(not auto)
+        if self.card_scale.value() != val:
+            self.card_scale.blockSignals(True)
+            self.card_scale.setValue(val)
+            self.card_scale.blockSignals(False)
+        self.card_scale_lbl.setText(f"{val}%")
+        self.card_scale_reset.setEnabled(val != CARD_SCALE_DEFAULT)
 
     def _open_more_addons(self) -> None:
         from aqt.qt import QMenu
@@ -2537,13 +2656,14 @@ class BackdropDialog(QDialog):
                     widget.blockSignals(True)
                     widget.setValue(val)
                     widget.blockSignals(False)
-            for attr in ("true_transparency", "side_by_side", "auto_scale"):
+            for attr in ("true_transparency", "fill_screen", "side_by_side", "auto_scale"):
                 cb = getattr(self, attr)
                 want = bool(c.get(attr))
                 if cb.isChecked() != want:
                     cb.blockSignals(True)
                     cb.setChecked(want)
                     cb.blockSignals(False)
+            self._sync_card_scale_ui(c)
             q_idx = self.quality.findData(c["quality"])
             if q_idx >= 0 and self.quality.currentIndex() != q_idx:
                 self.quality.blockSignals(True)

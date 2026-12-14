@@ -117,6 +117,11 @@
   transform: scale(1);
 }
 
+:root.bd-fill:not(.bd-side) #bd-layer.bd-n1 > .bd-slot:not(.bd-no-cover) > video,
+:root.bd-fill:not(.bd-side) #bd-layer.bd-n1 > .bd-slot:not(.bd-no-cover) > .bd-still {
+  object-fit: cover;
+}
+
 /* Centered reading card with frosted glass on ::before so #qa never traps position:fixed popups/tooltips. */
 :root.bd-on.bd-plate:not(.bd-nopic):not(.bd-side) #qa {
   position: relative;
@@ -1438,6 +1443,38 @@
 #bd-panel .bd-adv-sep {
   margin: 9px 0;
   border-top: 1px solid var(--bd-surface-line);
+}
+#bd-panel .bd-card-size-wrap {
+  margin: -2px 0 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--bd-bg);
+  border: 1px solid var(--bd-surface-line);
+}
+#bd-panel .bd-card-size-wrap[hidden] {
+  display: none;
+}
+#bd-panel .bd-card-size-wrap .bd-slider {
+  margin-bottom: 0;
+}
+#bd-panel .bd-size-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+#bd-panel .bd-mini-btn {
+  padding: 1px 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--bd-dim);
+  background: var(--bd-surface);
+  border: 1px solid var(--bd-line);
+  border-radius: 5px;
+}
+#bd-panel .bd-mini-btn:not(:disabled):hover {
+  background: var(--bd-hover);
+  color: var(--bd-fg);
 }
 #bd-panel .bd-quality .bd-card-head {
   margin-bottom: 6px;

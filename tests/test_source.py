@@ -1248,4 +1248,125 @@ assert store["peek_key"] == "O" and store["side_position"] == "left" and store["
 ns["apply"]({"peek_key": "", "side_position": "bogus"})
 assert store["peek_key"] == "" and store["side_position"] == "left"
 assert ns["_norm_peek_key"]("badkey!") == "P" and ns["_norm_peek_key"]("`") == "`" and ns["_norm_peek_key"]("f8") == "F8"
+
+# fill_screen and manual card_scale validation & defaults.
+store.clear()
+_dc2 = ns["conf"]()
+assert _dc2["fill_screen"] is True and _dc2["card_scale"] == 100, _dc2
+assert ns["state"](True)["fill_screen"] is True and ns["state"](True)["card_scale"] == 100
+ns["apply"]({"fill_screen": False, "card_scale": 135})
+assert store["fill_screen"] is False and store["card_scale"] == 135
+assert ns["state"](True)["fill_screen"] is False and ns["state"](True)["card_scale"] == 135
+ns["apply"]({"fill_screen": "no", "card_scale": 10})
+assert store["fill_screen"] is False and store["card_scale"] == 70
+ns["apply"]({"card_scale": 500})
+assert store["card_scale"] == 180
+for _bad_cs in (True, float("nan"), float("inf"), "big"):
+    ns["apply"]({"card_scale": _bad_cs})
+    assert store["card_scale"] == 180, _bad_cs
+ns["apply"]({"fill_screen": True, "card_scale": 100})
+assert store["fill_screen"] is True and store["card_scale"] == 100
+
+# Audited Up Next edge cases: single-fetch least-recently-watched fallback, malformed JSON, persistent yt_recent,
+# multi-slot exclusion, stale advance() guard, rapid double-skip guard, and Bilibili least-recently-watched fallback.
+live._yt_recent.clear()
+live._yt_history.clear()
+live._up_next.clear()
+live._up_next_fallback.clear()
+live._from_creator.clear()
+live.seed_yt_recent(["OLD_VID_001", "MID_VID_002", "NEW_VID_003", "bad!", "MID_VID_002"])
+assert live.yt_recent() == ["OLD_VID_001", "NEW_VID_003", "MID_VID_002"], live.yt_recent()
+
+_orig_open_audit = live.urllib.request.urlopen
+_orig_tm_audit = aqt.mw.taskman
+_prev_yt_up_next_audit = live.yt_up_next
+try:
+    live.yt_up_next = _real_up_next
+    _fetch_calls = []
+
+    def _audit_open(req, timeout=0):
+        u = getattr(req, "full_url", str(req))
+        _fetch_calls.append(u)
+        if "CUR_VID_004" in u:
+            # Malformed ytInitialData JSON must not crash; end-screen candidates all already in _yt_recent.
+            body = ('<script>var ytInitialPlayerResponse = ' + _json.dumps({"endscreen": {"endscreenRenderer": {"elements": [
+                {"endscreenElementRenderer": {"style": "VIDEO", "endpoint": {"watchEndpoint": {"videoId": "NEW_VID_003"}}, "title": {"simpleText": "New"}}},
+                {"endscreenElementRenderer": {"style": "VIDEO", "endpoint": {"watchEndpoint": {"videoId": "OLD_VID_001"}}, "title": {"simpleText": "Oldest"}}},
+            ]}}}) + ';</script><script>var ytInitialData = {broken json!;</script>')
+            return _Resp(body)
+        if "SLOT_1_AAAA" in u:
+            body = '<script>var ytInitialPlayerResponse = ' + _json.dumps({"endscreen": {"endscreenRenderer": {"elements": [
+                {"endscreenElementRenderer": {"style": "VIDEO", "endpoint": {"watchEndpoint": {"videoId": "SLOT_2_BBBB"}}, "title": {"simpleText": "Slot 2"}}},
+                {"endscreenElementRenderer": {"style": "VIDEO", "endpoint": {"watchEndpoint": {"videoId": "FRESH_CCCCC"}}, "title": {"simpleText": "Fresh"}}},
+            ]}}}) + ';</script><script>var ytInitialData = {};</script>'
+            return _Resp(body)
+        return _Resp('<script>var ytInitialPlayerResponse = {};</script><script>var ytInitialData = {};</script>')
+
+    live.urllib.request.urlopen = _audit_open
+    # All candidates in _yt_recent -> picks least-recently-watched (OLD_VID_001) in ONE fetch (no second fetch).
+    assert _real_up_next("https://www.youtube.com/watch?v=CUR_VID_004") == ("OLD_VID_001", "Oldest")
+    assert len(_fetch_calls) == 1, _fetch_calls
+    assert live.cached_up_next("https://www.youtube.com/watch?v=CUR_VID_004") == ("OLD_VID_001", "Oldest")
+
+    # Persistent yt_recent via _note_played + seed_yt_recent across simulated restart.
+    store.clear()
+    ns["_yt_recent_seeded"] = False
+    live._yt_recent.clear()
+    ns["_note_played"]("https://www.youtube.com/watch?v=PERSIST_001")
+    ns["_note_played"]("https://www.youtube.com/watch?v=PERSIST_002")
+    assert store["yt_recent"] == ["PERSIST_001", "PERSIST_002"], store["yt_recent"]
+    live._yt_recent.clear()
+    ns["_yt_recent_seeded"] = False
+    ns["_ensure_yt_recent_seeded"]()
+    assert live.yt_recent() == ["PERSIST_001", "PERSIST_002"], live.yt_recent()
+
+    # Multi-slot exclusion + stale advance() callback & rapid double-skip guard.
+    store.clear()
+    live._yt_recent.clear()
+    live._up_next.clear()
+    live._up_next_fallback.clear()
+    ns["_advancing"].clear()
+    ns["apply"]({"play_urls": ["https://www.youtube.com/watch?v=SLOT_1_AAAA", "https://www.youtube.com/watch?v=SLOT_2_BBBB"]})
+    _pending = []
+    aqt.mw.taskman = types.SimpleNamespace(run_in_background=lambda task, done: _pending.append((task, done)))
+    ns["advance"]("https://www.youtube.com/watch?v=SLOT_1_AAAA", natural=False)
+    ns["advance"]("https://www.youtube.com/watch?v=SLOT_1_AAAA", natural=False)  # rapid second click ignored
+    assert len(_pending) == 1, _pending
+    assert "SLOT_2_BBBB" in live.yt_recent(), live.yt_recent()
+
+    # Simulate turning Backdrop off before the background callback completes -> must NOT re-enable or hijack!
+    class _DoneFut:
+        def __init__(self, res): self._r = res
+        def result(self): return self._r
+
+    ns["apply"]({"on": False})
+    _task, _done = _pending[0]
+    _res = _task()
+    assert _res == ("FRESH_CCCCC", "Fresh"), _res  # skipped active SLOT_2_BBBB
+    _done(_DoneFut(_res))
+    assert store["on"] is False and "https://www.youtube.com/watch?v=FRESH_CCCCC" not in ns["active_urls"](), store
+    assert "https://www.youtube.com/watch?v=SLOT_1_AAAA" not in ns["_advancing"]
+
+    # Bilibili least-recently-watched fallback when all related items are already in _bili_recent.
+    live._bili_up_next.clear()
+    live._bili_recent.clear()
+    live.note_bili_played("https://www.bilibili.com/video/BV1Oldest001/")
+    live.note_bili_played("https://www.bilibili.com/video/BV1Newer0002/")
+    live.urllib.request.urlopen = lambda req, timeout=0: _Resp(
+        _json.dumps({"data": [{"bvid": "BV1Newer0002", "title": "Newer"}, {"bvid": "BV1Oldest001", "title": "Oldest"}]})
+        if "related" in getattr(req, "full_url", str(req)) else _Resp("{}")
+    )
+    assert live.bili_up_next("https://www.bilibili.com/video/BV1Cur000003/") == ("https://www.bilibili.com/video/BV1Oldest001/", "Oldest")
+finally:
+    live.urllib.request.urlopen = _orig_open_audit
+    aqt.mw.taskman = _orig_tm_audit
+    live.yt_up_next = _prev_yt_up_next_audit
+    live._yt_recent.clear()
+    live._yt_history.clear()
+    live._up_next.clear()
+    live._up_next_fallback.clear()
+    live._from_creator.clear()
+    live._bili_up_next.clear()
+    live._bili_recent.clear()
+    ns["_advancing"].clear()
 print("ok")

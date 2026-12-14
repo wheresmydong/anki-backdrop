@@ -7,6 +7,8 @@
     "plate_opacity": 70,
     "true_transparency": false,
     "auto_scale": true,
+    "fill_screen": true,
+    "card_scale": 100,
     "side_by_side": false,
     "side_position": "right",
     "side_width": 38,
