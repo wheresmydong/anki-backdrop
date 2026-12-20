@@ -914,8 +914,16 @@ try:
     # Up next picks play without filling Recent (it keeps the links you chose); the title still shows.
     assert all(r["url"] != "https://www.youtube.com/watch?v=NEXTvid0001" for r in store["recent"]), store["recent"]
     assert store["title"] == "Next one", store.get("title")
-    # Repeat plays it again; a link from the page that isn't playing does nothing.
+    # The old Settings "Repeat" becomes the repeat button's "one" (loop).
+    store.pop("repeat", None)
     store["end_mode"] = "repeat"
+    assert ns["conf"]()["repeat"] == "one" and ns["conf"]()["end_mode"] == "upnext"
+    store["end_mode"] = "upnext"
+    # Repeat one plays it again; a link from the page that isn't playing does nothing.
+    ns["on_js_message"]((False, None), "backdrop:repeat:one", None)
+    assert store["repeat"] == "one" and ns["state"](True)["repeat"] == "one" and not ns["state"](True)["repeat_list"]
+    ns["on_js_message"]((False, None), "backdrop:repeat:bogus", None)
+    assert store["repeat"] == "one"
     aqt.mw.state = "review"
     _evals.clear()
     cur = ns["active_urls"]()[0]
@@ -925,6 +933,7 @@ try:
     ns["on_js_message"]((False, None), "backdrop:ended:https://evil.example/", None)
     assert not _evals and ns["active_urls"]() == [cur]
     aqt.mw.state = "deckBrowser"
+    store["repeat"] = "off"
     # My queue & saved links: the next link in the folder it's saved in.
     store["end_mode"] = "saved"
     store["folders"] = [{"name": "Rain", "items": [{"url": "https://example.com/1.webm", "title": "One"},
@@ -932,10 +941,20 @@ try:
     ns["play_url"]("https://example.com/1.webm")
     ns["on_js_message"]((False, None), "backdrop:ended:https://example.com/1.webm", None)
     assert ns["active_urls"]() == ["https://example.com/2.webm"]
-    # Skip › moves on even in Repeat.
-    store["end_mode"] = "repeat"
+    # Skip › moves on even in repeat one.
+    store["repeat"] = "one"
     ns["on_js_message"]((False, None), "backdrop:skip:https://example.com/2.webm", None)
     assert ns["active_urls"]() == ["https://example.com/1.webm"]
+    # Shuffle (single videos): a random other link of the same folder, never the one playing.
+    store["repeat"] = "shuffle"
+    store["folders"][0]["items"].append({"url": "https://example.com/3.webm", "title": "Three"})
+    assert ns["state"](True)["up_next"]["title"].startswith("A random saved link")
+    ns["on_js_message"]((False, None), "backdrop:ended:https://example.com/1.webm", None)
+    assert ns["active_urls"]()[0] in ("https://example.com/2.webm", "https://example.com/3.webm"), ns["active_urls"]()
+    # "all" means nothing for a single video: it plays as "off" (Settings → When a video ends).
+    store["repeat"] = "all"
+    assert ns["state"](True)["repeat"] == "off"
+    store["repeat"] = "off"
     store["end_mode"] = "upnext"
 
     # Playlists: their own videos first (shuffle: a new order with the current one first), then Up next.

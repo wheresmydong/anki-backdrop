@@ -52,7 +52,10 @@ DEFAULTS = {"url": "", "urls": [], "muted": [], "on": False, "strength": 30, "pl
             "title": "", "recent": [], "folders": [], "album_pos": {},
             "held": [], "volumes": {}, "speeds": {}, "quick_links": [], "break_minutes": 0, "stay_signed_in": False,
             "convert_links": [],  # YouTube links that play only on YouTube: next time they go straight to the converter
-            "end_mode": "upnext", "queue": [], "shuffle": {}, "yt_recent": []}
+            "end_mode": "upnext", "queue": [], "shuffle": {}, "yt_recent": [],
+            # The repeat button (mini player): a list (playlist, album, Spotify) cycles off → all → one like Spotify;
+            # a single video cycles off (Settings → When a video ends) → one (loop) → shuffle (a random saved link).
+            "repeat": "off"}
 VALID_SPEEDS = (0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
 _PEEK_PUNCT = frozenset("`-=[]\\;',./")
 PEEK_KEY_CHOICES = [("P (default)", "P"), ("` (Backtick)", "`"), ("O", "O"), ("K", "K"), ("L", "L"),
@@ -102,7 +105,8 @@ def _norm_side_pos(v) -> str:
 # "upnext" (the default) plays the creator's own end-screen video first: YouTube's autoplay follows your whole watch
 # history (a calming video can lead to a lecture), the creator's picks keep the mood. "youtube" is autoplay only.
 END_MODES = [("Creator's picks, then YouTube's", "upnext"), ("YouTube's Up next", "youtube"),
-             ("My queue && saved links", "saved"), ("Repeat", "repeat")]
+             ("My queue && saved links", "saved")]
+REPEAT_MODES = ("off", "all", "one", "shuffle")
 UP_NEXT_MODES = ("upnext", "youtube")
 VALID_END_MODES = {v for _, v in END_MODES}
 MAX_QUEUE = 50
@@ -201,7 +205,12 @@ _live_pool = None  # at most 3 lookups at once
 def conf() -> dict:
     # Defaults fill keys missing from an older saved config; keys it no longer uses are dropped.
     saved = mw.addonManager.getConfig(__name__) or {}
-    return {**DEFAULTS, **{k: v for k, v in saved.items() if k in DEFAULTS}}
+    c = {**DEFAULTS, **{k: v for k, v in saved.items() if k in DEFAULTS}}
+    if c.get("end_mode") == "repeat":  # the old Settings choice is now the repeat button's "one"
+        c["end_mode"] = "upnext"
+        if "repeat" not in saved:
+            c["repeat"] = "one"
+    return c
 
 
 position = float(conf()["time"])  # seconds into the current video, so it resumes after a reload or restart
@@ -911,6 +920,44 @@ def _end_mode(c: dict = None) -> str:
     return m if m in VALID_END_MODES else "upnext"
 
 
+def _is_list(url: str) -> bool:
+    """A link with several things in a row (Spotify, a playlist, an album): Spotify-style repeat applies."""
+    if not url:
+        return False
+    if spotify.is_spotify_app(url):
+        return True
+    lst = (spotify.web_list(url) if spotify.is_spotify(url) else None) or live.yt_list(url)
+    if lst and lst.get("count", 0) > 1:
+        return True
+    alb = live.album(url)
+    return bool(alb and alb.get("count", 0) > 1)
+
+
+def _repeat_mode(c: dict, url: str) -> str:
+    """The repeat button's state for this link: lists know off/all/one, single videos off/one/shuffle."""
+    m = c.get("repeat")
+    m = m if m in REPEAT_MODES else "off"
+    if _is_list(url):
+        return "off" if m == "shuffle" else m
+    return "off" if m == "all" else m
+
+
+def _random_saved(c: dict, url: str) -> dict:
+    """Shuffle for a single video: a random link from the folder it's saved in (else Recent), not one played lately."""
+    import random
+    playing = set(active_urls(c))
+    lately = {u for u, _ in _play_history[-10:]}
+    pools = [f["items"] for f in _sanitize_folders(c.get("folders")) if any(it["url"] == url for it in f["items"])]
+    pools.append([r for r in (c.get("recent") or []) if isinstance(r, dict) and isinstance(r.get("url"), str)])
+    for items in pools:
+        fresh = [it for it in items if it["url"] != url and it["url"] not in playing and it["url"] not in lately]
+        cands = fresh or [it for it in items if it["url"] != url and it["url"] not in playing]
+        if cands:
+            it = random.choice(cands)
+            return {"url": it["url"], "title": it.get("title") or ""}
+    return {}
+
+
 def _next_saved(c: dict, url: str) -> dict:
     """The link after this one in the folder it's saved in (else in Recent), skipping ones already playing."""
     playing = set(active_urls(c))
@@ -969,23 +1016,28 @@ def _up_next_info(c: dict, url: str):
             "queued": len(q),
             "shuffle": bool(spotify.app_cached_state().get("shuffling")),
             "title": title,
-            "repeat": False,
+            "repeat": _repeat_mode(c, url) == "one",
             "spotify_app": True,
         }
     sp_lst = spotify.web_list(url) if spotify.is_spotify(url) else None
     lst = sp_lst or live.yt_list(url)
     alb = live.album(url)
     shuf = lst["shuffle"] if lst and lst["count"] > 1 else (False if len(q) >= 2 else None)
-    info = {"queued": len(q), "shuffle": shuf, "title": "", "repeat": False}
+    rep_mode = _repeat_mode(c, url)
+    info = {"queued": len(q), "shuffle": shuf, "title": "", "repeat": rep_mode == "one"}
     mode = _end_mode(c)
-    if q:
+    if rep_mode == "one":
+        pass  # "Repeats this one"
+    elif q:
         info["title"] = q[0]["title"] or q[0]["url"]
-    elif mode == "repeat":
-        info["repeat"] = True
-    elif lst and lst["count"] > 1 and not lst["at_end"]:
+    elif lst and lst["count"] > 1 and (not lst["at_end"] or rep_mode == "all"):
         info["title"] = lst["next_title"]
-    elif alb and alb["count"] > 1 and alb["index"] + 1 < alb["count"]:
-        info["title"] = f"Video {alb['index'] + 2} of {alb['count']}"
+    elif sp_lst and sp_lst["count"] > 1:
+        info["title"] = "Stops after this one"  # Spotify: the end of a playlist with repeat off
+    elif alb and alb["count"] > 1 and (alb["index"] + 1 < alb["count"] or rep_mode == "all"):
+        info["title"] = f"Video {(alb['index'] + 1) % alb['count'] + 1} of {alb['count']}"
+    elif rep_mode == "shuffle":
+        info["title"] = "A random saved link (shuffle)"
     elif mode in UP_NEXT_MODES and live.is_bilibili(url) and live.bilibili_bvid(url):
         nxt_u, nxt_t = live.cached_bili_up_next(url)
         if not nxt_u and (live.ready(url) or live.direct(url)):
@@ -1215,6 +1267,8 @@ def state(plate: bool) -> dict:
     s["queue_n"] = len(_queue(c))
     s["queue_view"] = _queue_view(c, urls[0]) if s["on"] else {"items": [], "is_spotify_app": False}
     s["up_next"] = _up_next_info(c, urls[0]) if s["on"] else None
+    s["repeat"] = _repeat_mode(c, urls[0]) if s["on"] else "off"
+    s["repeat_list"] = bool(s["on"] and _is_list(urls[0]))
     s["spotify_connected"] = bool(c.get("spotify_connected")) and spotify.app_installed()
     s["show_spotify_button"] = bool(c.get("show_spotify_button", True))
     s["show_mini_bar"] = bool(c.get("show_mini_bar", True))
@@ -1391,6 +1445,9 @@ def on_js_message(handled, message, context):
         return True, None
     if message.startswith("backdrop:prev:"):
         go_prev(message.split(":", 2)[2])
+        return True, None
+    if message.startswith("backdrop:repeat:"):
+        set_repeat(message.split(":", 2)[2])
         return True, None
     if message == "backdrop:reset":
         reset_all()
@@ -1889,6 +1946,10 @@ def _poll_spotify_once() -> None:
         sig = (bool(st.get("running")), st.get("state"), tid, st.get("cover") or "", st.get("bg") or "", st.get("bg_tint") or "", bool(st.get("shuffling")))
         sig_changed = sig != _spotify_last_sig
         expected = _spotify_last_pos + (now - _spotify_last_at if sig[1] == "playing" else 0.0)
+        dur = float(st.get("duration") or 0)
+        if (st.get("playing") and dur > 8 and pos >= dur - 2.0 and not _spotify_repeat_by_api
+                and _repeat_mode(conf(), "spotify:app") == "one"):
+            spotify.app_cmd("seek", 0)  # repeat one with only AppleScript: back to the start just before the end
         if sig_changed or abs(pos - expected) > 2.2:
             _spotify_last_sig = sig
             _spotify_last_pos = pos
@@ -1900,6 +1961,9 @@ def _poll_spotify_once() -> None:
                 _fetch_spotify_api_queue(force=sig_changed)
 
     mw.taskman.run_in_background(spotify.app_poll, done)
+
+
+_spotify_repeat_by_api = False  # Spotify itself repeats the song (Web API); else the poller does it
 
 
 def _sync_spotify_poller(want_on: bool) -> None:
@@ -1944,7 +2008,27 @@ def _restore_spotify_duck(blocking: bool = False) -> None:
 
 
 def _handle_spotify_cmd(cmd: str, val=None) -> None:
-    if cmd not in ("play", "pause", "toggle", "next", "prev", "seek", "volume", "shuffle"):
+    if cmd not in ("play", "pause", "toggle", "next", "prev", "seek", "volume", "shuffle", "repeat"):
+        return
+    if cmd == "repeat":
+        # Spotify's own repeat: off / context (the playlist) / track. The Web API knows all three (when connected);
+        # the app's AppleScript only on/off, so "one" there is kept by the poller (back to 0:00 near the end).
+        state = {"one": "track", "all": "context"}.get(val, "off")
+
+        def work():
+            if spotify.api_is_connected(ADDON_DIR) and spotify.api_set_repeat(ADDON_DIR, state):
+                return "api"
+            spotify.app_cmd("repeat", state != "off")
+            return "app"
+
+        def done_rep(fut):
+            global _spotify_repeat_by_api
+            try:
+                _spotify_repeat_by_api = fut.result() == "api"
+            except Exception:
+                _spotify_repeat_by_api = False
+
+        mw.taskman.run_in_background(work, done_rep)
         return
 
     def done(_fut):
@@ -2425,6 +2509,9 @@ def advance(url: str, natural: bool = True) -> None:
     _ensure_yt_recent_seeded()
     for active_u in active_urls(c):
         _note_played(active_u)
+    rep_mode = _repeat_mode(c, url)
+    if natural and rep_mode == "one":
+        return _js_repeat(url)  # repeat one: even a queued link waits (Skip › still moves on)
     q = _queue(c)
     if q:
         save(queue=q[1:])
@@ -2434,18 +2521,23 @@ def advance(url: str, natural: bool = True) -> None:
         return _swap_to(url, nxt["url"], nxt["title"])
     mode = _end_mode(c)
     if spotify.is_spotify_app(url):
-        if natural and mode == "repeat":
-            return _js_repeat(url)
         return _handle_spotify_cmd("next")
-    if natural and mode == "repeat":
-        return _js_repeat(url)
     sp_lst = spotify.web_list(url) if spotify.is_spotify(url) else None
     lst = sp_lst or live.yt_list(url)
-    if lst and lst["count"] > 1 and (not lst["at_end"] or mode == "repeat"):
+    if lst and lst["count"] > 1 and (not lst["at_end"] or rep_mode == "all"):
+        return switch_album(url, 1)
+    if sp_lst and sp_lst["count"] > 1:
+        # Like Spotify with repeat off: the last song ends, the playlist goes back to its first song, paused.
+        if natural:
+            save(held=list(dict.fromkeys([*(c.get("held") or []), url])))
         return switch_album(url, 1)
     alb = live.album(url)
-    if alb and alb["count"] > 1 and (alb["index"] + 1 < alb["count"] or mode == "repeat"):
+    if alb and alb["count"] > 1 and (alb["index"] + 1 < alb["count"] or rep_mode == "all"):
         return switch_album(url, 1)
+    if rep_mode == "shuffle":
+        pick = _random_saved(c, url)
+        if pick:
+            return _swap_to(url, pick["url"], pick["title"])
     if mode in UP_NEXT_MODES and live.is_bilibili(url) and live.bilibili_bvid(url):
         if url in _advancing:
             return
@@ -2502,6 +2594,17 @@ def advance(url: str, natural: bool = True) -> None:
         return _swap_to(url, nxt["url"], nxt["title"])
     if natural:
         _js_repeat(url)
+
+
+def set_repeat(mode: str) -> None:
+    """The repeat button: remember the choice; the Spotify app is told to repeat in its own way."""
+    if mode not in REPEAT_MODES:
+        return
+    save(repeat=mode)
+    urls = active_urls()
+    if urls and spotify.is_spotify_app(urls[0]):
+        _handle_spotify_cmd("repeat", mode)
+    refresh()
 
 
 def _js_repeat(url: str) -> None:
@@ -3542,7 +3645,8 @@ class BackdropDialog(QDialog):
         self.end_mode.setCurrentIndex(max(0, self.end_mode.findData(_end_mode(c))))
         self.end_mode.setToolTip("What plays when a video ends. Your queue (right-click a saved link) always plays first.\n"
                                  "Creator's picks: the videos the creator shows at the end of theirs (they keep the mood),\n"
-                                 "else YouTube's Up next, which follows your whole watch history.")
+                                 "else YouTube's Up next, which follows your whole watch history.\n"
+                                 "To loop or shuffle, use the repeat button in the mini player.")
         self.end_mode.currentIndexChanged.connect(lambda _i: (save(end_mode=self.end_mode.currentData()), refresh()))
 
         has_helper = os.path.exists(live.helper_path(ADDON_DIR))

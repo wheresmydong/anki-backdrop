@@ -10,3 +10,4 @@ Most controls live in the study sidebar and **Tools → Backdrop Video…**.
 - **`show_spotify_button`**: Set to `false` (or uncheck in **Tools → Backdrop Video…**) to hide the Spotify button in the sidebar.
 - **`show_mini_bar`** and **`mini_position`**: Show or hide the compact bottom-corner scrubber widget and choose `"right"` *(default)* or `"left"`.
 - **`spotify_client_id`**: Optional 32-character Spotify Developer app Client ID for syncing your live Spotify Desktop App & phone Up Next queue via OAuth PKCE (can also be set via the guided **Connect Live Queue (optional)…** dialog; never includes a Client Secret).
+- **`repeat`**: the repeat button in the mini player (normally you just click it). For a playlist or Spotify: `"off"` *(default; a Spotify playlist stops after its last song)*, `"all"` or `"one"`. For a single video: `"off"` (Settings → When a video ends), `"one"` (loop) or `"shuffle"` (a random link from the same saved folder).

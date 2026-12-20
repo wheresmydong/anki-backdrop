@@ -378,7 +378,9 @@ window.backdrop = (() => {
           return seekSlotTo(slot, slot.time);
         }
         slot.lastDropTime = undefined;
-        if (slot.album) return albumStep(slot, 1);  // an album plays its next video (after the last: the first)
+        // An album plays its next video (after the last: the first only with repeat all; Python decides then).
+        if (slot.album && !(cfg.repeat === "one" && slots[0] === slot)
+            && (slot.album.index + 1 < slot.album.count || cfg.repeat === "all")) return albumStep(slot, 1);
         endOf(slot);
       });
     } else {
@@ -1297,6 +1299,8 @@ window.backdrop = (() => {
     volOff: '<path d="M11 5L6 9H2v6h4l5 4V5z M22 9l-6 6 M16 9l6 6"/>',
     close: '<path d="M9 6l6 6-6 6"/>',
     reset: '<path d="M4 12a8 8 0 1 0 2.4-5.7 M4 4v5h5"/>',
+    shuffle: '<path d="M16 3h5v5 M4 20L21 3 M21 16v5h-5 M15 15l6 6 M4 4l5 5"/>',
+    repeat: '<path d="M17 2l4 4-4 4 M3 11V10a4 4 0 0 1 4-4h14 M7 22l-4-4 4-4 M21 13v1a4 4 0 0 1-4 4H3"/>',
     spotify: '<circle cx="12" cy="12" r="9"/><path d="M7.8 9.8c2.9-.8 6.1-.6 8.6.7 M8.4 13c2.3-.6 4.9-.4 7 .6 M9.1 16c1.7-.4 3.6-.3 5.2.4"/>',
   };
   const svg = (name) => `<svg viewBox="0 0 24 24" aria-hidden="true">${ICON[name]}</svg>`;
@@ -1374,13 +1378,20 @@ window.backdrop = (() => {
         + `<button type="button" class="bd-mini-qbtn" data-act="mini-queue" aria-label="Show queue" title="Show queue">▲</button>`
         + `</div>`
         + `<div class="bd-mini-ctrl">`
-        + `<button type="button" class="bd-mini-ico" data-act="mini-prev" aria-label="Previous video or song" title="Previous">⏮</button>`
+        + `<button type="button" class="bd-mini-mode bd-mini-shuffle" data-act="mini-shuffle" aria-label="Shuffle" title="Shuffle" hidden>${svg("shuffle")}</button>`
+        + `<button type="button" class="bd-mini-ico" data-act="mini-prev" aria-label="Previous video or song" title="Previous (restarts first, tap again to go back)">⏮</button>`
         + `<button type="button" class="bd-mini-skip" data-act="mini-back10" aria-label="Back 10 seconds" title="Back 10s">-10</button>`
         + `<button type="button" class="bd-mini-pause" data-act="mini-pause" aria-label="Pause" title="Pause">${svg("pause")}</button>`
         + `<span class="bd-mini-live" hidden><span class="bd-mini-dot"></span><span class="bd-mini-live-txt">Live</span></span>`
-        + `<input type="range" class="bd-mini-range" min="0" max="100" value="0" aria-label="Scrub position">`
         + `<button type="button" class="bd-mini-skip" data-act="mini-fwd10" aria-label="Forward 10 seconds" title="Forward 10s">+10</button>`
         + `<button type="button" class="bd-mini-ico" data-act="mini-next" aria-label="Next video or song" title="Next">⏭</button>`
+        + `<button type="button" class="bd-mini-mode bd-mini-repeat" data-act="mini-repeat" aria-label="Repeat" title="Repeat">${svg("repeat")}</button>`
+        + `</div>`
+        + `<div class="bd-mini-seek" hidden>`
+        + `<span class="bd-mini-t bd-mini-t-now">0:00</span>`
+        + `<span class="bd-mini-track"><input type="range" class="bd-mini-range" min="0" max="100" value="0" aria-label="Scrub position">`
+        + `<span class="bd-mini-bubble" hidden>0:00</span></span>`
+        + `<span class="bd-mini-t bd-mini-t-dur">0:00</span>`
         + `</div>`;
       miniBar.addEventListener("mousedown", (e) => {
         if (!e.target.closest("input[type=range]")) e.preventDefault();
@@ -1391,8 +1402,26 @@ window.backdrop = (() => {
         const s0 = slots[0];
         const act = b.dataset.act;
         if (act === "mini-prev") {
-          if (s0.album) albumStep(s0, -1);
+          // Like Spotify: more than 3 s in, Previous restarts this one; near the start it goes back one.
+          // (The Spotify app does this itself.)
+          if (!s0.spApp && canSlotSeek(s0) && (s0.time || 0) > 3) seekSlotTo(s0, 0);
+          else if (s0.album) albumStep(s0, -1);
           else send("backdrop:prev:" + s0.url);
+        } else if (act === "mini-repeat") {
+          const order = cfg.repeat_list ? ["off", "all", "one"] : ["off", "one", "shuffle"];
+          const i = order.indexOf(cfg.repeat || "off");
+          cfg.repeat = order[(i + 1) % order.length];
+          if (cfg.up_next) cfg.up_next.repeat = cfg.repeat === "one";
+          send("backdrop:repeat:" + cfg.repeat);
+          updateMini();
+          renderUpNext();
+        } else if (act === "mini-shuffle") {
+          if (cfg.up_next && (cfg.up_next.shuffle === true || cfg.up_next.shuffle === false)) {
+            cfg.up_next.shuffle = !cfg.up_next.shuffle;
+            set({ shuffle: cfg.up_next.shuffle });
+            updateMini();
+            update();
+          }
         } else if (act === "mini-back10") {
           if (canSlotSeek(s0)) seekSlotTo(s0, (s0.time || 0) - 10);
         } else if (act === "mini-pause") {
@@ -1410,16 +1439,36 @@ window.backdrop = (() => {
         }
       });
       const mr = miniBar.querySelector(".bd-mini-range");
+      const bubble = miniBar.querySelector(".bd-mini-bubble");
+      // The time bubble over the seek bar (like YouTube): where the pointer is, or where the thumb is while dragging.
+      const showBubble = (sec, frac) => {
+        bubble.textContent = fmtTime(sec);
+        bubble.style.left = (Math.max(0, Math.min(1, frac)) * 100) + "%";
+        bubble.hidden = false;
+      };
+      mr.addEventListener("pointermove", (e) => {
+        const s0 = slots[0];
+        if (!s0 || !(s0.duration > 0)) return;
+        if (seeking) return;  // dragging: the input event shows the thumb's time
+        const r = mr.getBoundingClientRect();
+        const frac = r.width ? (e.clientX - r.left) / r.width : 0;
+        showBubble(frac * (+mr.max || 0), frac);
+      });
+      mr.addEventListener("pointerleave", () => { if (!seeking) bubble.hidden = true; });
       mr.addEventListener("input", () => {
         const s0 = slots[0];
         if (!s0) return;
         seeking = true;
         s0.seeking = true;
-        mr.title = s0.duration > 0 ? `${fmtTime(+mr.value)} / ${fmtTime(s0.duration)}` : fmtTime(+mr.value);
+        const max = +mr.max || 1;
+        showBubble(+mr.value, +mr.value / max);
+        const now = miniBar.querySelector(".bd-mini-t-now");
+        if (now) now.textContent = fmtTime(+mr.value);
       });
       mr.addEventListener("change", () => {
         const s0 = slots[0];
         seeking = false;
+        bubble.hidden = true;
         if (s0) {
           s0.seeking = false;
           seekSlotTo(s0, +mr.value);
@@ -2151,8 +2200,8 @@ window.backdrop = (() => {
     const lbl = document.createElement("span");
     lbl.className = "bd-upnext-lbl";
     const t = info.title || "";
-    lbl.textContent = (info.repeat ? "Repeats this video" : "Up next: " + (t || "…")) + (info.queued > 1 ? `  (+${info.queued - 1} queued)` : "");
-    lbl.title = info.repeat ? "Settings → When a video ends" : "Up next: " + (t || "looking it up…");
+    lbl.textContent = (info.repeat ? "Repeats this one" : "Up next: " + (t || "…")) + (info.queued > 1 ? `  (+${info.queued - 1} queued)` : "");
+    lbl.title = info.repeat ? "The repeat button in the mini player turns this off" : "Up next: " + (t || "looking it up…");
     box.appendChild(lbl);
     if (info.signed_out) {
       // Quiet: a faint word, no pop-up. YouTube picks a different Up next for you when you're signed in.
@@ -2187,7 +2236,7 @@ window.backdrop = (() => {
   // A video reached its end: Repeat plays it again here; anything else is Python's choice (queue, playlist, Up next).
   function endOf(s) {
     if (!s || !cfg) return;
-    if (cfg.end_mode === "repeat" && !(cfg.queue_n > 0)) return repeat(s.url);
+    if (cfg.repeat === "one" && slots[0] === s) return repeat(s.url);  // repeat one / loop: plays again here
     send("backdrop:ended:" + s.url);
   }
   function repeat(url) {
@@ -3302,14 +3351,40 @@ window.backdrop = (() => {
     const liveTxt = miniBar.querySelector(".bd-mini-live-txt");
     if (backBtn) backBtn.hidden = !seekable;
     if (fwdBtn) fwdBtn.hidden = !seekable;
+    const seekRow = miniBar.querySelector(".bd-mini-seek");
+    if (seekRow) seekRow.hidden = !hasDur;
     if (range) {
-      range.hidden = !hasDur;
       if (hasDur && !seeking && !s.seeking) {
         const max = Math.max(1, Math.floor(s.duration || 100));
         range.max = String(max);
         if (document.activeElement !== range) range.value = String(Math.min(Math.floor(s.time || 0), max));
-        range.title = `${fmtTime(s.time)} / ${fmtTime(s.duration)}`;
+        const now = miniBar.querySelector(".bd-mini-t-now");
+        const dur = miniBar.querySelector(".bd-mini-t-dur");
+        if (now) now.textContent = fmtTime(Math.min(s.time || 0, s.duration));
+        if (dur) dur.textContent = fmtTime(s.duration);
       }
+    }
+    // Shuffle (lists only) and repeat: a list cycles off → all → one (Spotify); a single video off → loop → shuffle.
+    const shufBtn = miniBar.querySelector("[data-act=mini-shuffle]");
+    const up = cfg.up_next || {};
+    if (shufBtn) {
+      const can = !!cfg.repeat_list && (up.shuffle === true || up.shuffle === false);
+      shufBtn.hidden = !can;
+      shufBtn.classList.toggle("bd-active", can && up.shuffle === true);
+      shufBtn.setAttribute("aria-pressed", up.shuffle ? "true" : "false");
+      shufBtn.title = up.shuffle ? "Shuffle is on" : "Shuffle";
+    }
+    const repBtn = miniBar.querySelector("[data-act=mini-repeat]");
+    if (repBtn) {
+      const m = cfg.repeat || "off";
+      const kind = s.spApp || s.kind === "spotify" ? "song" : "video";
+      const tips = cfg.repeat_list
+        ? { off: "Repeat: off. Click to repeat all", all: "Repeating all. Click to repeat this " + kind, one: "Repeating this " + kind + ". Click to turn repeat off" }
+        : { off: "When it ends: Settings → When a video ends. Click to loop this video", one: "Looping this video. Click to shuffle your saved links", shuffle: "Shuffle: a random saved link plays next. Click for the default" };
+      repBtn.innerHTML = svg(m === "shuffle" ? "shuffle" : "repeat") + (m === "one" ? '<span class="bd-mini-badge"></span>' : "");
+      repBtn.classList.toggle("bd-active", m !== "off");
+      repBtn.title = tips[m] || tips.off;
+      repBtn.setAttribute("aria-label", repBtn.title);
     }
     if (liveBadge) {
       liveBadge.hidden = hasDur;

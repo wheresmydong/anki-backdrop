@@ -875,6 +875,8 @@ def app_cmd(cmd: str, value=None) -> bool:
         action = f"set sound volume to {vol}"
     elif cmd == "shuffle":
         action = "set shuffling to " + ("true" if bool(value) else "false")
+    elif cmd == "repeat":
+        action = "set repeating to " + ("true" if bool(value) else "false")
     elif cmd == "play_uri" and isinstance(value, str) and _VALID_URI_RE.match(value.strip()):
         action = f'play track "{value.strip()}"'
     else:
@@ -1332,6 +1334,14 @@ def api_fetch_queue(addon_dir: str, force: bool = False) -> dict:
         with _api_lock:
             globals()["_api_queue_err"] = "error"
     return api_cached_queue()
+
+
+def api_set_repeat(addon_dir: str, state: str) -> bool:
+    """Spotify's own repeat on the active device: "off", "context" (playlist/album) or "track"."""
+    if state not in ("off", "context", "track"):
+        return False
+    code, _, _ = _api_request(addon_dir, "PUT", f"/me/player/repeat?state={state}")
+    return 200 <= code < 300
 
 
 def api_jump_queue(addon_dir: str, index: int, uri: str = "") -> bool:

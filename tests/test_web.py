@@ -1386,7 +1386,7 @@ _js("(() => { window._c.length = 0; const v = document.querySelector('#bd-layer 
 _wait(2500)
 assert ("backdrop:ended:" + Y) in _js("window._c"), (_js("window._c"), _js("""(() => { const v = document.querySelector('#bd-layer video');
   return {n: document.querySelectorAll('#bd-layer video').length, t: v.currentTime, d: v.duration, p: v.paused, e: v.ended, rs: v.readyState, src: v.src}; })()"""))
-_js("backdrop.start(%s)" % json.dumps({**base, "streams": [direct], "end_mode": "repeat"}))
+_js("backdrop.start(%s)" % json.dumps({**base, "streams": [direct], "repeat": "one"}))
 _js("(() => { window._c.length = 0; const v = document.querySelector('#bd-layer video'); v.currentTime = 11.5; v.play(); return true; })()")
 _wait(2500)
 r = _js("(() => ({c: window._c.slice(), t: document.querySelector('#bd-layer video').currentTime}))()")
@@ -1886,7 +1886,7 @@ r_sp = run_sp("""(() => {
   const spMiniBefore = {
     visible: !!mini && !mini.hidden,
     hasSpClass: mini.classList.contains("bd-mini-sp"),
-    rangeHidden: mini.querySelector(".bd-mini-range").hidden,
+    rangeHidden: !!mini.querySelector(".bd-mini-range").closest("[hidden]"),
     liveText: mini.querySelector(".bd-mini-live-txt").textContent,
   };
   backdrop.spotifyState({
@@ -1894,7 +1894,7 @@ r_sp = run_sp("""(() => {
     title:"Track Three — Artist C", duration:200, time:45, playing:false, running:true
   });
   const spMiniAfter = {
-    rangeHidden: mini.querySelector(".bd-mini-range").hidden,
+    rangeHidden: !!mini.querySelector(".bd-mini-range").closest("[hidden]"),
     rangeMax: mini.querySelector(".bd-mini-range").max,
     rangeVal: mini.querySelector(".bd-mini-range").value,
     sidebarSeekable: !!document.querySelector("#bd-panel .bd-slot-name.bd-seekable"),
@@ -1927,7 +1927,7 @@ r_sp = run_sp("""(() => {
   const vidBefore = {
     visible: !mini.hidden,
     hasSpClass: mini.classList.contains("bd-mini-sp"),
-    rangeHidden: mRange.hidden,
+    rangeHidden: !!mRange.closest("[hidden]"),
     rangeMax: mRange.max,
     titleText: mini.querySelector(".bd-mini-title")?.textContent || "",
     btnActs: Array.from(mini.querySelectorAll("button")).map((b) => b.dataset.act),
@@ -2116,7 +2116,7 @@ assert r_sp["spMiniAfter"]["sidebarSeekable"] is True and r_sp["spMiniAfter"]["p
 assert r_sp["vidBefore"] == {
     "visible": True, "hasSpClass": False, "rangeHidden": False, "rangeMax": "240",
     "titleText": "Demo Video",
-    "btnActs": ["mini-queue", "mini-prev", "mini-back10", "mini-pause", "mini-fwd10", "mini-next"],
+    "btnActs": ["mini-queue", "mini-shuffle", "mini-prev", "mini-back10", "mini-pause", "mini-fwd10", "mini-next", "mini-repeat"],
 }, r_sp
 assert r_sp["qOpened"] == {
     "visible": True, "count": 2, "hasTripleLineSvg": True,
@@ -2133,7 +2133,8 @@ assert r_sp["spBadgeClosed"] == "▲ 2", r_sp
 assert any('"time":120' in c for c in r_sp["vidCmds"]), r_sp
 assert any('"queue_move":{"source":"queue","from":0,"to":1}' in c for c in r_sp["vidCmds"]), r_sp
 assert any('"shuffle":true' in c for c in r_sp["vidCmds"]), r_sp
-assert "backdrop:prev:https://example.com/v.webm" in r_sp["vidCmds"] and "backdrop:skip:https://example.com/v.webm" in r_sp["vidCmds"], r_sp
+# Previous more than 3 s in restarts the video (seek to 0) instead of going back.
+assert "backdrop:time:0" in r_sp["vidCmds"] and "backdrop:prev:https://example.com/v.webm" not in r_sp["vidCmds"] and "backdrop:skip:https://example.com/v.webm" in r_sp["vidCmds"], r_sp
 assert r_sp["miniOpacityPeek"] == "0" and r_sp["miniAudioOnlyVisible"] is True, r_sp
 assert r_sp["miniLeftSide"] < 100 and r_sp["miniDisabledHidden"] is True, r_sp
 assert r_sp["miniPosLeft"]["hasClass"] is True and r_sp["miniPosLeft"]["barLeft"] < 100 and r_sp["miniPosLeft"]["popLeft"] < 100, r_sp

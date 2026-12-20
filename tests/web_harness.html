@@ -1,0 +1,58 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="../backdrop_video/web/backdrop.css">
+</head>
+<body class="card">
+<div id="qa"><h2>Test card</h2><p>Mini player: repeat/shuffle, Previous, time bubble.</p></div>
+<script>
+  window.msgs = [];
+  window.pycmd = (m) => window.msgs.push(m);
+</script>
+<script src="../backdrop_video/web/backdrop.js"></script>
+<script>
+// A 7-second test video made in the page (no files needed): a counter drawn on a canvas.
+async function makeVideo(seconds) {
+  const c = document.createElement("canvas");
+  c.width = 320; c.height = 180;
+  const g = c.getContext("2d");
+  const stream = c.captureStream(25);
+  const rec = new MediaRecorder(stream, { mimeType: "video/webm" });
+  const parts = [];
+  rec.ondataavailable = (e) => parts.push(e.data);
+  const t0 = performance.now();
+  const draw = () => {
+    const t = (performance.now() - t0) / 1000;
+    g.fillStyle = "#246"; g.fillRect(0, 0, 320, 180);
+    g.fillStyle = "#fff"; g.font = "48px sans-serif"; g.fillText(t.toFixed(1), 100, 110);
+    if (t < seconds) requestAnimationFrame(draw);
+  };
+  rec.start();
+  draw();
+  await new Promise((r) => setTimeout(r, seconds * 1000));
+  rec.stop();
+  await new Promise((r) => (rec.onstop = r));
+  return URL.createObjectURL(new Blob(parts, { type: "video/webm" }));
+}
+
+window.cfgBase = (src, extra) => Object.assign({
+  on: true, url: "https://www.youtube.com/watch?v=aaaaaaaaaa1&list=PLtest",
+  strength: 30, plate_opacity: 70, volume: 0, paused: false, picture: true, panel: false, quality: "auto",
+  title: "Playlist · video 1", recent: [], folders: [], urls: [], muted: [], held: [], volumes: {}, speeds: {},
+  show_mini_bar: true, mini_position: "right", repeat: "off", repeat_list: true, queue_n: 0,
+  queue_view: { items: [], is_spotify_app: false },
+  up_next: { queued: 0, shuffle: false, title: "Playlist · video 2", repeat: false },
+  streams: [{
+    url: "https://www.youtube.com/watch?v=aaaaaaaaaa1&list=PLtest", kind: "video", src,
+    start: 0, title: "Playlist · video 1", album: { index: 0, count: 3 },
+  }],
+}, extra || {});
+window.ready = (async () => {
+  window.videoSrc = await makeVideo(7);
+  window.backdrop.start(window.cfgBase(window.videoSrc));
+  return true;
+})();
+</script>
+</body>
+</html>

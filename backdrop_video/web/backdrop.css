@@ -2027,3 +2027,103 @@
   font-size: 10px;
   opacity: 0.72;
 }
+
+/* Mini player: shuffle / repeat (Spotify-style), time labels and the hover time bubble over the seek bar. */
+#bd-mini .bd-mini-mode {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  opacity: 0.55;
+}
+#bd-mini .bd-mini-mode svg {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.1;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  display: block;
+}
+#bd-mini .bd-mini-mode.bd-active {
+  opacity: 1;
+  color: #2563eb;
+}
+#bd-mini.bd-dark .bd-mini-mode.bd-active { color: #93c5fd; }
+#bd-mini.bd-mini-sp .bd-mini-mode.bd-active { color: #16a34a; }
+#bd-mini.bd-dark.bd-mini-sp .bd-mini-mode.bd-active { color: #4ade80; }
+#bd-mini .bd-mini-mode.bd-active::after {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  left: 50%;
+  width: 3px;
+  height: 3px;
+  margin-left: -1.5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+#bd-mini .bd-mini-badge {
+  position: absolute;
+  top: 0;
+  right: -1px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: currentColor;
+}
+#bd-mini .bd-mini-badge::before {
+  content: "1";
+  display: block;
+  color: #fff;
+  font: 700 7px/9px -apple-system, "Segoe UI", system-ui, sans-serif;
+  text-align: center;
+}
+#bd-mini.bd-dark .bd-mini-badge::before { color: #18181c; }
+#bd-mini .bd-mini-seek {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+#bd-mini .bd-mini-seek[hidden] { display: none; }
+#bd-mini .bd-mini-t {
+  flex: none;
+  min-width: 28px;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.75;
+}
+#bd-mini .bd-mini-t-dur { text-align: right; }
+#bd-mini .bd-mini-track {
+  position: relative;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  min-width: 120px;
+}
+#bd-mini .bd-mini-track .bd-mini-range {
+  width: 100%;
+  margin: 0;
+}
+#bd-mini .bd-mini-bubble {
+  position: absolute;
+  bottom: calc(100% + 5px);
+  transform: translateX(-50%);
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: rgba(17, 17, 20, 0.88);
+  color: #fff;
+  font: 600 10.5px/1 -apple-system, "Segoe UI", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+}
+#bd-mini.bd-dark .bd-mini-bubble {
+  background: rgba(250, 250, 250, 0.92);
+  color: #111;
+}
+#bd-mini .bd-mini-bubble[hidden] { display: none; }
