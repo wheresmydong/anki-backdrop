@@ -1742,3 +1742,58 @@ finally:
     live._bili_recent.clear()
     ns["_advancing"].clear()
 print("ok")
+
+# Glass mode and Backdrop's own video never run together: turning either on turns the other off, and the
+# window is switched only when Glass or its Background changes. If Glass can't work, the setting turns itself off.
+_store = {}
+_orig_get, _orig_write = aqt.mw.addonManager.getConfig, getattr(aqt.mw.addonManager, "writeConfig", None)
+aqt.mw.addonManager.getConfig = lambda n: dict(_store)
+aqt.mw.addonManager.writeConfig = lambda n, c: (_store.clear(), _store.update(c))
+aqt.mw.col = object()
+_real_glass = ns["glass"]
+_calls = []
+_works = [True]
+ns["glass"] = types.SimpleNamespace(apply=lambda on, bg: (_calls.append((on, bg)), on and _works[0])[1],
+                                    active=lambda: False, available=lambda: True)
+try:
+    g = lambda: ns["conf"]()["glass"]
+    ns["save"](on=True)
+    assert _store["on"] is True and g() is False and _calls == [], (_store, _calls)
+    ns["save"](glass=True)
+    assert g() is True and _store["on"] is False and _calls == [(True, 0)], (_store, _calls)
+    # Glass stays on this computer: it never enters the config Loadout copies to the others,
+    # and a glass value arriving in that config is ignored.
+    assert "glass" not in _store and ns["_local"]()["glass"] is True, (_store, ns["_local"]())
+    _store["glass"] = False
+    assert g() is True
+    ns["save"](glass_bg=40)
+    assert _calls[-1] == (True, 40), _calls
+    ns["save"](volume=20)  # unrelated changes leave the window alone
+    assert len(_calls) == 2, _calls
+    ns["save"](on=True)
+    assert g() is False and _calls[-1] == (False, 40), (_store, _calls)
+    _works[0] = False
+    ns["save"](glass=True)
+    assert g() is False, ns["_local"]()  # couldn't turn on: the setting goes back off
+    assert ns["_glass_bg"]({"glass_bg": 250}) == 100 and ns["_glass_bg"]({"glass_bg": "x"}) == 0 and ns["_glass_bg"]({"glass_bg": True}) == 0
+    assert ns["DEFAULTS"]["glass"] is False and ns["DEFAULTS"]["resize_cards"] is False and ns["DEFAULTS"]["glass_bg"] == 0
+    # Anki's own pages: a strong rule (beats themes' !important) only for the bar and deck-list pages, only while on.
+    css = _real_glass.page_css(150)
+    assert ",1.00)" in css and "html:not(#_):not(#_)" in css and "#outer" in css, css
+    assert _real_glass.head_html(type("TopToolbar", (), {})()) == ""  # off: nothing added
+    _real_glass._on = True
+    try:
+        assert "bd-glass-css" in _real_glass.head_html(type("ReviewerBottomBar", (), {})()) or not _real_glass.IS_MAC
+        assert _real_glass.head_html(type("Reviewer", (), {})()) == ""  # Backdrop's own pages draw the tint themselves
+    finally:
+        _real_glass._on = False
+finally:
+    ns["glass"] = _real_glass
+    aqt.mw.addonManager.getConfig = _orig_get
+    if _orig_write is None:
+        del aqt.mw.addonManager.writeConfig
+    else:
+        aqt.mw.addonManager.writeConfig = _orig_write
+    del aqt.mw.col
+    ns["_local_cache"] = None
+print("glass ok")

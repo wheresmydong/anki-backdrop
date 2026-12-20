@@ -236,4 +236,17 @@ finally:
         b._spotify_queue_dialog.reject(); app.processEvents()
 cfg.update(stay_signed_in=False, on=False)
 _sh.rmtree(base, ignore_errors=True)
+# Glass mode, its Background slider, the renamed Clear card box and Resize cards are in Settings and save at once.
+assert d.true_transparency.text() == "Clear card (no blur or border)", d.true_transparency.text()
+cfg["on"] = True
+d.glass.setChecked(True)
+assert b.conf()["glass"] is True and cfg["on"] is False, cfg  # Glass turns Backdrop's own video off
+assert "glass" not in cfg, cfg  # kept on this computer only, never in the config Loadout copies
+d.glass_bg.setValue(35)
+assert cfg["glass_bg"] == 35, cfg
+d.resize_cards.setChecked(True)
+assert cfg["resize_cards"] is True, cfg
+d.glass.setChecked(False)
+d.resize_cards.setChecked(False)
+assert b.conf()["glass"] is False and cfg["resize_cards"] is False, cfg
 print("dialog ok", aqt.qt.QT_VERSION_STR if hasattr(aqt.qt, "QT_VERSION_STR") else "")

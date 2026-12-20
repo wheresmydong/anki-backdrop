@@ -216,6 +216,34 @@
   zoom: var(--bd-card-scale, 1);
 }
 
+/* "Resize cards even with no video": only the card's size changes; the page keeps its normal look. */
+:root.bd-resize.bd-scaled:not(.bd-on) #qa {
+  zoom: var(--bd-card-scale, 1);
+}
+:root.bd-resize.bd-scaled:not(.bd-on) #popup-container {
+  zoom: calc(1 / var(--bd-card-scale, 1));
+}
+
+/* Glass mode: Anki's window is see-through; this tint (Background setting) sits over the other app, under the card. */
+#bd-glass {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  transition: opacity 0.2s;
+}
+/* Glass: the video's own settings (layout, Backdrop strength, its Study card twin, quality) do nothing, so they step aside. */
+:root.bd-glass #bd-panel .bd-mode-pills,
+:root.bd-glass #bd-panel .bd-side-only,
+:root.bd-glass #bd-panel .bd-backdrop-only,
+:root.bd-glass #bd-panel .bd-quality,
+:root.bd-glass #bd-panel .bd-adv-sep:has(+ .bd-quality) {
+  display: none !important;
+}
+:root.bd-peek #bd-glass {
+  opacity: 0;
+}
+
 /* AnKing's W-key Wikipedia popup lives inside #qa with position:absolute; pin it to the study viewport corner
    so #qa's position:relative never clips it off short cards, hides it below long cards, or overlaps the side video pane. */
 :root.bd-on.bd-plate:not(.bd-nopic):not(.bd-break):not(.bd-peek) #popup-container {

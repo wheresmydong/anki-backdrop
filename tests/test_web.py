@@ -2142,6 +2142,68 @@ assert r_sp["miniPosRight"]["hasClass"] is False and r_sp["miniPosRight"]["barRi
 assert r_sp["miniDarkPauseSvg"] == {"fill": "none", "stroke": "rgb(249, 250, 251)"}, r_sp
 view_sp.close()
 
+# Glass mode: the page goes clear with a tint at the Background setting, no video layer, the card keeps its plate;
+# the sidebar shows the switch and both sliders; peek hides the tint. Resize cards works with no video at all.
+r_gl = run_html(reviewer_html, """(() => {
+  window._g = []; window.pycmd = (m) => window._g.push(m);
+  const base = {plate:true, lite:false, picture:true, panel:true, auto_scale:false, card_scale:100, url:"", urls:[], streams:[],
+    strength:50, plate_opacity:70, true_transparency:false, volume:50, quality:"auto", paused:false, title:"", recent:[], folders:[]};
+  backdrop.start({...base, on:false, glass:true, glass_bg:40, glass_available:true});
+  const root = document.documentElement, tint = document.getElementById("bd-glass");
+  const panel = document.getElementById("bd-panel");
+  const out = {
+    classes: ["bd-on", "bd-glass", "bd-plate"].filter((c) => root.classList.contains(c)),
+    tint: tint ? getComputedStyle(tint).backgroundColor : null,
+    layer: !!document.getElementById("bd-layer"),
+    bodyBg: getComputedStyle(document.body).backgroundColor,
+    qaBorder: getComputedStyle(document.getElementById("qa")).borderTopStyle,
+    glassChecked: panel.querySelector("input[data-key=glass]").checked,
+    glassSliders: Array.from(panel.querySelectorAll(".bd-glass-only input[type=range]")).map((r) => r.dataset.key + "=" + r.value),
+    glassOnlyHidden: panel.querySelector(".bd-glass-only").hidden,
+    clearLabel: panel.querySelector("input[data-key=true_transparency]").nextElementSibling.textContent,
+    resizeLabel: panel.querySelector("input[data-key=resize_cards]").nextElementSibling.textContent,
+    glassInAdvanced: !!panel.querySelector(".bd-adv-body input[data-key=glass]"),
+    headLabel: panel.querySelector(".bd-now").textContent,
+    videoOnlyShown: [".bd-mode-pills", ".bd-backdrop-only", ".bd-quality"].filter((q) => getComputedStyle(panel.querySelector(q)).display !== "none"),
+  };
+  const bgRange = panel.querySelector(".bd-glass-only input[data-key=glass_bg]");
+  bgRange.value = "80"; bgRange.dispatchEvent(new Event("input")); bgRange.dispatchEvent(new Event("change"));
+  out.tintAfterSlide = getComputedStyle(tint).backgroundColor;
+  out.cmdsAfterSlide = window._g.slice();
+  document.getElementById("bd-glass").style.transition = "none";  // read the end state, not the fade
+  backdrop.peekKey(true);
+  out.peekTint = getComputedStyle(document.getElementById("bd-glass")).opacity;
+  out.peekClass = root.classList.contains("bd-peek");
+  backdrop.peekKey(false);
+  // Python never sends both, but the page keeps Glass and the video apart anyway.
+  backdrop.start({...base, on:true, glass:true, glass_bg:0, url:"https://example.com/v.webm", kind:"video", src:"", start:0});
+  out.layerWithBoth = !!document.getElementById("bd-layer");
+  window._g.length = 0;
+  panel.querySelector("input[data-key=glass]").click();
+  out.uncheckSent = window._g.slice();
+  backdrop.start({...base, on:false, glass:false, resize_cards:true, card_scale:150});
+  out.alone = {tint: !!document.getElementById("bd-glass"), on: root.classList.contains("bd-on"),
+    resize: root.classList.contains("bd-resize"), scaled: root.classList.contains("bd-scaled"),
+    zoom: getComputedStyle(document.getElementById("qa")).zoom, bodyBg: getComputedStyle(document.body).backgroundColor};
+  backdrop.start({...base, on:false, glass:false, resize_cards:false, card_scale:150});
+  out.videoOnlyAfter = [".bd-mode-pills", ".bd-backdrop-only", ".bd-quality"].filter((q) => getComputedStyle(panel.querySelector(q)).display !== "none").length;
+  out.off = {scaled: root.classList.contains("bd-scaled"), zoom: getComputedStyle(document.getElementById("qa")).zoom};
+  return out;
+})()""")
+assert r_gl["classes"] == ["bd-on", "bd-glass", "bd-plate"] and r_gl["layer"] is False, r_gl
+assert r_gl["tint"] == "rgba(44, 44, 44, 0.4)" and r_gl["bodyBg"] == "rgba(0, 0, 0, 0)" and r_gl["qaBorder"] == "solid", r_gl
+assert r_gl["glassChecked"] is True and r_gl["glassOnlyHidden"] is False, r_gl
+assert r_gl["glassSliders"] == ["glass_bg=40", "plate_opacity=70"], r_gl
+assert r_gl["clearLabel"] == "Clear card (no blur or border)" and r_gl["resizeLabel"] == "Resize cards even with no video", r_gl
+assert r_gl["tintAfterSlide"] == "rgba(44, 44, 44, 0.8)" and 'backdrop:set:{"glass_bg":80}' in r_gl["cmdsAfterSlide"], r_gl
+assert r_gl["peekClass"] is True and r_gl["peekTint"] == "0", r_gl
+assert r_gl["layerWithBoth"] is False, r_gl
+assert r_gl["uncheckSent"] == ['backdrop:set:{"glass":false}'], r_gl
+assert r_gl["alone"] == {"tint": False, "on": False, "resize": True, "scaled": True, "zoom": "1.5", "bodyBg": "rgb(39, 40, 40)"}, r_gl
+assert r_gl["off"] == {"scaled": False, "zoom": "1"}, r_gl
+assert r_gl["glassInAdvanced"] is True and r_gl["headLabel"] == "Glass" and r_gl["videoOnlyShown"] == [], r_gl
+assert r_gl["videoOnlyAfter"] == 3, r_gl
+
 print("web ok", flush=True)
 # Leave without PyQt's exit-time cleanup: tearing down a WebEngine page at interpreter exit
 # can segfault in sip (cleanup_on_exit) after every check has passed. Test-only; Anki itself is unaffected.

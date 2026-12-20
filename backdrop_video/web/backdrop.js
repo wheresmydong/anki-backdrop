@@ -40,6 +40,9 @@ window.backdrop = (() => {
   const seekOpenSlots = new Set();
   const ducking = new Set();  // what is talking now: card audio, Read Aloud
   const send = (msg) => { if (typeof pycmd === "function") pycmd(msg); };
+  // The page is see-through: Backdrop's video plays, or Glass mode shows another app behind Anki.
+  const shown = () => !!(cfg && (cfg.on || cfg.glass));
+  let glassEl = null;
   const set = (changes) => send("backdrop:set:" + JSON.stringify(changes));
   const isMuted = (url) => !!(cfg && Array.isArray(cfg.muted) && cfg.muted.includes(url));
   const isHeld = (url) => !!(cfg && Array.isArray(cfg.held) && cfg.held.includes(url));  // paused on its own
@@ -66,7 +69,15 @@ window.backdrop = (() => {
     root.style.setProperty("--bd-side-w", sideW + "vw");
     buildPanel();
     const list = normalizeStreams(cfg);
-    if (cfg.on && list.length) {
+    if (cfg.glass) {
+      if (layer || slots.length) stop();  // Glass never runs with Backdrop's own video
+      root.classList.add("bd-on", "bd-glass");
+      root.classList.remove("bd-side", "bd-side-left");
+      showGlass();
+      readPlate();
+      watchCards();
+    } else if (cfg.on && list.length) {
+      hideGlass();
       root.classList.add("bd-on");
       root.classList.toggle("bd-side", !!cfg.side_by_side);
       root.classList.toggle("bd-side-left", !!(cfg.side_by_side && cfg.side_position === "left"));
@@ -78,6 +89,7 @@ window.backdrop = (() => {
       readPlate();
       watchCards();
     } else {
+      hideGlass();
       stop();
     }
     updateBreak(cfg.break_info);
@@ -631,6 +643,24 @@ window.backdrop = (() => {
     }
   }
 
+  // Glass mode: a tint over the other app at the Background setting (0 = fully clear), under the card.
+  function showGlass() {
+    if (!glassEl) {
+      glassEl = document.createElement("div");
+      glassEl.id = "bd-glass";
+      glassEl.setAttribute("aria-hidden", "true");
+      root.appendChild(glassEl);
+    }
+    const a = Math.max(0, Math.min(100, Math.round(+cfg.glass_bg || 0))) / 100;
+    glassEl.style.background = `rgba(${night() ? "44, 44, 44" : "245, 245, 245"}, ${a.toFixed(2)})`;
+  }
+
+  function hideGlass() {
+    if (glassEl) glassEl.remove();
+    glassEl = null;
+    root.classList.remove("bd-glass");
+  }
+
   function stop() {
     if (spVolTimer) { clearTimeout(spVolTimer); spVolTimer = null; }
     for (const s of slots) unmountSlot(s);
@@ -656,12 +686,13 @@ window.backdrop = (() => {
       send("backdrop:peek_locked:0");
     }
     root.classList.remove("bd-on", "bd-peek", "bd-stock-over", "bd-noglass", "bd-true-trans", "bd-break", "bd-side", "bd-side-left", "bd-resizing", "bd-scaled", "bd-fill");
+    if (cfg && cfg.glass) root.classList.add("bd-on");  // Glass keeps the clear page
     root.style.removeProperty("--bd-card-scale");
   }
 
   // The card's or overview container's own background colour becomes the frosted plate, so text stays readable.
   function readPlate() {
-    if (!cfg || !cfg.on) return;
+    if (!shown()) return;
     const isStockOver = !cfg.plate && !document.querySelector(".overview-center-container, .stats-container, #overview, #overview-wrapper");
     root.classList.toggle("bd-stock-over", isStockOver);
     root.classList.remove("bd-on");
@@ -739,8 +770,12 @@ window.backdrop = (() => {
   }
 
   function updateCardScale() {
-    const active = !!(cfg && cfg.on && cfg.plate && cfg.picture !== false
-      && !root.classList.contains("bd-break") && !root.classList.contains("bd-peek"));
+    const visual = !!(cfg && shown() && cfg.plate && cfg.picture !== false);
+    // "Resize cards even with no video": the review card is resized on its own (no plate, page unchanged).
+    const alone = !!(cfg && !visual && cfg.resize_cards && cfg.plate);
+    root.classList.toggle("bd-resize", alone);
+    const active = (visual || alone)
+      && !root.classList.contains("bd-break") && !root.classList.contains("bd-peek");
     if (!active) {
       root.classList.remove("bd-scaled");
       root.style.removeProperty("--bd-card-scale");
@@ -1618,6 +1653,16 @@ window.backdrop = (() => {
           <div class="bd-card bd-adv">
             <button type="button" class="bd-adv-toggle" data-act="toggle-adv" aria-expanded="false"><span>Advanced</span><span class="bd-adv-chev" aria-hidden="true">▸</span></button>
             <div class="bd-adv-body" hidden>
+              <div class="bd-glass-box">
+                <label class="bd-check" title="Anki turns see-through and stays on top, so a show playing in Safari or another app shows behind your cards. Turns Backdrop's own video off.">
+                  <input type="checkbox" data-key="glass"><span>Glass mode (watch another app behind Anki)</span>
+                </label>
+                <div class="bd-glass-only" hidden>
+                  <label class="bd-slider" title="How much of Anki's background shows over the other app (0 = fully clear)"><span class="bd-slider-head"><span>Background</span><span class="bd-val" data-val="glass_bg"></span></span><input type="range" min="0" max="100" data-key="glass_bg"></label>
+                  <label class="bd-slider" title="How solid the card is"><span class="bd-slider-head"><span>Study card</span><span class="bd-val" data-val="plate_opacity"></span></span><input type="range" min="0" max="100" data-key="plate_opacity"></label>
+                </div>
+              </div>
+              <div class="bd-adv-sep"></div>
               <div class="bd-pills bd-mode-pills" role="group" aria-label="View layout">
                 <button type="button" class="bd-mode-pill" data-layout="backdrop" title="Blurred video behind your cards">Backdrop</button>
                 <button type="button" class="bd-mode-pill" data-layout="side" title="Split screen: cards beside an interactive video pane (great for vertical/TikTok/apps)">Side by side</button>
@@ -1631,8 +1676,8 @@ window.backdrop = (() => {
               <div class="bd-backdrop-only">
                 <label class="bd-slider"><span class="bd-slider-head"><span>Backdrop</span><span class="bd-val" data-val="strength"></span></span><input type="range" min="0" max="100" data-key="strength"></label>
                 <label class="bd-slider"><span class="bd-slider-head"><span>Study card</span><span class="bd-val" data-val="plate_opacity"></span></span><input type="range" min="0" max="100" data-key="plate_opacity"></label>
-                <label class="bd-check" title="Also fade card blur and border as you slide Study card down">
-                  <input type="checkbox" data-key="true_transparency"><span>True transparency</span>
+                <label class="bd-check" title="Also fade the card's blur and border as you slide Study card down">
+                  <input type="checkbox" data-key="true_transparency"><span>Clear card (no blur or border)</span>
                 </label>
                 <label class="bd-check" title="Fill the whole background edge-to-edge (trims a little top/bottom or sides when the window shape differs from the video)">
                   <input type="checkbox" data-key="fill_screen"><span>Fill screen (no borders)</span>
@@ -1653,6 +1698,9 @@ window.backdrop = (() => {
                   <input type="range" min="70" max="180" step="5" data-key="card_scale" aria-label="Card size">
                 </div>
               </div>
+              <label class="bd-check" title="Use Auto-scale / Card size on the review screen even when no video or Glass mode is on">
+                <input type="checkbox" data-key="resize_cards"><span>Resize cards even with no video</span>
+              </label>
               <div class="bd-adv-sep"></div>
               <div class="bd-quality" title="Highest quality to play. A video never plays above its own quality. Live streams (Twitch) use more battery at higher settings.">
                 <div class="bd-card-head"><span class="bd-label">Stream Quality</span><span class="bd-q-badge"></span></div>
@@ -2038,9 +2086,10 @@ window.backdrop = (() => {
           return;
         }
         cfg[key] = +range.value;
-        const valEl = panel.querySelector(`[data-val="${key}"]`);
-        if (valEl) valEl.textContent = cfg[key] + "%";
+        for (const valEl of panel.querySelectorAll(`[data-val="${key}"]`)) valEl.textContent = cfg[key] + "%";
+        for (const twin of panel.querySelectorAll(`input[type=range][data-key="${key}"]`)) if (twin !== range) twin.value = range.value;
         if (key === "strength" || key === "plate_opacity") style(cfg.strength);
+        else if (key === "glass_bg" && cfg.glass) showGlass();
         else if (key === "volume") {
           setVolume(cfg.volume, true, false);
           if (slots.length === 1) {
@@ -2076,6 +2125,22 @@ window.backdrop = (() => {
         layoutSlots();
         set({ fill_screen: cfg.fill_screen });
         fs.blur();
+      });
+    }
+    const gl = panel.querySelector("input[data-key=glass]");
+    if (gl) {
+      gl.addEventListener("change", () => {
+        set({ glass: gl.checked });  // Python switches the window, then sends the new state
+        gl.blur();
+      });
+    }
+    const rc = panel.querySelector("input[data-key=resize_cards]");
+    if (rc) {
+      rc.addEventListener("change", () => {
+        cfg.resize_cards = rc.checked;
+        updateCardScale();
+        set({ resize_cards: cfg.resize_cards });
+        rc.blur();
       });
     }
     const as = panel.querySelector("input[data-key=auto_scale]");
@@ -2660,7 +2725,7 @@ window.backdrop = (() => {
     panel.classList.toggle("bd-dark", night());
     const nowEl = panel.querySelector(".bd-now");
     if (!cfg.on) {
-      nowEl.textContent = "Off";
+      nowEl.textContent = cfg.glass ? "Glass" : "Off";
     } else if (slots.length > 1) {
       nowEl.textContent = (cfg.paused ? "Paused · " : "") + slots.length + " playing";
     } else {
@@ -2677,7 +2742,7 @@ window.backdrop = (() => {
     button("power", "power", cfg.on ? "Off" : "On", cfg.on ? "Turn off" : "Turn on", !cfg.on && !cfg.url);
     panel.querySelector(".bd-buttons [data-act=power]").classList.toggle("bd-active", !!cfg.on);
 
-    const tab = activeTab || (cfg.on ? "controls" : "library");
+    const tab = activeTab || (shown() ? "controls" : "library");
     for (const tb of panel.querySelectorAll(".bd-nav-btn")) {
       const isAct = tb.dataset.tab === tab;
       tb.classList.toggle("bd-active", isAct);
@@ -2696,12 +2761,20 @@ window.backdrop = (() => {
     for (const range of panel.querySelectorAll("input[type=range]")) {
       const key = range.dataset.key;
       if (!key || key === "seek" || key === "card_scale") continue;
-      if (document.activeElement !== range) range.value = cfg[key];
-      const valEl = panel.querySelector(`[data-val="${key}"]`);
-      if (valEl && typeof cfg[key] === "number") valEl.textContent = cfg[key] + "%";
+      if (document.activeElement !== range && typeof cfg[key] === "number") range.value = cfg[key];
+      for (const valEl of panel.querySelectorAll(`[data-val="${key}"]`)) if (typeof cfg[key] === "number") valEl.textContent = cfg[key] + "%";
     }
     const tt = panel.querySelector("input[data-key=true_transparency]");
     if (tt) tt.checked = !!cfg.true_transparency;
+    const gl = panel.querySelector("input[data-key=glass]");
+    if (gl) {
+      gl.checked = !!cfg.glass;
+      gl.disabled = cfg.glass_available === false;
+      gl.parentElement.title = gl.disabled ? "Glass mode isn't available on this computer" : gl.parentElement.title;
+    }
+    for (const el of panel.querySelectorAll(".bd-glass-only")) el.hidden = !cfg.glass;
+    const rc = panel.querySelector("input[data-key=resize_cards]");
+    if (rc) rc.checked = !!cfg.resize_cards;
     const fs = panel.querySelector("input[data-key=fill_screen]");
     if (fs) fs.checked = cfg.fill_screen !== false;
     const as = panel.querySelector("input[data-key=auto_scale]");
@@ -3472,7 +3545,7 @@ window.backdrop = (() => {
   let skipNextRelease = false;  // unlocked on this P press, ignore its keyup
 
   function applyPeek() {
-    const allowed = !!(cfg && cfg.on && cfg.picture !== false);
+    const allowed = !!(cfg && shown() && cfg.picture !== false);
     if (!allowed) peekLocked = false;
     const active = allowed && (peekHeld || peekLocked);
     root.classList.toggle("bd-peek", active);
@@ -3502,7 +3575,7 @@ window.backdrop = (() => {
   function peekKey(down) {
     const now = Date.now();
     if (down) {
-      if (!cfg || !cfg.on || cfg.picture === false || root.classList.contains("bd-break")) return;
+      if (!cfg || !shown() || cfg.picture === false || root.classList.contains("bd-break")) return;
       if (peekLocked) {
         peekLocked = false;
         peekHeld = false;

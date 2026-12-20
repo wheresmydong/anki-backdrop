@@ -17,7 +17,7 @@ from aqt.qt import (QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout, QLa
 from aqt.reviewer import Reviewer
 from aqt.utils import askUser, tooltip
 
-from . import live, spotify
+from . import glass, live, spotify
 
 PKG = mw.addonManager.addonFromModule(__name__)
 mw.addonManager.setWebExports(__name__, r"web/.*")
@@ -55,7 +55,12 @@ DEFAULTS = {"url": "", "urls": [], "muted": [], "on": False, "strength": 30, "pl
             "end_mode": "upnext", "queue": [], "shuffle": {}, "yt_recent": [],
             # The repeat button (mini player): a list (playlist, album, Spotify) cycles off → all → one like Spotify;
             # a single video cycles off (Settings → When a video ends) → one (loop) → shuffle (a random saved link).
-            "repeat": "off"}
+            "repeat": "off",
+            # Glass mode: Anki turns see-through (another app's video shows behind the card) and stays on top.
+            # glass_bg: how solid the background is (0 = fully clear). Glass and Backdrop's own video never run together.
+            "glass": False, "glass_bg": 0,
+            # Card size (auto-scale / Card size) also applies with no video or Glass playing.
+            "resize_cards": False}
 VALID_SPEEDS = (0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
 _PEEK_PUNCT = frozenset("`-=[]\\;',./")
 PEEK_KEY_CHOICES = [("P (default)", "P"), ("` (Backtick)", "`"), ("O", "O"), ("K", "K"), ("L", "L"),
@@ -202,10 +207,48 @@ _live_checking = set()  # links whose live status is being looked up
 _live_pool = None  # at most 3 lookups at once
 
 
+_local_cache = None  # settings kept on this computer only (see _local)
+
+
+def _local_path():
+    base = getattr(getattr(mw, "pm", None), "base", None)
+    return os.path.join(base, "backdrop_local.json") if isinstance(base, str) and base else None
+
+
+def _local() -> dict:
+    """Settings for this computer only, in Anki's main folder beside (not inside) the add-on and profile folders
+    that Loadout copies between computers: Glass mode on/off (a see-through window suits one screen, not every one)."""
+    global _local_cache
+    if _local_cache is None:
+        _local_cache = {}
+        path = _local_path()
+        if path and os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    got = json.load(fh)
+                _local_cache = got if isinstance(got, dict) else {}
+            except Exception:
+                _local_cache = {}
+    return _local_cache
+
+
+def _local_save(**kv) -> None:
+    data = {**_local(), **kv}
+    globals()["_local_cache"] = data
+    path = _local_path()
+    if path:
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+        except Exception as e:
+            print(f"Backdrop: could not save {path}: {e!r}")
+
+
 def conf() -> dict:
     # Defaults fill keys missing from an older saved config; keys it no longer uses are dropped.
     saved = mw.addonManager.getConfig(__name__) or {}
     c = {**DEFAULTS, **{k: v for k, v in saved.items() if k in DEFAULTS}}
+    c["glass"] = bool(_local().get("glass"))  # this computer's own choice; any synced value is ignored
     if c.get("end_mode") == "repeat":  # the old Settings choice is now the repeat button's "one"
         c["end_mode"] = "upnext"
         if "repeat" not in saved:
@@ -238,9 +281,55 @@ def quick_conf() -> dict:
 def save(**changes) -> None:
     global _quick
     c = conf()
+    before = (bool(c.get("glass")), c.get("glass_bg"))
     c.update(changes)
-    mw.addonManager.writeConfig(__name__, c)
+    # Glass and Backdrop's own video never run together: turning one on turns the other off.
+    if changes.get("glass") is True:
+        c["on"] = False
+    elif changes.get("on") is True:
+        c["glass"] = False
+    if bool(c["glass"]) != before[0]:
+        _local_save(glass=bool(c["glass"]))
+    mw.addonManager.writeConfig(__name__, {k: v for k, v in c.items() if k != "glass"})
     _quick = (0.0, None)
+    if (bool(c.get("glass")), c.get("glass_bg")) != before:
+        _sync_glass(c)
+
+
+def _glass_when_idle(tries: int = 0) -> None:
+    """Glass from last time: wait while a window is open over Anki (sync, a welcome window) before the first
+    switch, which briefly rebuilds the main window (up to 2 minutes; then it waits for you to turn it on again)."""
+    if getattr(mw, "col", None) is None or not conf().get("glass"):
+        return
+    busy = mw.app.activeModalWidget() is not None or (hasattr(mw.progress, "busy") and mw.progress.busy())
+    if busy and tries < 240:
+        mw.progress.single_shot(500, lambda: _glass_when_idle(tries + 1), False)
+        return
+    if not busy:
+        _sync_glass()
+
+
+def _see_through() -> bool:
+    """Something shows behind the card: Backdrop's video, or another app in Glass mode (peek works for both)."""
+    c = quick_conf()
+    return bool(c["on"] or (c.get("glass") and glass.active()))
+
+
+def _glass_bg(c: dict) -> int:
+    v = c.get("glass_bg")
+    return max(0, min(100, int(v))) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else 0
+
+
+def _sync_glass(c: dict = None) -> None:
+    """Make the window match the Glass setting; if Glass can't work here, the setting turns itself off."""
+    c = c or conf()
+    want = bool(c.get("glass"))
+    if want and getattr(mw, "col", None) is None:
+        return  # no profile open yet: on_profile_did_open applies it
+    got = glass.apply(want, _glass_bg(c))
+    if want and not got:
+        _local_save(glass=False)
+        tooltip("Glass mode isn't available on this computer.", period=5000)
 
 
 _signin_profile = None
@@ -530,6 +619,8 @@ def _persist_yt_recent() -> None:
 
 def on_profile_did_open() -> None:
     _ensure_yt_recent_seeded()
+    if conf().get("glass"):
+        mw.progress.single_shot(600, _glass_when_idle, False)  # once the window is on screen
     if not conf().get("stay_signed_in"):
         shutil.rmtree(_signin_dir(), ignore_errors=True)
 
@@ -1262,7 +1353,13 @@ def state(plate: bool) -> dict:
         c["quality"], max(1, len(urls)), multi_fps=_fps_choice(c),
         fps_list=live.active_fps(urls) if c["on"] else None,
     )
-    s.update(on=bool(c["on"] and urls), plate=plate, lite=software_rendering(), streams=[])
+    s.update(on=bool(c["on"] and urls and not glass.active()), plate=plate, lite=software_rendering(), streams=[])
+    s["glass"] = glass.active()
+    if s["glass"]:
+        s["picture"] = True  # "Hide picture (keep sound)" belongs to Backdrop's video; Glass always shows through
+    s["glass_bg"] = _glass_bg(c)
+    s["glass_available"] = glass.available()
+    s["resize_cards"] = bool(c.get("resize_cards"))
     s["end_mode"] = _end_mode(c)
     s["queue_n"] = len(_queue(c))
     s["queue_view"] = _queue_view(c, urls[0]) if s["on"] else {"items": [], "is_spotify_app": False}
@@ -1305,7 +1402,12 @@ def allow_autoplay() -> None:
 
 
 def on_set_content(web_content, context) -> None:
+    if glass.active():
+        mw.progress.single_shot(0, glass.keep_clear, False)  # after every add-on's hook (themes repaint the page)
     if not isinstance(context, (Reviewer, Overview)):
+        extra = glass.head_html(context)  # Glass: Anki's other pages (toolbar, bottom bar, deck list) drawn clear too
+        if extra:
+            web_content.head += extra
         return
     web_content.css.append(f"/_addons/{PKG}/web/backdrop.css")
     web_content.js.append(f"/_addons/{PKG}/web/backdrop.js")
@@ -3245,13 +3347,14 @@ def apply(changes: dict) -> None:
         ) or folder_changed
     flags = {k: v for k, v in changes.items()
              if k in ("on", "paused", "picture", "panel", "true_transparency", "auto_scale",
-                      "fill_screen", "side_by_side", "show_spotify_button", "show_mini_bar") and isinstance(v, bool)}
+                      "fill_screen", "side_by_side", "show_spotify_button", "show_mini_bar",
+                      "glass", "resize_cards") and isinstance(v, bool)}
     if flags.get("on"):
         flags["paused"] = False
-    if flags.get("on") is False:
+    if flags.get("on") is False or (flags.get("glass") is True and conf()["on"]):
         _restore_spotify_duck()
     numbers = {k: max(0, min(100, int(v))) for k, v in changes.items()
-               if k in ("strength", "plate_opacity", "volume") and isinstance(v, (int, float))
+               if k in ("strength", "plate_opacity", "volume", "glass_bg") and isinstance(v, (int, float))
                and not isinstance(v, bool) and math.isfinite(v)}
     extra = {}
     cs = changes.get("card_scale")
@@ -3324,11 +3427,12 @@ def apply(changes: dict) -> None:
         extra["held"] = [u for u in changes["held"] if isinstance(u, str) and u in active][:MAX_STREAMS]
     save(**flags, **numbers, **extra)
     if _dialog is not None:
-        for key in ("true_transparency", "side_by_side", "auto_scale", "fill_screen", "show_spotify_button", "show_mini_bar"):
-            if key in flags:
+        for key in ("true_transparency", "side_by_side", "auto_scale", "fill_screen", "show_spotify_button", "show_mini_bar",
+                    "glass", "resize_cards"):
+            if key in flags or (key == "glass" and "on" in flags):
                 cb = getattr(_dialog, key)
                 cb.blockSignals(True)
-                cb.setChecked(flags[key])
+                cb.setChecked(bool(conf().get(key)))
                 cb.blockSignals(False)
         if "auto_scale" in flags or "card_scale" in extra:
             _dialog._sync_card_scale_ui(conf())
@@ -3337,6 +3441,7 @@ def apply(changes: dict) -> None:
     target_new = url or added_url
     if (target_new or played_multi or removed_url or forgot_recent or folder_changed
             or "on" in flags or "side_by_side" in flags or "show_spotify_button" in flags or "show_mini_bar" in flags
+            or "glass" in flags or "resize_cards" in flags or "glass_bg" in numbers
             or "urls" in extra or "side_position" in extra or "mini_position" in extra or "peek_key" in extra):
         refresh(ask_live=bool(target_new or played_multi), only_url=None if played_multi else (target_new or None))
     quality = changes.get("quality")
@@ -3399,6 +3504,7 @@ def on_profile_will_close() -> None:
         except Exception:
             pass
     _stop_break_timer()
+    glass.apply(False, 0)  # the window goes back to normal; the setting stays for next time
     _sync_spotify_poller(False)
     _restore_spotify_duck(blocking=True)
     save_position()
@@ -3529,9 +3635,21 @@ class BackdropDialog(QDialog):
         self.strength.setAccessibleName("Backdrop strength")
         self.plate_opacity = self.slider(c["plate_opacity"], lambda v: self.live(plate_opacity=v))
         self.plate_opacity.setAccessibleName("Study card opacity")
-        self.true_transparency = QCheckBox("True transparency")
+        self.true_transparency = QCheckBox("Clear card (no blur or border)")
         self.true_transparency.setChecked(bool(c.get("true_transparency")))
-        self.true_transparency.setToolTip("Also fade study card blur and border as you slide Study card down.")
+        self.true_transparency.setToolTip("Also fade the study card's blur and border as you slide Study card down.")
+        self.glass = QCheckBox("Glass mode (watch another app behind Anki)")
+        self.glass.setChecked(bool(c.get("glass")))
+        self.glass.setToolTip("Anki turns see-through and stays on top, so a show playing in Safari or another app "
+                              "shows behind your cards. Turns Backdrop's own video off.")
+        self.glass.toggled.connect(lambda v: self.live(glass=bool(v)))
+        self.glass_bg = self.slider(_glass_bg(c), lambda v: self.live(glass_bg=v))
+        self.glass_bg.setAccessibleName("Glass background")
+        self.glass_bg.setToolTip("How much of Anki's background shows over the other app. The card uses Study card.")
+        self.resize_cards = QCheckBox("Resize cards even with no video")
+        self.resize_cards.setChecked(bool(c.get("resize_cards")))
+        self.resize_cards.setToolTip("Use Auto-scale / Card size on the review screen even when no video or Glass mode is on.")
+        self.resize_cards.toggled.connect(lambda v: self.live(resize_cards=bool(v)))
         self.true_transparency.toggled.connect(lambda v: self.live(true_transparency=bool(v)))
         self.fill_screen = QCheckBox("Fill screen (crop to fit)")
         self.fill_screen.setChecked(bool(c.get("fill_screen", True)))
@@ -3660,6 +3778,9 @@ class BackdropDialog(QDialog):
         helper_note.setStyleSheet("color: gray; font-size: 11px;")
 
         form = QFormLayout()
+        form.addRow("", self.glass)
+        self.glass_bg_row = self.labelled(self.glass_bg, "Clear", "Solid")
+        form.addRow("Background", self.glass_bg_row)
         form.addRow("Backdrop", self.labelled(self.strength, "Faint", "Clear"))
         form.addRow("Study card", self.labelled(self.plate_opacity, "Clear", "Solid"))
         form.addRow("", self.true_transparency)
@@ -3668,6 +3789,7 @@ class BackdropDialog(QDialog):
         form.addRow("Side position", self.side_position)
         form.addRow("", self.auto_scale)
         form.addRow("", self.card_scale_box)
+        form.addRow("", self.resize_cards)
         form.addRow("", self.show_spotify_button)
         form.addRow("", self.show_mini_bar)
         form.addRow("Scrubber position", self.mini_position)
@@ -3809,12 +3931,14 @@ class BackdropDialog(QDialog):
                 (self.strength, c["strength"]),
                 (self.plate_opacity, c["plate_opacity"]),
                 (self.volume, c["volume"]),
+                (self.glass_bg, _glass_bg(c)),
             ):
                 if widget.value() != val:
                     widget.blockSignals(True)
                     widget.setValue(val)
                     widget.blockSignals(False)
-            for attr in ("true_transparency", "fill_screen", "side_by_side", "auto_scale", "show_spotify_button", "show_mini_bar"):
+            for attr in ("true_transparency", "fill_screen", "side_by_side", "auto_scale", "show_spotify_button", "show_mini_bar",
+                         "glass", "resize_cards"):
                 cb = getattr(self, attr)
                 want = bool(c.get(attr, True if attr in ("show_spotify_button", "show_mini_bar") else False))
                 if cb.isChecked() != want:
@@ -4865,7 +4989,7 @@ def _install_peek_filter() -> None:
                     return True
             if (t in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress)
                     and event.key() == Qt.Key.Key_Escape and _peek_locked
-                    and mw.state in ("review", "overview") and quick_conf()["on"] and mw.app.activeWindow() is mw):
+                    and mw.state in ("review", "overview") and _see_through() and mw.app.activeWindow() is mw):
                 typing = isinstance(fw, (QLineEdit, QTextEdit, QPlainTextEdit, QComboBox)) or (
                     self._in_widget(fw, mw.web) and _web_focus == "typing")
                 if not typing:
@@ -4888,7 +5012,7 @@ def _install_peek_filter() -> None:
                 return swallow
             if event.modifiers() not in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.KeypadModifier):
                 return False
-            if mw.state not in ("review", "overview") or not quick_conf()["on"] or mw.app.activeWindow() is not mw:
+            if mw.state not in ("review", "overview") or not _see_through() or mw.app.activeWindow() is not mw:
                 return False
             if isinstance(fw, (QLineEdit, QTextEdit, QPlainTextEdit, QComboBox)):
                 return False
@@ -4942,6 +5066,8 @@ gui_hooks.webview_did_receive_js_message.append(on_js_message)
 gui_hooks.state_will_change.append(on_state_will_change)
 gui_hooks.profile_will_close.append(on_profile_will_close)
 gui_hooks.profile_did_open.append(on_profile_did_open)
+if hasattr(gui_hooks, "theme_did_change"):
+    gui_hooks.theme_did_change.append(glass.reapply)
 if hasattr(mw, "app") and hasattr(mw.app, "aboutToQuit"):
     mw.app.aboutToQuit.connect(live.stop_all)
 gui_hooks.av_player_will_play.append(lambda _tag: duck(True))
