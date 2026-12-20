@@ -17,7 +17,7 @@ from aqt.qt import (QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout, QLa
 from aqt.reviewer import Reviewer
 from aqt.utils import askUser, tooltip
 
-from . import glass, live, spotify
+from . import layer, live, player, seethrough, spotify
 
 PKG = mw.addonManager.addonFromModule(__name__)
 mw.addonManager.setWebExports(__name__, r"web/.*")
@@ -56,9 +56,9 @@ DEFAULTS = {"url": "", "urls": [], "muted": [], "on": False, "strength": 30, "pl
             # The repeat button (mini player): a list (playlist, album, Spotify) cycles off → all → one like Spotify;
             # a single video cycles off (Settings → When a video ends) → one (loop) → shuffle (a random saved link).
             "repeat": "off",
-            # Glass mode: Anki turns see-through (another app's video shows behind the card) and stays on top.
-            # glass_bg: how solid the background is (0 = fully clear). Glass and Backdrop's own video never run together.
-            "glass": False, "glass_bg": 0,
+            # Glass mode: Anki turns see-through (another app's video shows behind the card).
+            # glass_bg: how solid Anki's background is over a show playing behind Anki (0 = fully clear).
+            "glass_bg": 0,
             # Card size (auto-scale / Card size) also applies with no video or Glass playing.
             "resize_cards": False}
 VALID_SPEEDS = (0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
@@ -159,6 +159,8 @@ _yt_looking = set()  # YouTube links whose direct video files are being looked u
 _yt_embed = set()  # YouTube links played by YouTube's own player this session (direct files weren't available)
 _yt_live = set()  # YouTube links that turned out to be live streams (the converter plays those)
 _yt_retried = {}  # link -> when its direct files were last looked up again after an error
+_list_switched = {}  # list link -> when the user last moved it to another video (the old one's error then is expected)
+_list_bad = {}  # list link -> videos in a row that couldn't be loaded (each is skipped; 3 → YouTube's own player)
 _upnext_looking = set()  # links whose YouTube "Up next" is being read
 _advancing = set()  # links currently looking up their next video in advance()
 _sp_looking = set()  # Spotify web links currently resolving track audio/art
@@ -177,6 +179,7 @@ _spotify_last_queue_sig = None
 _spotify_queue_dialog = None
 _spotify_ducked = False
 _spotify_pre_duck_vol = None
+_ducked = False  # card audio is playing (the browser player is turned down too)
 _yt_recent_seeded = False
 NEED_HELPER = "To play it in Anki, download the free yt-dlp helper in Tools → Backdrop Video…"
 
@@ -248,7 +251,6 @@ def conf() -> dict:
     # Defaults fill keys missing from an older saved config; keys it no longer uses are dropped.
     saved = mw.addonManager.getConfig(__name__) or {}
     c = {**DEFAULTS, **{k: v for k, v in saved.items() if k in DEFAULTS}}
-    c["glass"] = bool(_local().get("glass"))  # this computer's own choice; any synced value is ignored
     if c.get("end_mode") == "repeat":  # the old Settings choice is now the repeat button's "one"
         c["end_mode"] = "upnext"
         if "repeat" not in saved:
@@ -281,38 +283,15 @@ def quick_conf() -> dict:
 def save(**changes) -> None:
     global _quick
     c = conf()
-    before = (bool(c.get("glass")), c.get("glass_bg"))
     c.update(changes)
-    # Glass and Backdrop's own video never run together: turning one on turns the other off.
-    if changes.get("glass") is True:
-        c["on"] = False
-    elif changes.get("on") is True:
-        c["glass"] = False
-    if bool(c["glass"]) != before[0]:
-        _local_save(glass=bool(c["glass"]))
-    mw.addonManager.writeConfig(__name__, {k: v for k, v in c.items() if k != "glass"})
+    mw.addonManager.writeConfig(__name__, c)
     _quick = (0.0, None)
-    if (bool(c.get("glass")), c.get("glass_bg")) != before:
-        _sync_glass(c)
-
-
-def _glass_when_idle(tries: int = 0) -> None:
-    """Glass from last time: wait while a window is open over Anki (sync, a welcome window) before the first
-    switch, which briefly rebuilds the main window (up to 2 minutes; then it waits for you to turn it on again)."""
-    if getattr(mw, "col", None) is None or not conf().get("glass"):
-        return
-    busy = mw.app.activeModalWidget() is not None or (hasattr(mw.progress, "busy") and mw.progress.busy())
-    if busy and tries < 240:
-        mw.progress.single_shot(500, lambda: _glass_when_idle(tries + 1), False)
-        return
-    if not busy:
-        _sync_glass()
 
 
 def _see_through() -> bool:
-    """Something shows behind the card: Backdrop's video, or another app in Glass mode (peek works for both)."""
+    """Something shows behind the card: Backdrop's video, or a show in the browser behind Anki (peek works for both)."""
     c = quick_conf()
-    return bool(c["on"] or (c.get("glass") and glass.active()))
+    return bool(c["on"] or _pl_mode == "behind")
 
 
 def _glass_bg(c: dict) -> int:
@@ -320,16 +299,558 @@ def _glass_bg(c: dict) -> int:
     return max(0, min(100, int(v))) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else 0
 
 
-def _sync_glass(c: dict = None) -> None:
-    """Make the window match the Glass setting; if Glass can't work here, the setting turns itself off."""
-    c = c or conf()
-    want = bool(c.get("glass"))
-    if want and getattr(mw, "col", None) is None:
-        return  # no profile open yet: on_profile_did_open applies it
-    got = glass.apply(want, _glass_bg(c))
-    if want and not got:
-        _local_save(glass=False)
-        tooltip("Glass mode isn't available on this computer.", period=5000)
+# ---- Pages with Backdrop: Side by side = a page beside the card, drawn inside Anki's window (layer.py, any
+# computer); Behind Anki = a show in a real browser window right behind a see-through Anki (player.py, Mac) for
+# what Anki's own engine can't play (copy-protected streaming, H.264-only sites, sign-in web players).
+_pl = None  # player.Player: the browser window behind Anki
+_pane = None  # layer.Layer: the page beside the card
+_pl_mode = None  # what is shown: "behind" or "side"
+_pl_behind = None  # the link playing behind Anki (kept in memory only)
+_pl_goal = None  # the last address Anki sent the page to (pages you open inside it are left alone)
+_pl_rect = None  # where the page wants it: (x, y, w, h) in page pixels
+_pl_offer = None  # a link that won't play inside Anki, offered for "Play behind Anki"
+_pl_broken = False  # the browser player failed: it stays off until Anki restarts
+_pane_broken = False  # the page beside the card failed: Side by side falls back to Backdrop's own video pane
+_pl_peek = False  # peeking at the show: clicks go through Anki to it
+_pl_paused = False
+_pl_closing = False  # Anki is closing the browser window itself (not the user)
+_pl_browser = (0.0, None)  # (when looked up, (name, program) or None)
+_pl_place_due = False
+_pl_filter = None
+_pl_reorder_at = 0.0  # when the show was last put back right behind Anki (at most every 2 s)
+_pl_last = None  # the browser process of the window closed last (a new one waits until it has quit)
+_pl_away = False  # the page waits because you left the study screens
+
+
+def _player_browser():
+    global _pl_browser
+    at, found = _pl_browser
+    if not at or time.monotonic() - at > 60:
+        found = player.find_browser()
+        _pl_browser = (time.monotonic(), found)
+    return found
+
+
+def player_available() -> bool:
+    """A browser window can play behind Anki (Mac with Chrome, Edge, Brave… installed)."""
+    return bool(player.IS_MAC and not _pl_broken and _player_browser())
+
+
+def _web_link(url) -> bool:
+    return isinstance(url, str) and url.startswith(("http://", "https://"))
+
+
+def _player_want(c: dict):
+    """(mode, address) the page should show now, or (None, None)."""
+    if getattr(mw, "col", None) is None:
+        return None, None
+    if c.get("side_by_side") and not _pane_broken:
+        playing = c.get("url") if c.get("on") else None
+        if playing and playing not in (_pl_offer, _pl_behind):
+            # Backdrop plays it itself (any site, converted if need be): its own video sits beside the card.
+            # Anki's page engine can't play most sites' video (no H.264), so their pages wouldn't.
+            return None, None
+        # Nothing playing: a page for looking things up. A link Backdrop can't play: its page, in case it plays here.
+        return "side", (playing if _web_link(playing) else layer.HOME_URL)
+    if _pl_behind and c.get("on") and c.get("url") == _pl_behind and player_available():
+        return "behind", _pl_behind
+    return None, None
+
+
+def _page_obj():
+    """What shows the page now: the layer beside the card or the browser window behind Anki."""
+    if _pl_mode == "side":
+        return _pane if _pane is not None and not _pane.closed else None
+    if _pl_mode == "behind":
+        return _pl if _pl is not None and not _pl.closed else None
+    return None
+
+
+def _player_state(c: dict) -> dict:
+    found = _player_browser() if player.IS_MAC else None
+    obj = _page_obj()
+    info = dict(obj.info) if obj is not None else {"url": "", "title": ""}
+    return {"mode": _pl_mode, "available": bool(found and not _pl_broken), "browser": found[0] if found else "",
+            "title": info.get("title") or "", "url": info.get("url") or "", "paused": _pl_paused,
+            "offer": _pl_offer if _pl_offer and c.get("url") == _pl_offer and not _pl_mode else None}
+
+
+def _player_post(fn, *args) -> None:
+    mw.taskman.run_on_main(lambda: fn(*args))
+
+
+def _player_failed(e, side: bool = False) -> None:
+    global _pl_broken, _pane_broken
+    if side:
+        _pane_broken = True
+        print(f"Backdrop: the page beside the card failed and is off until Anki restarts: {e!r}")
+    else:
+        _pl_broken = True
+        print(f"Backdrop: the browser player failed and is off until Anki restarts: {e!r}")
+    _close_player()
+    tooltip("Backdrop couldn't show that page here." if side else
+            "Backdrop couldn't use the browser player on this computer.", period=5000)
+
+
+def _sync_player() -> None:
+    """Show, point or close the page to match the settings. Called after every refresh and page change (never on
+    a timer)."""
+    global _pl_mode, _pl_away
+    mode, url = _player_want(conf())
+    if mode != "behind" and _pl is not None:
+        _close_browser()
+    if mode != "side" and _pane is not None:
+        _close_pane()
+    if not mode:
+        _pl_mode = None
+        _pl_away = False
+        return
+    on_screen = mw.state in ("review", "overview")
+    if mode == "side":
+        _sync_pane(url, on_screen)
+    else:
+        _sync_browser(url, on_screen)
+    if _page_obj() is not None and (not on_screen) != _pl_away:
+        # Off the study screens Anki covers the page: its video waits there, as Backdrop's own video does,
+        # and goes on when you're back (unless you paused it).
+        _pl_away = not on_screen
+        if not _pl_paused:
+            _page_obj().media(pause=_pl_away)
+
+
+def _sync_pane(url: str, on_screen: bool) -> None:
+    global _pane, _pl_mode, _pl_goal, _pl_paused
+    try:
+        if _pane is None or _pane.closed:
+            if not on_screen:
+                return  # opens when you're back on a card or deck screen
+            _pane = layer.new_layer(mw.web.parentWidget(), _browse_profile(), None)
+            me = _pane
+            # Only the page that is open now speaks: a closed one's late messages are ignored.
+            _pane.on_event = lambda kind, data, me=me: _on_pane_event(kind, data) if me is _pane else None
+            _pl_paused = False
+            _pane.media(volume=_player_vol(), peek=_norm_peek_key(conf().get("peek_key", "P")) or "P")
+            _pane.set_mode("side")
+            _pane.navigate(url)
+            _pl_goal = url
+            _watch_window()
+        elif url != _pl_goal:
+            _pane.navigate(url)
+            _pl_goal = url
+        _pl_mode = "side"
+        _pane.setVisible(on_screen and _pl_rect is not None)
+        _place_player()
+    except Exception as e:  # noqa: BLE001
+        _player_failed(e, side=True)
+
+
+def _sync_browser(url: str, on_screen: bool) -> None:
+    global _pl, _pl_mode, _pl_goal, _pl_paused
+    try:
+        if _pl is None or _pl.closed:
+            if not on_screen:
+                return
+            if _pl_last is not None and _pl_last.poll() is None:
+                # The last browser is still closing: a new one now would hand over to it and quit at once.
+                mw.progress.single_shot(400, _sync_player, False)
+                return
+            if _full_screen_wait():
+                mw.progress.single_shot(300, _sync_player, False)
+                return
+            name, exe = _player_browser()
+            _pl = player.Player(exe, player.profile_dir(mw.pm.base), _player_post, None)
+            me = _pl
+            _pl.on_event = lambda kind, data, me=me: _on_player_event(kind, data) if me is _pl else None
+            _pl.peek_key = _norm_peek_key(conf().get("peek_key", "P")) or "P"
+            _pl_paused = False
+            _pl_mode = "behind"  # where it goes: right behind the whole page
+            _pl.start(url, _player_bounds() or _player_guess())
+            _pl_goal = url
+            _watch_window()
+        elif url != _pl_goal:
+            _pl.navigate(url)
+            _pl_goal = url
+        _pl_mode = "behind"
+        seethrough.set_clear(on_screen)
+        if on_screen:
+            seethrough.reclear()
+        _place_player()
+    except Exception as e:  # noqa: BLE001 - never leave Anki half see-through
+        _player_failed(e)
+
+
+def _close_browser(wait: bool = False) -> None:
+    global _pl, _pl_peek, _pl_closing, _pl_last
+    p, _pl = _pl, None
+    _pl_peek = False
+    if p is not None and p.proc is not None:
+        _pl_last = p.proc
+    if p is not None and not p.closed:
+        _pl_closing = True
+        try:
+            p.close(wait=wait)
+        except Exception:
+            pass
+    try:
+        seethrough.set_clear(False)
+    except Exception as e:  # noqa: BLE001
+        print(f"Backdrop: could not make the window solid again: {e!r}")
+
+
+def _close_pane() -> None:
+    global _pane
+    p, _pane = _pane, None
+    if p is not None:
+        try:
+            p.close_layer()
+        except Exception:
+            pass
+
+
+def _close_player(wait: bool = False) -> None:
+    global _pl_mode, _pl_goal, _pl_rect, _pl_away
+    _close_browser(wait=wait)
+    _close_pane()
+    _pl_mode = _pl_goal = None
+    _pl_rect = None
+    _pl_away = False
+
+
+def _page_gone(mode) -> None:
+    """The page went away by itself (window closed, crashed): its mode ends with it."""
+    global _pl_behind
+    if mode == "behind":
+        _pl_behind = None
+        save(on=False)
+    elif mode == "side":
+        save(side_by_side=False)
+    refresh()
+
+
+def _on_pane_event(kind: str, data) -> None:
+    if _pane is None:
+        return
+    if kind == "crashed":
+        _close_player()
+        tooltip("The page beside the card stopped working, so Backdrop closed it.", period=4000)
+        _page_gone("side")
+    elif kind == "info" and mw.state in ("review", "overview"):
+        mw.web.eval("window.backdrop && backdrop.playerInfo(%s)" % json.dumps(data).replace("</", "<\\/"))
+    elif kind == "key" and data == "down":
+        mw.web.setFocus()  # Esc or P in the page: the keys go back to the card
+
+
+def _on_player_event(kind: str, data) -> None:
+    global _pl_closing
+    p = _pl
+    if kind == "closed":
+        if p is not None and p.closed:  # you closed its window (or it crashed): the mode ends with it
+            mode = _pl_mode
+            _close_player()
+            _page_gone(mode)
+        _pl_closing = False
+        return
+    if p is None:
+        return
+    if kind == "ready":
+        p.set_peek_key(_norm_peek_key(conf().get("peek_key", "P")) or "P")
+        _player_volume()
+        if conf().get("paused"):
+            _player_pause(True)  # Backdrop is paused: the show starts paused too
+        _place_player()
+        # A browser that starts comes to the front by itself: Anki takes the front back (the show stays right behind).
+        if mw.state in ("review", "overview"):
+            mw.progress.single_shot(300, seethrough.bring_anki_forward, False)
+    elif kind == "info":
+        _player_volume()
+        _player_title(data)
+        if mw.state in ("review", "overview"):
+            mw.web.eval("window.backdrop && backdrop.playerInfo(%s)" % json.dumps(data).replace("</", "<\\/"))
+    elif kind == "key" and _pl_mode == "behind":
+        # P in the show: back to Anki (ends a peek, held or locked).
+        if data == "down" or _pl_peek:
+            _end_player_peek()
+
+
+def _player_pause(paused: bool) -> None:
+    global _pl_paused
+    obj = _page_obj()
+    if obj is not None and bool(paused) != _pl_paused:
+        _pl_paused = bool(paused)
+        obj.media(pause=_pl_paused)
+
+
+def _player_title(info) -> None:
+    """A link played behind Anki gets the page's title in Recent (Anki never read the page itself), once, and only
+    while the browser still shows that link (not a sign-in page or another page opened inside it)."""
+    if _pl_mode != "behind" or not _pl_behind or not isinstance(info, dict):
+        return
+    title = str(info.get("title") or "").strip()[:300]
+    at = str(info.get("url") or "")
+    if not title or at.rstrip("/") != _pl_behind.rstrip("/"):  # whole address: some sites route after "#"
+        return
+    rec = next((r for r in conf().get("recent") or [] if isinstance(r, dict) and r.get("url") == _pl_behind), None)
+    if rec is not None and not rec.get("title"):
+        set_title(title, _pl_behind)
+
+
+def _player_vol() -> float:
+    vol = conf()["volume"] / 100
+    return vol / 4 if _ducked else vol
+
+
+def _player_volume() -> None:
+    obj = _page_obj()
+    if obj is not None:
+        obj.media(volume=_player_vol())
+
+
+def _top_inset() -> float:
+    """How far a toolbar floating over the top of the page reaches down it (Onigiri draws Anki's top bar over
+    the page), in page pixels: the page beside the card starts below it."""
+    try:
+        from aqt.qt import QPoint
+        tb = getattr(mw, "toolbarWeb", None)
+        if tb is None or not tb.isVisible() or tb.height() <= 0:
+            return 0
+        web_top = mw.web.mapToGlobal(QPoint(0, 0)).y()
+        tb_top = tb.mapToGlobal(QPoint(0, 0)).y()
+        inset = tb_top + tb.height() - web_top
+        if tb_top > web_top + 2 or inset <= 0 or inset > mw.web.height() * 0.3:
+            return 0  # the toolbar sits above the page, not over it
+        return round(inset / (mw.web.zoomFactor() or 1.0))
+    except Exception:
+        return 0
+
+
+def _player_guess() -> dict:
+    g = mw.geometry()
+    return {"left": g.x(), "top": g.y(), "width": g.width(), "height": g.height()}
+
+
+def _player_bounds():
+    """The browser window's place on screen, right behind the page (None until the page says where it is)."""
+    if _pl_rect is None or getattr(mw, "web", None) is None:
+        return None
+    from aqt.qt import QPoint
+    x, y, w, h = _pl_rect
+    zf = mw.web.zoomFactor() or 1.0
+    o = mw.web.mapToGlobal(QPoint(0, 0))
+    left, top, width, height = o.x() + x * zf, o.y() + y * zf, w * zf, h * zf
+    top -= player.TITLE_BAR  # its own title bar hides behind Anki's top bar
+    height += player.TITLE_BAR
+    return {"left": round(left), "top": round(top), "width": round(width), "height": round(height)}
+
+
+def _pane_geometry():
+    """The page beside the card, inside Anki's window (where the page's pane wants it)."""
+    if _pl_rect is None:
+        return None
+    from aqt.qt import QRect
+    g = mw.web.geometry()
+    x, y, w, h = _pl_rect
+    zf = mw.web.zoomFactor() or 1.0
+    return QRect(round(g.x() + x * zf), round(g.y() + y * zf), round(w * zf), round(h * zf))
+
+
+def _place_player() -> None:
+    global _pl_place_due
+    _pl_place_due = False
+    if _pane is not None and not _pane.closed:
+        r = _pane_geometry()
+        if r is not None:
+            if r != _pane.geometry():
+                _pane.setGeometry(r)
+            if mw.state in ("review", "overview") and not _pane.isVisible():
+                _pane.show()
+    if _pl is None or _pl.closed:
+        return
+    if mw.isMinimized():
+        _pl.minimize()
+        return
+    b = _player_bounds()
+    if b:
+        _pl.set_bounds(b["left"], b["top"], b["width"], b["height"])
+
+
+def _place_soon() -> None:
+    global _pl_place_due
+    if not _pl_place_due:
+        _pl_place_due = True
+        mw.progress.single_shot(0, _place_player, False)
+
+
+def _end_player_peek() -> None:
+    global _pl_peek, _peek_locked
+    _pl_peek = False
+    _peek_locked = False
+    seethrough.ignore_mouse(False)
+    if _peek_filter is not None:
+        _peek_filter._peeking = False
+    if mw.state in ("review", "overview"):
+        mw.web.eval("window.backdrop && backdrop.peek(false)")
+    seethrough.bring_anki_forward()
+
+
+def _on_app_state(st) -> None:
+    """Back in Anki: end a peek, and put the show right behind Anki again if another app came between."""
+    from aqt.qt import Qt
+    if st != Qt.ApplicationState.ApplicationActive or _pl is None or _pl.closed or not seethrough.active():
+        return
+    global _pl_reorder_at
+    if _pl_peek:
+        _end_player_peek()
+    if time.monotonic() - _pl_reorder_at < 2:
+        return
+    try:
+        if seethrough.covered_between(seethrough.window_order(), seethrough.anki_window_number(), _pl.pid):
+            _pl_reorder_at = time.monotonic()
+            _pl.bring_front()
+            mw.progress.single_shot(200, seethrough.bring_anki_forward, False)
+    except Exception:
+        pass
+
+
+_fs_asked_at = 0.0  # when Backdrop last asked Anki to leave full screen for the browser player
+
+
+def _full_screen_wait() -> bool:
+    """macOS gives a full-screen window its own desktop, where nothing can sit behind Anki. So the browser player
+    first has Anki fill the screen as a normal window, and opens only once macOS has moved it back to the desktop
+    (else the browser lands on another desktop). True while that is still going on."""
+    global _fs_asked_at
+    if not player.IS_MAC:
+        return False
+    now = time.monotonic()
+    if seethrough.full_screen():
+        if now - _fs_asked_at > 8:
+            _fs_asked_at = now
+            from aqt.qt import Qt
+            mw.setWindowState((mw.windowState() & ~Qt.WindowState.WindowFullScreen) | Qt.WindowState.WindowMaximized)
+            tooltip("With a show behind Anki, Anki fills the screen instead of going full screen.", period=4000)
+        return now - _fs_asked_at < 6  # macOS never let go: open anyway rather than never
+    return now - _fs_asked_at < 1.0  # just out: macOS is still settling the window on the desktop
+
+
+def _watch_window() -> None:
+    """Follow Anki's window: moved, resized, full screen, minimized, back from another app."""
+    global _pl_filter
+    if _pl_filter is not None:
+        return
+    from aqt.qt import QEvent, QObject
+
+    class _Follow(QObject):
+        def eventFilter(self, obj, event):  # noqa: N802 - Qt's name
+            if _pl is None and _pane is None:
+                return False
+            kind = event.type()
+            if kind in (QEvent.Type.Move, QEvent.Type.Resize):
+                _place_soon()
+            elif kind == QEvent.Type.WindowStateChange and obj is mw:
+                mw.progress.single_shot(0, lambda: _pl is not None and _full_screen_wait(), False)
+                _place_soon()
+            return False
+
+    _pl_filter = _Follow(mw)
+    mw.installEventFilter(_pl_filter)
+    mw.web.installEventFilter(_pl_filter)
+    mw.app.applicationStateChanged.connect(_on_app_state)
+
+
+def _offer_behind(url: str, msg: str) -> None:
+    """A link that won't play inside Anki: offer the browser player (or say how to get one)."""
+    global _pl_offer
+    if conf().get("side_by_side") and _web_link(url) and not _pane_broken:
+        _pl_offer = url  # its page opens beside the card (↗ there hands it to your browser)
+        tooltip(msg + " Its page opens beside the card instead.", period=6000)
+        refresh()
+    elif player_available():
+        _pl_offer = url
+        tooltip(msg + " Use <b>Play behind Anki</b> in Backdrop's panel to watch it in your browser instead.",
+                period=7000)
+        refresh()
+    elif player.IS_MAC:
+        tooltip(msg + " To watch it behind Anki, install Chrome or Edge (free).", period=7000)
+    else:
+        tooltip(msg, period=6000)
+
+
+def play_behind(url: str) -> None:
+    """Play a link in the browser behind Anki (and remember it in Recent like any link)."""
+    global _pl_behind, _pl_offer
+    if not _web_link(url) or not player_available():
+        return
+    url = url.strip()
+    if conf().get("side_by_side"):
+        save(side_by_side=False)
+    if conf().get("url") != url or not conf().get("on"):
+        play_url(url)
+    _pl_behind = url
+    _pl_offer = None
+    refresh()
+
+
+def _player_go(text: str) -> None:
+    """The search box above the page beside the card: a link opens, anything else is searched."""
+    from urllib.parse import quote_plus
+    t = (text or "").strip()
+    obj = _page_obj()
+    if not t or obj is None:
+        return
+    if re.match(r"^https?://", t, re.I):
+        url = t
+    elif " " not in t and re.match(r"^[\w-]+(\.[\w-]+)+(:\d+)?(/.*)?$", t):
+        url = "https://" + t
+    else:
+        url = "https://duckduckgo.com/?q=" + quote_plus(t)
+    obj.navigate(url)
+
+
+def _player_cmd(msg: dict) -> None:
+    global _pl_rect, _pl_peek, _pl_behind
+    act = msg.get("act")
+    if act == "rect":
+        try:
+            r = tuple(float(msg[k]) for k in ("x", "y", "w", "h"))
+        except (KeyError, TypeError, ValueError):
+            return
+        if all(math.isfinite(v) for v in r) and r[2] > 20 and r[3] > 20:
+            _pl_rect = r
+            seethrough.reclear()  # the page just finished drawing: themes may have painted it solid
+            _place_soon()
+        return
+    if act == "behind" and isinstance(msg.get("url"), str):
+        # Only the link Backdrop itself offered (card content shares this page and could send any link).
+        if _pl_offer and msg["url"].strip() == _pl_offer:
+            play_behind(msg["url"])
+        return
+    if act == "peek":
+        _pl_peek = bool(msg.get("on")) and _pl_mode == "behind" and _pl is not None
+        seethrough.ignore_mouse(_pl_peek)
+        return
+    obj = _page_obj()
+    if obj is None:
+        return
+    if act == "close":
+        if _pl_mode == "side":
+            apply({"side_by_side": False})
+        else:
+            _pl_behind = None
+            apply({"on": False})
+    elif act in ("back", "forward"):
+        obj.history(-1 if act == "back" else 1)
+    elif act == "go":
+        _player_go(msg.get("text"))
+    elif act == "pause":
+        save(paused=not _pl_paused)  # one pause for Backdrop and the page
+        _player_pause(not _pl_paused)
+        refresh()
+    elif act == "external" and _pl_mode == "side":
+        # A page Anki's engine can't play (copy-protected or H.264-only video): your own browser opens it.
+        from aqt.qt import QDesktopServices, QUrl
+        at = (obj.info.get("url") or _pl_goal or "").strip()
+        if _web_link(at):
+            QDesktopServices.openUrl(QUrl(at))
 
 
 _signin_profile = None
@@ -619,8 +1140,6 @@ def _persist_yt_recent() -> None:
 
 def on_profile_did_open() -> None:
     _ensure_yt_recent_seeded()
-    if conf().get("glass"):
-        mw.progress.single_shot(600, _glass_when_idle, False)  # once the window is on screen
     if not conf().get("stay_signed_in"):
         shutil.rmtree(_signin_dir(), ignore_errors=True)
 
@@ -1068,7 +1587,7 @@ def _next_saved(c: dict, url: str) -> dict:
 
 def _queue_view(c: dict, primary_url: str) -> dict:
     items = [
-        {"source": "queue", "index": i, "title": it["title"] or it["url"], "url": it["url"]}
+        {"source": "queue", "index": i, "title": it["title"] or _site(it["url"]), "url": it["url"]}
         for i, it in enumerate(_queue(c))
     ]
     is_sp_app = spotify.is_spotify_app(primary_url)
@@ -1087,8 +1606,11 @@ def _queue_view(c: dict, primary_url: str) -> dict:
     elif spotify.is_spotify(primary_url):
         for it in spotify.web_upcoming(primary_url):
             items.append({"source": "playlist", "index": it["index"], "title": it["title"]})
-    elif live.is_youtube(primary_url):
+    elif live.is_youtube(primary_url) and live.yt_list(primary_url):
         for it in live.yt_list_upcoming(primary_url):
+            items.append({"source": "playlist", "index": it["index"], "title": it["title"]})
+    else:  # an album or list from any other site
+        for it in live.album_upcoming(primary_url):
             items.append({"source": "playlist", "index": it["index"], "title": it["title"]})
     out = {"items": items, "is_spotify_app": is_sp_app}
     if is_sp_app:
@@ -1102,7 +1624,7 @@ def _up_next_info(c: dict, url: str):
     q = _queue(c)
     if spotify.is_spotify_app(url):
         sp_q = spotify.api_cached_queue().get("items") or [] if spotify.api_is_connected(ADDON_DIR) else []
-        title = (q[0]["title"] or q[0]["url"]) if q else ((sp_q[0].get("title") or "") if sp_q else "Next track in Spotify")
+        title = (q[0]["title"] or _site(q[0]["url"])) if q else ((sp_q[0].get("title") or "") if sp_q else "Next track in Spotify")
         return {
             "queued": len(q),
             "shuffle": bool(spotify.app_cached_state().get("shuffling")),
@@ -1113,20 +1635,21 @@ def _up_next_info(c: dict, url: str):
     sp_lst = spotify.web_list(url) if spotify.is_spotify(url) else None
     lst = sp_lst or live.yt_list(url)
     alb = live.album(url)
-    shuf = lst["shuffle"] if lst and lst["count"] > 1 else (False if len(q) >= 2 else None)
+    shuf = (lst["shuffle"] if lst and lst["count"] > 1 else alb.get("shuffle", False) if alb
+            else (False if len(q) >= 2 else None))
     rep_mode = _repeat_mode(c, url)
     info = {"queued": len(q), "shuffle": shuf, "title": "", "repeat": rep_mode == "one"}
     mode = _end_mode(c)
     if rep_mode == "one":
         pass  # "Repeats this one"
     elif q:
-        info["title"] = q[0]["title"] or q[0]["url"]
+        info["title"] = q[0]["title"] or _site(q[0]["url"])
     elif lst and lst["count"] > 1 and (not lst["at_end"] or rep_mode == "all"):
         info["title"] = lst["next_title"]
     elif sp_lst and sp_lst["count"] > 1:
         info["title"] = "Stops after this one"  # Spotify: the end of a playlist with repeat off
     elif alb and alb["count"] > 1 and (alb["index"] + 1 < alb["count"] or rep_mode == "all"):
-        info["title"] = f"Video {(alb['index'] + 1) % alb['count'] + 1} of {alb['count']}"
+        info["title"] = f"Video {alb['next']} of {alb['count']}"
     elif rep_mode == "shuffle":
         info["title"] = "A random saved link (shuffle)"
     elif mode in UP_NEXT_MODES and live.is_bilibili(url) and live.bilibili_bvid(url):
@@ -1137,14 +1660,14 @@ def _up_next_info(c: dict, url: str):
             nxt = _next_saved(c, url)
             if not nxt:
                 return None if info["shuffle"] is None else {**info, "repeat": True}
-            info["title"] = nxt["title"] or nxt["url"]
+            info["title"] = nxt["title"] or _site(nxt["url"])
             return info
         info["title"] = nxt_t or (nxt_u if nxt_u else "")
     elif mode == "saved" or not live.is_youtube(url):
         nxt = _next_saved(c, url)
         if not nxt:
             return None if info["shuffle"] is None else {**info, "repeat": True}
-        info["title"] = nxt["title"] or nxt["url"]
+        info["title"] = nxt["title"] or _site(nxt["url"])
     else:
         _check_youtube_login()  # first: a changed login forgets Up next picks made for someone else
         vid, title = live.cached_up_next(url, mode == "upnext")
@@ -1353,12 +1876,12 @@ def state(plate: bool) -> dict:
         c["quality"], max(1, len(urls)), multi_fps=_fps_choice(c),
         fps_list=live.active_fps(urls) if c["on"] else None,
     )
-    s.update(on=bool(c["on"] and urls and not glass.active()), plate=plate, lite=software_rendering(), streams=[])
-    s["glass"] = glass.active()
-    if s["glass"]:
-        s["picture"] = True  # "Hide picture (keep sound)" belongs to Backdrop's video; Glass always shows through
+    mode, _addr = _player_want(c)
+    s.update(on=bool(c["on"] and urls and not mode), plate=plate, lite=software_rendering(), streams=[])
+    s["player"] = {**_player_state(c), "mode": mode, "top_inset": _top_inset() if mode == "side" else 0}
+    if mode:
+        s["picture"] = True  # "Hide picture (keep sound)" belongs to Backdrop's own video
     s["glass_bg"] = _glass_bg(c)
-    s["glass_available"] = glass.available()
     s["resize_cards"] = bool(c.get("resize_cards"))
     s["end_mode"] = _end_mode(c)
     s["queue_n"] = len(_queue(c))
@@ -1401,16 +1924,22 @@ def allow_autoplay() -> None:
         mw.web.setPlaybackRequiresGesture(False)
 
 
+def _web_version(name: str) -> int:
+    """The page file's last change: in its address, so an updated add-on never runs on a copy the page engine kept."""
+    try:
+        return int(os.path.getmtime(os.path.join(ADDON_DIR, "web", name)))
+    except OSError:
+        return 0
+
+
 def on_set_content(web_content, context) -> None:
-    if glass.active():
-        mw.progress.single_shot(0, glass.keep_clear, False)  # after every add-on's hook (themes repaint the page)
+    if context is not None and getattr(context, "web", None) is getattr(mw, "web", None):
+        # Every main-screen change: after all add-ons' hooks (themes repaint the page), clear or solid as needed.
+        mw.progress.single_shot(0, _sync_player, False)
     if not isinstance(context, (Reviewer, Overview)):
-        extra = glass.head_html(context)  # Glass: Anki's other pages (toolbar, bottom bar, deck list) drawn clear too
-        if extra:
-            web_content.head += extra
         return
-    web_content.css.append(f"/_addons/{PKG}/web/backdrop.css")
-    web_content.js.append(f"/_addons/{PKG}/web/backdrop.js")
+    web_content.css.append(f"/_addons/{PKG}/web/backdrop.css?v={_web_version('backdrop.css')}")
+    web_content.js.append(f"/_addons/{PKG}/web/backdrop.js?v={_web_version('backdrop.js')}")
     s = state(isinstance(context, Reviewer))
     web_content.body += f"<script>{start_js(s)}</script>"
     allow_autoplay()
@@ -1432,10 +1961,12 @@ def on_js_message(handled, message, context):
                 _not_live.discard(slot_url)
                 go_live(slot_url)
             elif not live.ready(slot_url) and slot_url not in _looking:
-                if not os.path.exists(live.helper_path(ADDON_DIR)):
+                if player_available():
+                    _offer_behind(slot_url, f"This video only plays on {_site(slot_url)}.")
+                elif not os.path.exists(live.helper_path(ADDON_DIR)):
                     tooltip(f"This video only plays on {_site(slot_url)}. " + NEED_HELPER, period=7000)
                 else:
-                    tooltip(blocked_msg(slot_url), period=6000)
+                    _offer_behind(slot_url, blocked_msg(slot_url))
         elif code == "live":
             if slot_url:
                 go_live(slot_url)
@@ -1451,7 +1982,9 @@ def on_js_message(handled, message, context):
         elif code == "ytdirect":
             # A directly played YouTube video stopped or failed: its file links expire after ~6 hours, so look them
             # up again (once per 2 minutes); if that keeps failing, YouTube's own player tries.
-            if slot_url in active_urls():
+            if time.time() - _list_switched.get(slot_url, 0) < 10:
+                pass  # the video it was playing was just switched away on purpose: not a failure
+            elif slot_url in active_urls():
                 live.yt_forget(slot_url)
                 if time.time() - _yt_retried.get(slot_url, 0) < 120:
                     _yt_embed.add(slot_url)
@@ -1529,6 +2062,14 @@ def on_js_message(handled, message, context):
     if message.startswith("backdrop:focus:"):
         global _web_focus
         _web_focus = message.split(":", 2)[2] if message.split(":", 2)[2] in ("typing", "frame") else ""
+        return True, None
+    if message.startswith("backdrop:player:"):
+        try:
+            msg = json.loads(message[len("backdrop:player:"):])
+        except ValueError:
+            msg = None
+        if isinstance(msg, dict) and isinstance(context, (Reviewer, Overview)):
+            _player_cmd(msg)
         return True, None
     if message.startswith("backdrop:peek_locked:"):
         global _peek_locked
@@ -1820,9 +2361,12 @@ def go_live(url: str, quiet: bool = False, direct: bool = False, asked: bool = F
 
     def done(fut):
         _looking.discard(url)
+        global _pl_offer
         try:
             title = fut.result()
         except Exception as e:
+            if live.ready(url) or live.direct(url):
+                return  # it already plays another way: nothing to report
             _not_live.add(url)  # not looked up again until the link is played again (no repeat tooltips)
             if direct:
                 tooltip("This video file couldn't be played. Try the page it's on, or a YouTube link.", period=6000)
@@ -1836,17 +2380,22 @@ def go_live(url: str, quiet: bool = False, direct: bool = False, asked: bool = F
                     _not_live.discard(url)
                     refresh()
                 elif _frame_checked.get(url):  # the site refuses to be shown in Anki and no video was found: say so
-                    tooltip(blocked_msg(url), period=6000)
+                    _offer_behind(url, blocked_msg(url))
                 return
             if str(e) == "no-encoder":
                 tooltip("This computer's mpv can't convert live streams for Anki.", period=6000)
             elif str(e) == "no-mpv":
                 tooltip("Live streams need mpv. Install it from mpv.io, then try again.", period=6000)
             elif url in _blocked:
-                tooltip(blocked_msg(url), period=6000)
+                _offer_behind(url, blocked_msg(url))
+            elif live.classify(e) != "offline" and _web_link(url) and not LIVE_MEDIA.search(urlparse(url).path):
+                # A web page Anki can't play (region lock, sign-in, a site yt-dlp doesn't read): the browser may.
+                _offer_behind(url, "This link doesn't play inside Anki.")
             else:
                 tooltip("Couldn't start this stream. It may be offline or ended, or the link may be wrong.", period=6000)
             return
+        if _pl_offer == url:
+            _pl_offer = None  # it plays in Anki after all
         if url in _blocked and source(url, 0)["kind"] == "youtube" and url not in convert_links():
             remember_convert(url, True)
         c = conf()
@@ -1876,12 +2425,19 @@ def go_yt(url: str) -> None:
         try:
             title = fut.result()
         except Exception as e:
+            lst = live.yt_list(url)
             if str(e) == "live":
                 _yt_live.add(url)  # YouTube Live: only H.264, so the converter plays it
+            elif lst and lst["count"] > 1 and _list_bad.get(url, 0) < 2:
+                # One video of a playlist can't be loaded (private, removed, members-only): skip it, as an album
+                # does, rather than handing the whole list to YouTube's player (it ignores position and shuffle).
+                _list_bad[url] = _list_bad.get(url, 0) + 1
+                live.yt_list_step(url, 1)
             else:
                 _yt_embed.add(url)  # members-only, age-locked, no VP9: YouTube's own player tries
             refresh()
             return
+        _list_bad.pop(url, None)
         c = conf()
         if c["on"] and url in active_urls(c):
             if title and not live.yt_list(url):
@@ -2626,7 +3182,9 @@ def advance(url: str, natural: bool = True) -> None:
         return _handle_spotify_cmd("next")
     sp_lst = spotify.web_list(url) if spotify.is_spotify(url) else None
     lst = sp_lst or live.yt_list(url)
-    if lst and lst["count"] > 1 and (not lst["at_end"] or rep_mode == "all"):
+    # Repeat "one" only holds a video that ends by itself: Skip › then moves on inside the list, wrapping like "all".
+    wrap = rep_mode in ("all", "one")
+    if lst and lst["count"] > 1 and (not lst["at_end"] or wrap):
         return switch_album(url, 1)
     if sp_lst and sp_lst["count"] > 1:
         # Like Spotify with repeat off: the last song ends, the playlist goes back to its first song, paused.
@@ -2634,7 +3192,7 @@ def advance(url: str, natural: bool = True) -> None:
             save(held=list(dict.fromkeys([*(c.get("held") or []), url])))
         return switch_album(url, 1)
     alb = live.album(url)
-    if alb and alb["count"] > 1 and (alb["index"] + 1 < alb["count"] or rep_mode == "all"):
+    if alb and alb["count"] > 1 and (alb["index"] + 1 < alb["count"] or wrap):
         return switch_album(url, 1)
     if rep_mode == "shuffle":
         pick = _random_saved(c, url)
@@ -2748,6 +3306,9 @@ def set_shuffle(on: bool) -> None:
         save(shuffle=dict(list(kept.items())[-100:]))
         spotify.web_set_shuffle(u0, on)
         return
+    if live.album(u0):  # an album of several videos (any site): shuffle its order
+        live.album_set_shuffle(u0, on)
+        return
     pl_id, _ = live._yt_playlist_info(u0)
     if not pl_id:
         c = conf()
@@ -2819,6 +3380,7 @@ def switch_album(url: str, step: int) -> None:
         mw.taskman.run_in_background(lambda: spotify.web_step(ADDON_DIR, url, step), done_sp)
         return
     if live.yt_list(url) and url in active_urls():
+        _list_switched[url] = time.time()
         live.yt_list_step(url, step)
         lst = live.yt_list(url)
         c = conf()
@@ -2851,7 +3413,7 @@ def switch_album(url: str, step: int) -> None:
             position = 0.0
         playing = set(active_urls(c))
         kept = {u: i for u, i in (c["album_pos"] or {}).items() if u in playing}
-        save(album_pos={**kept, url: live.album(url).get("index", 0)})
+        save(album_pos={**kept, url: live.album(url).get("item", 0)})  # the video itself, not its shuffled place
         if url == c.get("url"):
             save_position()  # the saved time now belongs to the new video
         refresh()
@@ -2925,7 +3487,7 @@ def check_frame(url: str) -> None:
             return  # fine as it is, or a lookup is running (it reports its own result)
         _blocked.setdefault(url, time.time())
         if url in _not_live:
-            tooltip(blocked_msg(url), period=6000)  # the helper already looked and found no video
+            _offer_behind(url, blocked_msg(url))  # the helper already looked and found no video
         else:
             go_live(url)  # without the helper: offers it (or says how to get it)
 
@@ -2987,8 +3549,12 @@ def _note_played(url: str) -> None:
 
 def play_url(url: str) -> None:
     """Start a link as the single active backdrop, remembering it at the top of the recent list."""
-    global position
+    global position, _pl_behind, _pl_offer
     url = url.strip()
+    if url != _pl_behind:
+        _pl_behind = None  # a new link tries inside Anki first
+    if url != _pl_offer:
+        _pl_offer = None  # an offer is only for the link it was made for
     _not_live.discard(url)
     _declined_urls.discard(url)
     _sp_failed.discard(url)
@@ -3238,8 +3804,10 @@ def apply(changes: dict) -> None:
         elif src == "playlist" and u0:
             if spotify.is_spotify(u0):
                 moved = spotify.web_move(u0, f_i, t_i)
-            elif live.is_youtube(u0):
+            elif live.yt_list(u0):
                 moved = live.yt_list_move(u0, f_i, t_i)
+            else:
+                moved = live.album_move(u0, f_i, t_i)
         if moved:
             refresh()
     qr = changes.get("queue_remove")
@@ -3258,8 +3826,10 @@ def apply(changes: dict) -> None:
         elif src == "playlist" and u0:
             if spotify.is_spotify(u0):
                 removed = spotify.web_remove(u0, idx)
-            elif live.is_youtube(u0):
+            elif live.yt_list(u0):
                 removed = live.yt_list_remove(u0, idx)
+            else:
+                removed = live.album_remove(u0, idx)
         if removed:
             refresh()
     qj = changes.get("queue_jump")
@@ -3307,12 +3877,15 @@ def apply(changes: dict) -> None:
                         refresh()
 
                     mw.taskman.run_in_background(lambda u=u0, i=idx: spotify.web_jump(ADDON_DIR, u, i), done_jump)
-            elif live.is_youtube(u0) and live.yt_list_jump(u0, idx):
-                _positions[u0] = 0.0
-                if u0 == c0.get("url"):
-                    position = 0.0
-                    save_position()
-                refresh()
+            elif live.yt_list(u0):
+                if live.yt_list_jump(u0, idx):
+                    _positions[u0] = 0.0
+                    if u0 == c0.get("url"):
+                        position = 0.0
+                        save_position()
+                    refresh()
+            elif live.album(u0) and 0 <= idx < len(live.album_upcoming(u0, limit=10_000)):
+                switch_album(u0, idx + 1)  # the video that many places ahead
     if isinstance(changes.get("shuffle"), bool):
         set_shuffle(changes["shuffle"])
         refresh()
@@ -3348,11 +3921,13 @@ def apply(changes: dict) -> None:
     flags = {k: v for k, v in changes.items()
              if k in ("on", "paused", "picture", "panel", "true_transparency", "auto_scale",
                       "fill_screen", "side_by_side", "show_spotify_button", "show_mini_bar",
-                      "glass", "resize_cards") and isinstance(v, bool)}
+                      "resize_cards") and isinstance(v, bool)}
     if flags.get("on"):
         flags["paused"] = False
-    if flags.get("on") is False or (flags.get("glass") is True and conf()["on"]):
+    if flags.get("on") is False:
         _restore_spotify_duck()
+    if "paused" in flags:
+        _player_pause(flags["paused"])  # Backdrop's pause also pauses a show in the browser behind Anki
     numbers = {k: max(0, min(100, int(v))) for k, v in changes.items()
                if k in ("strength", "plate_opacity", "volume", "glass_bg") and isinstance(v, (int, float))
                and not isinstance(v, bool) and math.isfinite(v)}
@@ -3426,10 +4001,12 @@ def apply(changes: dict) -> None:
         active = set(active_urls())
         extra["held"] = [u for u in changes["held"] if isinstance(u, str) and u in active][:MAX_STREAMS]
     save(**flags, **numbers, **extra)
+    if "volume" in numbers:
+        _player_volume()
     if _dialog is not None:
         for key in ("true_transparency", "side_by_side", "auto_scale", "fill_screen", "show_spotify_button", "show_mini_bar",
-                    "glass", "resize_cards"):
-            if key in flags or (key == "glass" and "on" in flags):
+                    "resize_cards"):
+            if key in flags:
                 cb = getattr(_dialog, key)
                 cb.blockSignals(True)
                 cb.setChecked(bool(conf().get(key)))
@@ -3441,7 +4018,7 @@ def apply(changes: dict) -> None:
     target_new = url or added_url
     if (target_new or played_multi or removed_url or forgot_recent or folder_changed
             or "on" in flags or "side_by_side" in flags or "show_spotify_button" in flags or "show_mini_bar" in flags
-            or "glass" in flags or "resize_cards" in flags or "glass_bg" in numbers
+            or "resize_cards" in flags or "glass_bg" in numbers
             or "urls" in extra or "side_position" in extra or "mini_position" in extra or "peek_key" in extra):
         refresh(ask_live=bool(target_new or played_multi), only_url=None if played_multi else (target_new or None))
     quality = changes.get("quality")
@@ -3471,6 +4048,7 @@ def refresh(ask_live: bool = False, only_url: str = None, rebuild: bool = False)
             s["rebuild"] = True
         mw.web.eval(start_js(s))
         try_live(s, prompt_if_missing=ask_live, only_url=only_url)
+    _sync_player()
 
 
 def save_position() -> None:
@@ -3504,7 +4082,7 @@ def on_profile_will_close() -> None:
         except Exception:
             pass
     _stop_break_timer()
-    glass.apply(False, 0)  # the window goes back to normal; the setting stays for next time
+    _close_player(wait=True)  # the browser closes with your profile; its history is wiped before Anki goes
     _sync_spotify_poller(False)
     _restore_spotify_duck(blocking=True)
     save_position()
@@ -3518,7 +4096,9 @@ def on_profile_will_close() -> None:
 
 def duck(on: bool) -> None:
     """Card audio (sound files, Anki's text-to-speech) is easier to hear with the backdrop turned down meanwhile."""
-    global _spotify_ducked, _spotify_pre_duck_vol
+    global _spotify_ducked, _spotify_pre_duck_vol, _ducked
+    _ducked = bool(on)
+    _player_volume()
     c = conf()
     if c["on"] and mw.state in ("review", "overview"):
         mw.web.eval("window.backdrop && backdrop.duck(%s)" % ("true" if on else "false"))
@@ -3635,20 +4215,12 @@ class BackdropDialog(QDialog):
         self.strength.setAccessibleName("Backdrop strength")
         self.plate_opacity = self.slider(c["plate_opacity"], lambda v: self.live(plate_opacity=v))
         self.plate_opacity.setAccessibleName("Study card opacity")
-        self.true_transparency = QCheckBox("Clear card (no blur or border)")
+        self.true_transparency = QCheckBox("Clear card (no blur)")
         self.true_transparency.setChecked(bool(c.get("true_transparency")))
-        self.true_transparency.setToolTip("Also fade the study card's blur and border as you slide Study card down.")
-        self.glass = QCheckBox("Glass mode (watch another app behind Anki)")
-        self.glass.setChecked(bool(c.get("glass")))
-        self.glass.setToolTip("Anki turns see-through and stays on top, so a show playing in Safari or another app "
-                              "shows behind your cards. Turns Backdrop's own video off.")
-        self.glass.toggled.connect(lambda v: self.live(glass=bool(v)))
-        self.glass_bg = self.slider(_glass_bg(c), lambda v: self.live(glass_bg=v))
-        self.glass_bg.setAccessibleName("Glass background")
-        self.glass_bg.setToolTip("How much of Anki's background shows over the other app. The card uses Study card.")
-        self.resize_cards = QCheckBox("Resize cards even with no video")
+        self.true_transparency.setToolTip("Also fade the study card's blur and shadow as you slide Study card down. A thin edge stays.")
+        self.resize_cards = QCheckBox("Card window when nothing plays")
         self.resize_cards.setChecked(bool(c.get("resize_cards")))
-        self.resize_cards.setToolTip("Use Auto-scale / Card size on the review screen even when no video or Glass mode is on.")
+        self.resize_cards.setToolTip("Show the narrow study card on a plain background (sized by Auto-scale / Card size) when no video or Glass mode is on.")
         self.resize_cards.toggled.connect(lambda v: self.live(resize_cards=bool(v)))
         self.true_transparency.toggled.connect(lambda v: self.live(true_transparency=bool(v)))
         self.fill_screen = QCheckBox("Fill screen (crop to fit)")
@@ -3657,7 +4229,8 @@ class BackdropDialog(QDialog):
         self.fill_screen.toggled.connect(lambda v: self.live(fill_screen=bool(v)))
         self.side_by_side = QCheckBox("Side by side (split view)")
         self.side_by_side.setChecked(bool(c.get("side_by_side")))
-        self.side_by_side.setToolTip("Show up to 3 videos in a resizable pane beside your cards instead of behind them (auto-fits vertical TikTok/Shorts).")
+        self.side_by_side.setToolTip("Mac with Chrome, Edge or another Chrome-family browser: a browser beside your cards "
+                                     "(your video, or a search for quick look-ups). Otherwise: show up to 3 videos in a resizable pane beside your cards instead of behind them (auto-fits vertical TikTok/Shorts).")
         self.side_by_side.toggled.connect(self._toggle_side_by_side)
         self.side_position = QComboBox()
         self.side_position.addItem("Video on right (default)", "right")
@@ -3778,9 +4351,6 @@ class BackdropDialog(QDialog):
         helper_note.setStyleSheet("color: gray; font-size: 11px;")
 
         form = QFormLayout()
-        form.addRow("", self.glass)
-        self.glass_bg_row = self.labelled(self.glass_bg, "Clear", "Solid")
-        form.addRow("Background", self.glass_bg_row)
         form.addRow("Backdrop", self.labelled(self.strength, "Faint", "Clear"))
         form.addRow("Study card", self.labelled(self.plate_opacity, "Clear", "Solid"))
         form.addRow("", self.true_transparency)
@@ -3931,14 +4501,13 @@ class BackdropDialog(QDialog):
                 (self.strength, c["strength"]),
                 (self.plate_opacity, c["plate_opacity"]),
                 (self.volume, c["volume"]),
-                (self.glass_bg, _glass_bg(c)),
             ):
                 if widget.value() != val:
                     widget.blockSignals(True)
                     widget.setValue(val)
                     widget.blockSignals(False)
             for attr in ("true_transparency", "fill_screen", "side_by_side", "auto_scale", "show_spotify_button", "show_mini_bar",
-                         "glass", "resize_cards"):
+                         "resize_cards"):
                 cb = getattr(self, attr)
                 want = bool(c.get(attr, True if attr in ("show_spotify_button", "show_mini_bar") else False))
                 if cb.isChecked() != want:
@@ -4560,9 +5129,16 @@ def open_browse(url: str = None) -> None:
     play_b.setDefault(False)
     play_b.setStyleSheet("QPushButton { background: #3b82f6; color: #ffffff; font-weight: 600; padding: 5px 12px; border-radius: 6px; }")
 
+    behind_b = QPushButton("Play behind Anki")
+    behind_b.setAutoDefault(False)
+    behind_b.setToolTip("Play this page in your browser, right behind Anki's see-through card screen.\n"
+                        "For sites that won't play inside Anki (Netflix, Disney+, some music videos).")
+    behind_b.setVisible(player_available())
+
     bottom_bar = QHBoxLayout()
     bottom_bar.addWidget(status_lbl)
     bottom_bar.addStretch()
+    bottom_bar.addWidget(behind_b)
     bottom_bar.addWidget(replace_b)
     bottom_bar.addWidget(save_b)
     bottom_bar.addWidget(add_b)
@@ -4714,6 +5290,18 @@ def open_browse(url: str = None) -> None:
     addr.returnPressed.connect(go)
     go_b.clicked.connect(go)
     play_b.clicked.connect(lambda: pick(True))
+
+    def play_behind_page() -> None:
+        v = current_view()
+        url, _ = _current_page_info()
+        if not v or not url:
+            tooltip("Open the show's page first.", period=3000)
+            return
+        _silence_view(v)
+        play_behind(url)
+        dlg.accept()
+
+    behind_b.clicked.connect(play_behind_page)
     def replace_menu() -> None:
         c = conf()
         cur = active_urls(c) if c["on"] else []
@@ -5000,6 +5588,8 @@ def _install_peek_filter() -> None:
                     return True
             if t not in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) or not self._is_peek_key(event):
                 return False
+            if _pane is not None and fw is not None and self._in_widget(fw, _pane):
+                return False  # the page beside the card has the keys (typing there must reach it)
             in_web = self._in_widget(fw, mw.web)
             # Focus inside a backdrop website: the key would go to that site, so Python handles P and keeps it from the site.
             swallow = in_web and _web_focus == "frame" and mw.state in ("review", "overview") and quick_conf()["on"]
@@ -5067,7 +5657,7 @@ gui_hooks.state_will_change.append(on_state_will_change)
 gui_hooks.profile_will_close.append(on_profile_will_close)
 gui_hooks.profile_did_open.append(on_profile_did_open)
 if hasattr(gui_hooks, "theme_did_change"):
-    gui_hooks.theme_did_change.append(glass.reapply)
+    gui_hooks.theme_did_change.append(lambda: mw.progress.single_shot(0, seethrough.reclear, False))
 if hasattr(mw, "app") and hasattr(mw.app, "aboutToQuit"):
     mw.app.aboutToQuit.connect(live.stop_all)
 gui_hooks.av_player_will_play.append(lambda _tag: duck(True))

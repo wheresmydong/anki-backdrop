@@ -115,8 +115,9 @@ def install(base: str, extra: list[str]) -> None:
 
 
 def launch(base: str) -> subprocess.Popen:
-    env = {**os.environ, "PYTHONPATH": APP_PKGS, "ANKI_SINGLE_INSTANCE_KEY": "bdtest",
-           "QTWEBENGINE_REMOTE_DEBUGGING": "9333"}
+    env = {**os.environ, "PYTHONPATH": APP_PKGS, "ANKI_SINGLE_INSTANCE_KEY": "bdtest"}
+    if not os.environ.get("BD_NO_CDP"):  # BD_NO_CDP=1: no debugging port (sites can treat a debuggable browser as a bot)
+        env["QTWEBENGINE_REMOTE_DEBUGGING"] = "9333"
     log = open(os.path.join(base, "anki.log"), "w")
     return subprocess.Popen([PY, "-c", "import aqt; aqt.run()", "-b", base, "-p", "Test"],
                             env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)

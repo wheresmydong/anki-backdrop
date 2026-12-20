@@ -39,10 +39,36 @@ window.backdrop = (() => {
   const selectedUrls = new Set();
   const seekOpenSlots = new Set();
   const ducking = new Set();  // what is talking now: card audio, Read Aloud
-  const send = (msg) => { if (typeof pycmd === "function") pycmd(msg); };
-  // The page is see-through: Backdrop's video plays, or Glass mode shows another app behind Anki.
-  const shown = () => !!(cfg && (cfg.on || cfg.glass));
+  // The page can draw before Anki's bridge to it is ready: messages wait for it instead of being lost.
+  const unsent = [];
+  const send = (msg) => {
+    if (typeof pycmd === "function") {
+      while (unsent.length) pycmd(unsent.shift());  // in order: what waited goes first
+      pycmd(msg);
+      return;
+    }
+    unsent.push(msg);
+    if (unsent.length > 1) return;
+    let tries = 0;
+    const flush = () => {
+      if (typeof pycmd === "function") { while (unsent.length) pycmd(unsent.shift()); }
+      else if (++tries < 100) setTimeout(flush, 50);
+      else unsent.length = 0;  // not an Anki page after all (a test page): give up after 5 s
+    };
+    setTimeout(flush, 50);
+  };
+  // The browser player (Mac): "behind" = a show in a browser window right behind this see-through page;
+  // "side" = a browser beside the card. Anki moves that window; this page only says where it goes.
+  const pmode = () => (cfg && cfg.player && cfg.player.mode) || null;
+  // The page is see-through: Backdrop's video plays, or a show plays behind Anki.
+  const shown = () => !!(cfg && (cfg.on || pmode() === "behind"));
+  // "Card window when nothing plays": the narrow study card on a plain desk, with no video and no browser (review screen).
+  const solo = () => !!(cfg && cfg.resize_cards && cfg.plate && !pmode() && !(cfg.on && normalizeStreams(cfg).length));
   let glassEl = null;
+  let pane = null;  // the browser pane's bar and the clear area the browser shows through
+  let lastRect = "";
+  let lastPeekSent = false;
+  const sendPlayer = (msg) => send("backdrop:player:" + JSON.stringify(msg));
   const set = (changes) => send("backdrop:set:" + JSON.stringify(changes));
   const isMuted = (url) => !!(cfg && Array.isArray(cfg.muted) && cfg.muted.includes(url));
   const isHeld = (url) => !!(cfg && Array.isArray(cfg.held) && cfg.held.includes(url));  // paused on its own
@@ -69,15 +95,27 @@ window.backdrop = (() => {
     root.style.setProperty("--bd-side-w", sideW + "vw");
     buildPanel();
     const list = normalizeStreams(cfg);
-    if (cfg.glass) {
-      if (layer || slots.length) stop();  // Glass never runs with Backdrop's own video
-      root.classList.add("bd-on", "bd-glass");
+    root.classList.remove("bd-solo", "bd-pside");
+    if (pmode() === "behind") {
+      if (layer || slots.length) stop();  // the browser plays instead of Backdrop's own video
+      hidePane();
+      root.classList.add("bd-on", "bd-behind");
       root.classList.remove("bd-side", "bd-side-left");
       showGlass();
       readPlate();
       watchCards();
+    } else if (pmode() === "side") {
+      if (layer || slots.length) stop();
+      hideGlass();
+      root.classList.add("bd-on", "bd-pside", "bd-side");
+      root.classList.toggle("bd-side-left", cfg.side_position === "left");
+      showGlass();  // here: the card side's own background (the browser side stays clear)
+      showPane();
+      readPlate();
+      watchCards();
     } else if (cfg.on && list.length) {
       hideGlass();
+      hidePane();
       root.classList.add("bd-on");
       root.classList.toggle("bd-side", !!cfg.side_by_side);
       root.classList.toggle("bd-side-left", !!(cfg.side_by_side && cfg.side_position === "left"));
@@ -88,8 +126,17 @@ window.backdrop = (() => {
       for (const s of slots) applySlotSpeed(s, false);
       readPlate();
       watchCards();
+    } else if (solo()) {
+      stop();
+      hideGlass();
+      hidePane();
+      root.classList.add("bd-on", "bd-solo");
+      showDesk();
+      readPlate();
+      watchCards();
     } else {
       hideGlass();
+      hidePane();
       stop();
     }
     updateBreak(cfg.break_info);
@@ -97,6 +144,12 @@ window.backdrop = (() => {
     applyPeek();
     layoutSlots();
     updateCardScale();
+    reportRect(true);
+    if (pmode() === "side") {
+      // Themes add their top bar a moment after the page draws (Onigiri): check the pane's place again then.
+      setTimeout(() => reportRect(), 400);
+      setTimeout(() => reportRect(), 1500);
+    }
     update();
   }
 
@@ -643,7 +696,7 @@ window.backdrop = (() => {
     }
   }
 
-  // Glass mode: a tint over the other app at the Background setting (0 = fully clear), under the card.
+  // Behind Anki: a tint over the show at the Background setting (0 = fully clear), under the card.
   function showGlass() {
     if (!glassEl) {
       glassEl = document.createElement("div");
@@ -655,10 +708,115 @@ window.backdrop = (() => {
     glassEl.style.background = `rgba(${night() ? "44, 44, 44" : "245, 245, 245"}, ${a.toFixed(2)})`;
   }
 
+  // Card window with nothing playing: a plain desk a shade apart from the card, so the card's edges show.
+  function showDesk() {
+    showGlass();
+    glassEl.style.background = night() ? "rgb(17, 17, 19)" : "rgb(226, 228, 233)";
+  }
+
   function hideGlass() {
     if (glassEl) glassEl.remove();
     glassEl = null;
-    root.classList.remove("bd-glass");
+    root.classList.remove("bd-behind");
+  }
+
+  // Beside the card: a bar (back, forward, search or link, close) over the clear area the browser shows through.
+  function showPane() {
+    if (!pane) {
+      pane = document.createElement("div");
+      pane.id = "bd-pane";
+      pane.innerHTML = `
+        <div class="bd-pbar">
+          <button type="button" class="bd-pbtn" data-pact="back" title="Back" aria-label="Back">‹</button>
+          <button type="button" class="bd-pbtn" data-pact="forward" title="Forward" aria-label="Forward">›</button>
+          <input type="text" class="bd-paddr" spellcheck="false" placeholder="Search or type a link" aria-label="Search or link">
+          <button type="button" class="bd-pbtn" data-pact="close" title="Close the page" aria-label="Close the page">×</button>
+        </div>
+        <div class="bd-phole"></div>`;
+      pane.addEventListener("click", (e) => {
+        const b = e.target.closest("[data-pact]");
+        if (b) sendPlayer({ act: b.dataset.pact });
+      });
+      const addr = pane.querySelector(".bd-paddr");
+      addr.addEventListener("keydown", (e) => {
+        e.stopPropagation();  // typing here never reaches Anki's shortcuts
+        if (e.key === "Enter" && addr.value.trim()) {
+          sendPlayer({ act: "go", text: addr.value.trim() });
+          addr.blur();
+        } else if (e.key === "Escape") {
+          addr.blur();
+        }
+      });
+      addr.addEventListener("keyup", (e) => e.stopPropagation());
+      addr.addEventListener("focus", () => addr.select());
+      root.appendChild(pane);
+    }
+    pane.classList.toggle("bd-dark", night());
+    playerInfo(cfg.player || {});
+  }
+
+  function hidePane() {
+    if (pane) pane.remove();
+    pane = null;
+  }
+
+  // A theme's bar fixed at the top of the page (Onigiri's) would cover the pane's own bar: start below it.
+  function fitPaneTop() {
+    if (!pane) return;
+    pane.style.visibility = "hidden";
+    const r = pane.getBoundingClientRect();
+    const tall = window.innerHeight * 0.3;
+    let top = 0;
+    // The pane's side of the page is otherwise empty, so anything near its top is a theme's bar (buttons included).
+    for (let x = r.left + 4; x < r.right; x += 24) {
+      for (const y of [4, 16, 28]) {
+        let el = document.elementFromPoint(x, y);
+        // Look inside sealed layers (Onigiri draws the card screen's top bar in one that covers the page).
+        while (el && el.shadowRoot) {
+          const inner = el.shadowRoot.elementFromPoint(x, y);
+          if (!inner || inner === el) break;
+          el = inner;
+        }
+        if (!el || el === root || el === document.body || el.id === "bd-glass" || el.id === "bd-split-handle"
+            || pane.contains(el) || (panel && panel.contains(el))) continue;
+        const b = el.getBoundingClientRect();
+        if (b.height < tall && b.bottom > top) top = b.bottom;
+      }
+    }
+    pane.style.visibility = "";
+    const floating = +((cfg && cfg.player && cfg.player.top_inset) || 0);  // a toolbar layer over the page (Onigiri)
+    top = Math.max(top ? top + 4 : 0, floating > 0 ? floating + 4 : 0);
+    pane.style.top = Math.ceil(top) + "px";
+  }
+
+  // Where the browser window goes, in page pixels; Anki turns it into a place on screen.
+  function reportRect(force = false) {
+    if (!pmode()) { lastRect = ""; return; }
+    let r;
+    if (pmode() === "behind") {
+      r = { x: 0, y: 0, w: window.innerWidth, h: window.innerHeight };
+    } else {
+      fitPaneTop();
+      const hole = pane && pane.querySelector(".bd-phole");
+      if (!hole) return;
+      const b = hole.getBoundingClientRect();
+      r = { x: Math.round(b.left), y: Math.round(b.top), w: Math.round(b.width), h: Math.round(b.height) };
+    }
+    const key = JSON.stringify(r);
+    if (!force && key === lastRect) return;
+    lastRect = key;
+    sendPlayer(Object.assign({ act: "rect" }, r));
+  }
+
+  function playerInfo(info) {
+    if (cfg && cfg.player && info) {
+      if (typeof info.title === "string") cfg.player.title = info.title;
+      if (typeof info.url === "string") cfg.player.url = info.url;
+    }
+    const addr = pane && pane.querySelector(".bd-paddr");
+    if (addr && document.activeElement !== addr) addr.value = (cfg && cfg.player && cfg.player.url) || "";
+    const t = panel && panel.querySelector(".bd-player-title");
+    if (t && cfg && cfg.player) t.textContent = cfg.player.title || cfg.player.url || cfg.player.browser || "Page";
   }
 
   function stop() {
@@ -686,22 +844,24 @@ window.backdrop = (() => {
       send("backdrop:peek_locked:0");
     }
     root.classList.remove("bd-on", "bd-peek", "bd-stock-over", "bd-noglass", "bd-true-trans", "bd-break", "bd-side", "bd-side-left", "bd-resizing", "bd-scaled", "bd-fill");
-    if (cfg && cfg.glass) root.classList.add("bd-on");  // Glass keeps the clear page
+    if (pmode()) root.classList.add("bd-on");  // the browser player keeps the clear page
     root.style.removeProperty("--bd-card-scale");
   }
 
   // The card's or overview container's own background colour becomes the frosted plate, so text stays readable.
   function readPlate() {
-    if (!shown()) return;
+    if (!shown() && !solo()) return;
     const isStockOver = !cfg.plate && !document.querySelector(".overview-center-container, .stats-container, #overview, #overview-wrapper");
     root.classList.toggle("bd-stock-over", isStockOver);
-    root.classList.remove("bd-on");
+    const pside = root.classList.contains("bd-pside");
+    root.classList.remove("bd-on", "bd-pside");
     const box = !cfg.plate && document.querySelector(".stats-container, .white-box, .congrats-card");
     const rgb = (box && rgbOf(getComputedStyle(box).backgroundColor))
       || rgbOf(getComputedStyle(document.body).backgroundColor)
       || rgbOf(getComputedStyle(root).backgroundColor)
       || (night() ? "44, 44, 44" : "255, 255, 255");
     root.classList.add("bd-on");
+    if (pside) root.classList.add("bd-pside");
     root.style.setProperty("--bd-plate-rgb", rgb);
     style(cfg.strength);
   }
@@ -722,7 +882,8 @@ window.backdrop = (() => {
     root.style.setProperty("--bd-opacity", (0.3 + 0.7 * s).toFixed(2));
     root.style.setProperty("--bd-filter", blur > 0 ? `blur(${blur}px)` : "none");
     root.style.setProperty("--bd-scale", scale.toFixed(3));
-    const platePct = cfg && typeof cfg.plate_opacity === "number" ? Math.max(0, Math.min(100, cfg.plate_opacity)) : null;
+    const platePct = root.classList.contains("bd-solo") ? 100
+      : cfg && typeof cfg.plate_opacity === "number" ? Math.max(0, Math.min(100, cfg.plate_opacity)) : null;
     const alpha = platePct !== null
       ? platePct / 100
       : (cfg && cfg.lite ? 0.90 - 0.14 * s : 0.86 - 0.24 * s);
@@ -733,7 +894,8 @@ window.backdrop = (() => {
     if (trueTrans) {
       const glassBlur = Math.round(14 * alpha);
       const glassSat = (1 + 0.15 * alpha).toFixed(2);
-      const borderAlpha = ((dark ? 0.14 : 0.09) * alpha).toFixed(3);
+      // The blur and shadow fade with the card, but a thin edge always stays so you can see where the card ends.
+      const borderAlpha = (dark ? 0.3 : 0.2).toFixed(3);
       const shadowAlpha = (0.16 * alpha).toFixed(3);
       root.style.setProperty("--bd-glass-filter", glassBlur > 0 ? `blur(${glassBlur}px) saturate(${glassSat})` : "none");
       root.style.setProperty("--bd-plate-border", dark ? `rgba(255, 255, 255, ${borderAlpha})` : `rgba(0, 0, 0, ${borderAlpha})`);
@@ -770,8 +932,8 @@ window.backdrop = (() => {
   }
 
   function updateCardScale() {
-    const visual = !!(cfg && shown() && cfg.plate && cfg.picture !== false);
-    // "Resize cards even with no video": the review card is resized on its own (no plate, page unchanged).
+    const visual = !!(cfg && cfg.plate && ((shown() && cfg.picture !== false) || root.classList.contains("bd-solo")));
+    // Picture hidden (sound only) with "Card window when nothing plays" on: the card is resized on its own (no plate).
     const alone = !!(cfg && !visual && cfg.resize_cards && cfg.plate);
     root.classList.toggle("bd-resize", alone);
     const active = (visual || alone)
@@ -1297,7 +1459,8 @@ window.backdrop = (() => {
     const hintEl = panel && panel.querySelector(".bd-hint");
     const qBadge = panel && panel.querySelector(".bd-q-badge");
     if (!cfg) return;
-    let note = cfg.auto_note || "";
+    // The browser plays its own picture: Backdrop's quality and frame-rate note doesn't apply to it.
+    let note = pmode() ? "" : (cfg.auto_note || "");
     const vals = Array.from(new Set(
       slots.map((s) => s.measuredFps || s.fps).filter((f) => typeof f === "number" && f > 0)
     )).sort((a, b) => a - b);
@@ -1333,6 +1496,7 @@ window.backdrop = (() => {
     volOn: '<path d="M11 5L6 9H2v6h4l5 4V5z M15.5 8.5a5 5 0 0 1 0 7 M18.5 5.5a9 9 0 0 1 0 13"/>',
     volOff: '<path d="M11 5L6 9H2v6h4l5 4V5z M22 9l-6 6 M16 9l6 6"/>',
     close: '<path d="M9 6l6 6-6 6"/>',
+    x: '<path d="M6 6l12 12 M18 6L6 18"/>',
     reset: '<path d="M4 12a8 8 0 1 0 2.4-5.7 M4 4v5h5"/>',
     shuffle: '<path d="M16 3h5v5 M4 20L21 3 M21 16v5h-5 M15 15l6 6 M4 4l5 5"/>',
     repeat: '<path d="M17 2l4 4-4 4 M3 11V10a4 4 0 0 1 4-4h14 M7 22l-4-4 4-4 M21 13v1a4 4 0 0 1-4 4H3"/>',
@@ -1390,6 +1554,7 @@ window.backdrop = (() => {
           root.style.setProperty("--bd-side-w", curW + "vw");
           layoutSlots();
           updateCardScale();
+          reportRect();
         };
         const up = () => {
           splitHandle.removeEventListener("pointermove", move);
@@ -1540,6 +1705,10 @@ window.backdrop = (() => {
           send("backdrop:spotify_queue_auth");
         } else if (act === "q-refresh") {
           send("backdrop:spotify_queue_refresh");
+        } else if (act === "q-next") {
+          const s0 = slots[0];
+          if (s0 && s0.album) albumStep(s0, 1);
+          else if (s0) send("backdrop:skip:" + s0.url);
         } else if (act === "q-jump") {
           const row = b.closest(".bd-q-item");
           if (row) {
@@ -1645,6 +1814,9 @@ window.backdrop = (() => {
                 <button type="button" class="bd-primary-btn" data-act="browse">${svg("search")}<span>Browse Videos</span></button>
                 <button type="button" class="bd-sec-btn bd-spotify-btn" data-act="spotify" aria-label="Connect Spotify" title="Connect Spotify">${svg("spotify")}</button>
               </div>
+              <label class="bd-check bd-solo-check" title="Show the narrow study card on a plain background (sized by Auto-scale / Card size) when no video or Glass mode is on">
+                <input type="checkbox" data-key="resize_cards"><span>Card window when nothing plays</span>
+              </label>
             </div>
           </div>
           <div class="bd-card bd-vol-card">
@@ -1653,19 +1825,14 @@ window.backdrop = (() => {
           <div class="bd-card bd-adv">
             <button type="button" class="bd-adv-toggle" data-act="toggle-adv" aria-expanded="false"><span>Advanced</span><span class="bd-adv-chev" aria-hidden="true">▸</span></button>
             <div class="bd-adv-body" hidden>
-              <div class="bd-glass-box">
-                <label class="bd-check" title="Anki turns see-through and stays on top, so a show playing in Safari or another app shows behind your cards. Turns Backdrop's own video off.">
-                  <input type="checkbox" data-key="glass"><span>Glass mode (watch another app behind Anki)</span>
-                </label>
-                <div class="bd-glass-only" hidden>
-                  <label class="bd-slider" title="How much of Anki's background shows over the other app (0 = fully clear)"><span class="bd-slider-head"><span>Background</span><span class="bd-val" data-val="glass_bg"></span></span><input type="range" min="0" max="100" data-key="glass_bg"></label>
-                  <label class="bd-slider" title="How solid the card is"><span class="bd-slider-head"><span>Study card</span><span class="bd-val" data-val="plate_opacity"></span></span><input type="range" min="0" max="100" data-key="plate_opacity"></label>
-                </div>
+              <div class="bd-behind-only" hidden>
+                <label class="bd-slider" title="How much of Anki's background shows over the show behind it (0 = fully clear)"><span class="bd-slider-head"><span>Background</span><span class="bd-val" data-val="glass_bg"></span></span><input type="range" min="0" max="100" data-key="glass_bg"></label>
+                <label class="bd-slider" title="How solid the card is"><span class="bd-slider-head"><span>Study card</span><span class="bd-val" data-val="plate_opacity"></span></span><input type="range" min="0" max="100" data-key="plate_opacity"></label>
               </div>
               <div class="bd-adv-sep"></div>
               <div class="bd-pills bd-mode-pills" role="group" aria-label="View layout">
                 <button type="button" class="bd-mode-pill" data-layout="backdrop" title="Blurred video behind your cards">Backdrop</button>
-                <button type="button" class="bd-mode-pill" data-layout="side" title="Split screen: cards beside an interactive video pane (great for vertical/TikTok/apps)">Side by side</button>
+                <button type="button" class="bd-mode-pill" data-layout="side" title="Cards on one side; your video, or a web page for looking things up, on the other">Side by side</button>
               </div>
               <div class="bd-side-only" hidden>
                 <div class="bd-pills bd-side-pos-pills" role="group" aria-label="Split side">
@@ -1676,8 +1843,8 @@ window.backdrop = (() => {
               <div class="bd-backdrop-only">
                 <label class="bd-slider"><span class="bd-slider-head"><span>Backdrop</span><span class="bd-val" data-val="strength"></span></span><input type="range" min="0" max="100" data-key="strength"></label>
                 <label class="bd-slider"><span class="bd-slider-head"><span>Study card</span><span class="bd-val" data-val="plate_opacity"></span></span><input type="range" min="0" max="100" data-key="plate_opacity"></label>
-                <label class="bd-check" title="Also fade the card's blur and border as you slide Study card down">
-                  <input type="checkbox" data-key="true_transparency"><span>Clear card (no blur or border)</span>
+                <label class="bd-check" title="Also fade the card's blur and shadow as you slide Study card down (a thin edge stays)">
+                  <input type="checkbox" data-key="true_transparency"><span>Clear card (no blur)</span>
                 </label>
                 <label class="bd-check" title="Fill the whole background edge-to-edge (trims a little top/bottom or sides when the window shape differs from the video)">
                   <input type="checkbox" data-key="fill_screen"><span>Fill screen (no borders)</span>
@@ -1698,9 +1865,6 @@ window.backdrop = (() => {
                   <input type="range" min="70" max="180" step="5" data-key="card_scale" aria-label="Card size">
                 </div>
               </div>
-              <label class="bd-check" title="Use Auto-scale / Card size on the review screen even when no video or Glass mode is on">
-                <input type="checkbox" data-key="resize_cards"><span>Resize cards even with no video</span>
-              </label>
               <div class="bd-adv-sep"></div>
               <div class="bd-quality" title="Highest quality to play. A video never plays above its own quality. Live streams (Twitch) use more battery at higher settings.">
                 <div class="bd-card-head"><span class="bd-label">Stream Quality</span><span class="bd-q-badge"></span></div>
@@ -2007,6 +2171,7 @@ window.backdrop = (() => {
         root.classList.toggle("bd-panel-open", cfg.panel);
         syncAdv();
         updateCardScale();
+        reportRect();  // the browser beside the card makes room for the panel
         set({ panel: cfg.panel });
         if (cfg.panel) {
           miniQueueOpen = false;
@@ -2089,7 +2254,7 @@ window.backdrop = (() => {
         for (const valEl of panel.querySelectorAll(`[data-val="${key}"]`)) valEl.textContent = cfg[key] + "%";
         for (const twin of panel.querySelectorAll(`input[type=range][data-key="${key}"]`)) if (twin !== range) twin.value = range.value;
         if (key === "strength" || key === "plate_opacity") style(cfg.strength);
-        else if (key === "glass_bg" && cfg.glass) showGlass();
+        else if (key === "glass_bg" && pmode() === "behind") showGlass();
         else if (key === "volume") {
           setVolume(cfg.volume, true, false);
           if (slots.length === 1) {
@@ -2125,13 +2290,6 @@ window.backdrop = (() => {
         layoutSlots();
         set({ fill_screen: cfg.fill_screen });
         fs.blur();
-      });
-    }
-    const gl = panel.querySelector("input[data-key=glass]");
-    if (gl) {
-      gl.addEventListener("change", () => {
-        set({ glass: gl.checked });  // Python switches the window, then sends the new state
-        gl.blur();
       });
     }
     const rc = panel.querySelector("input[data-key=resize_cards]");
@@ -2718,6 +2876,49 @@ window.backdrop = (() => {
     }
   }
 
+  // Now Playing while the browser player is open (title, pause, close), or the offer for a link that won't
+  // play inside Anki.
+  function renderPlayerRow() {
+    const card = panel && panel.querySelector(".bd-slots-card");
+    if (!card) return;
+    let row = card.querySelector(".bd-player-row");
+    const p = (cfg && cfg.player) || {};
+    const want = p.mode ? "open-" + p.mode : p.offer ? "offer" : "";
+    const slotsBox = card.querySelector(".bd-slots");
+    if (slotsBox) slotsBox.hidden = !!p.mode;
+    if (!want) { if (row) row.remove(); return; }
+    if (!row || row.dataset.kind !== want) {
+      if (row) row.remove();
+      row = document.createElement("div");
+      row.className = "bd-player-row";
+      row.dataset.kind = want;
+      if (p.mode) {
+        // Beside the card the page is Anki's own engine: ↗ hands a page it can't play to your browser.
+        const ext = p.mode === "side" ? `<button type="button" class="bd-icon bd-pl-ext" data-pl="external" title="Open this page in your browser (for videos that won't play here)" aria-label="Open in your browser">↗</button>` : "";
+        row.innerHTML = `<span class="bd-player-title"></span>
+          <button type="button" class="bd-icon" data-pl="pause"></button>${ext}
+          <button type="button" class="bd-icon" data-pl="close" title="Close the page" aria-label="Close the page">${svg("x")}</button>`;
+      } else {
+        row.innerHTML = `<span class="bd-player-note">This won't play inside Anki.</span>
+          <button type="button" class="bd-primary-btn" data-pl="behind">Play behind Anki</button>`;
+      }
+      row.addEventListener("click", (e) => {
+        const b = e.target.closest("[data-pl]");
+        if (!b) return;
+        if (b.dataset.pl === "behind") sendPlayer({ act: "behind", url: (cfg.player && cfg.player.offer) || "" });
+        else sendPlayer({ act: b.dataset.pl });
+      });
+      card.insertBefore(row, slotsBox);
+    }
+    if (p.mode) {
+      const pb = row.querySelector("[data-pl=pause]");
+      pb.innerHTML = svg(p.paused ? "play" : "pause");
+      pb.title = p.paused ? "Play" : "Pause";
+      pb.setAttribute("aria-label", pb.title);
+      playerInfo(p);
+    }
+  }
+
   function update(force = false) {
     if (!panel) return;
     syncPause();
@@ -2725,7 +2926,7 @@ window.backdrop = (() => {
     panel.classList.toggle("bd-dark", night());
     const nowEl = panel.querySelector(".bd-now");
     if (!cfg.on) {
-      nowEl.textContent = cfg.glass ? "Glass" : "Off";
+      nowEl.textContent = pmode() === "behind" ? "Behind Anki" : pmode() === "side" ? "Side by side" : "Off";
     } else if (slots.length > 1) {
       nowEl.textContent = (cfg.paused ? "Paused · " : "") + slots.length + " playing";
     } else {
@@ -2766,13 +2967,7 @@ window.backdrop = (() => {
     }
     const tt = panel.querySelector("input[data-key=true_transparency]");
     if (tt) tt.checked = !!cfg.true_transparency;
-    const gl = panel.querySelector("input[data-key=glass]");
-    if (gl) {
-      gl.checked = !!cfg.glass;
-      gl.disabled = cfg.glass_available === false;
-      gl.parentElement.title = gl.disabled ? "Glass mode isn't available on this computer" : gl.parentElement.title;
-    }
-    for (const el of panel.querySelectorAll(".bd-glass-only")) el.hidden = !cfg.glass;
+    for (const el of panel.querySelectorAll(".bd-behind-only")) el.hidden = pmode() !== "behind";
     const rc = panel.querySelector("input[data-key=resize_cards]");
     if (rc) rc.checked = !!cfg.resize_cards;
     const fs = panel.querySelector("input[data-key=fill_screen]");
@@ -2804,14 +2999,17 @@ window.backdrop = (() => {
     if (slotsAddBtn) slotsAddBtn.hidden = !(cfg.on && slots.length < cap);
     const showSp = cfg.show_spotify_button !== false;
     const spConn = !!cfg.spotify_connected;
+    const emptyPlay = panel.querySelector(".bd-empty-play");
+    const nothing = !((cfg.on && slots.length >= 1) || pmode() || (cfg.player && cfg.player.offer));
     for (const spBtn of panel.querySelectorAll(".bd-spotify-btn")) {
-      spBtn.hidden = !showSp;
+      // With nothing playing the empty box has its own Spotify button: one is enough.
+      spBtn.hidden = !showSp || (nothing && !!spBtn.closest(".bd-head-actions"));
       spBtn.classList.toggle("bd-connected", spConn);
       spBtn.title = spConn ? "Open Spotify (right-click to disconnect)" : "Connect Spotify";
       spBtn.setAttribute("aria-label", spConn ? "Open Spotify" : "Connect Spotify");
     }
-    const emptyPlay = panel.querySelector(".bd-empty-play");
-    if (emptyPlay) emptyPlay.hidden = !!(cfg.on && slots.length >= 1);
+    if (emptyPlay) emptyPlay.hidden = !nothing;
+    renderPlayerRow();
     const slotsBox = panel.querySelector(".bd-slots");
     if (force || !slots.some((s) => s.seeking)) {
       slotsBox.textContent = "";
@@ -3327,6 +3525,17 @@ window.backdrop = (() => {
           actRow.append(mkRef("Refresh"), mkOpen(false));
         }
         emp.append(spTxt, actRow);
+      } else if (cfg.up_next && cfg.up_next.title && !cfg.up_next.repeat && cfg.up_next.title !== "Stops after this one") {
+        // Nothing queued, but Backdrop knows what plays next (the site's own pick, "Stops after this one", …).
+        const nx = document.createElement("button");
+        nx.type = "button";
+        nx.className = "bd-q-title";
+        nx.dataset.act = "q-next";
+        nx.textContent = "Next: " + cfg.up_next.title;
+        nx.title = "Play it now";
+        const hint = document.createElement("span");
+        hint.textContent = "Right-click a saved link to queue it before this.";
+        emp.append(nx, hint);
       } else {
         emp.textContent = "Queue is empty — right-click a saved link to queue.";
       }
@@ -3555,6 +3764,12 @@ window.backdrop = (() => {
     }
     layoutSlots();
     updateCardScale();
+    // Behind Anki: while you peek, clicks go through Anki to the show.
+    const throughNow = active && pmode() === "behind";
+    if (throughNow !== lastPeekSent) {
+      lastPeekSent = throughNow;
+      sendPlayer({ act: "peek", on: throughNow });
+    }
     const lockedNow = peekLocked && active;
     if (lockedNow !== lastReportedLock) {
       lastReportedLock = lockedNow;
@@ -3668,7 +3883,7 @@ window.backdrop = (() => {
   setTimeout(reportFocus, 0);
   document.addEventListener("focusout", () => setTimeout(reportFocus, 0), true);
   window.addEventListener("pagehide", stop);
-  window.addEventListener("resize", () => { layoutSlots(); updateCardScale(); });
+  window.addEventListener("resize", () => { layoutSlots(); updateCardScale(); reportRect(); });
   window.addEventListener("focus", () => { if (cfg && cfg.panel) send("backdrop:clip"); });
 
   function closePanel() {
@@ -3681,6 +3896,7 @@ window.backdrop = (() => {
     root.classList.remove("bd-panel-open");
     syncAdv();
     updateCardScale();
+    reportRect();  // the browser beside the card makes room for the panel
   }
 
   // During a break with 2+ streams: click a stream to fill the screen with it (the others pause and go quiet),
@@ -3988,5 +4204,5 @@ window.backdrop = (() => {
     if (canSlotSeek(s) !== wasSeekable) update(true);
   }
 
-  return { start, style, setVolume, duck, offer, peek, peekKey, liveStatus, spotifyState, closePanel, updateBreak, repeat, togglePanel: () => panel && panel.querySelector(".bd-tab").click() };
+  return { start, style, setVolume, duck, offer, peek, peekKey, liveStatus, spotifyState, closePanel, updateBreak, repeat, playerInfo, togglePanel: () => panel && panel.querySelector(".bd-tab").click() };
 })();

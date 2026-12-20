@@ -414,15 +414,45 @@ live.subprocess.run = lambda args, **k: types.SimpleNamespace(stdout="")
 assert live.probe_duration("https://v.example.com/a.mp4") == 0.0
 live.subprocess.run = real_run
 # Albums: every video is kept, the panel steps through them (wrapping), and a new lookup keeps the place.
+def _ic(link):
+    a = live.album(link)
+    return {k: a[k] for k in ("index", "count")} if a else {}
 items = [("https://v.example.com/%d.mp4" % i, None, {}, 30, 60.0 + i) for i in range(3)]
 live._album["alb"] = {"items": items, "q": "auto", "fps_cap": 0}
 live._album_pos["alb"] = 0
-assert live.album("alb") == {"index": 0, "count": 3}
+assert _ic("alb") == {"index": 0, "count": 3}
 assert live.album_step("alb", -1) is True and live.album("alb")["index"] == 2
 assert live._streams[live._links["alb"]][0] == "https://v.example.com/2.mp4" and live.vod("alb")["duration"] == 62.0
 assert live.album_step("alb", 1) and live.album("alb")["index"] == 0
+# Shuffle (any album): a new order starting with the video playing now; Skip/Previous follow it; off = own order.
+live._album_pos["alb"] = 1
+assert live.album_set_shuffle("alb", True) and live._album_order["alb"][0] == 1 and live.album("alb")["shuffle"]
+assert live.album("alb")["index"] == 0 and live.album("alb")["item"] == 1
+order = live._album_order["alb"]
+assert live.album("alb")["next"] == order[1] + 1
+assert live.album_step("alb", 1) and live._album_pos["alb"] == order[1] and live.album("alb")["index"] == 1
+assert live.album_step("alb", 1) and live._album_pos["alb"] == order[2] and live.album("alb")["index"] == 2
+assert live.album_step("alb", 1) and live._album_pos["alb"] == order[0]  # wraps in the shuffled order
+assert live.album_step("alb", -1) and live._album_pos["alb"] == order[2]
+assert live.album_set_shuffle("alb", False) and live.album("alb")["shuffle"] is False
+assert live.album("alb")["index"] == order[2] and live.album("alb")["next"] == (order[2] + 1) % 3 + 1
+assert live.album_set_shuffle("none", True) is False
+# The corner queue lists what's still to come in play order (titles, else "Video N"); click, drag and × work.
+live._album["alb"]["titles"] = ["First", "", "Third"]
+live._album_pos["alb"] = 0
+assert live.album_upcoming("alb") == [{"index": 0, "title": "Video 2"}, {"index": 1, "title": "Third"}]
+assert live.album_move("alb", 1, 0) and [x["title"] for x in live.album_upcoming("alb")] == ["Third", "Video 2"]
+assert live.album("alb")["next"] == 3 and live.album("alb")["shuffle"] is False
+assert live.album_step("alb", 1) and live._album_pos["alb"] == 2  # Skip follows the new order
+assert live.album_step("alb", 1) and live._album_pos["alb"] == 1
+live._album_pos["alb"] = 0
+assert live.album_remove("alb", 0) and [x["title"] for x in live.album_upcoming("alb")] == ["Video 2"]
+assert live.album("alb")["count"] == 2 and live.album_remove("alb", 0) is False  # never empties the album
+assert live.album_move("alb", 0, 5) is False and live.album_upcoming("nope") == []
 live.forget("alb")
-assert live.album("alb") == {} and live.album_step("alb", 1) is False and live._album_pos["alb"] == 0
+assert "alb" not in live._album_order  # edits last one play-through
+assert live.album("alb") == {} and live.album_step("alb", 1) is False and live._album_pos["alb"] == 0  # kept
+live._album_pos["alb"] = 0
 # find() keeps each album video once (some pages list a video twice).
 class _FakeYDL:
     def __init__(self, opts): pass
@@ -434,7 +464,7 @@ if sys.version_info >= (3, 10):  # find() needs the Python Anki ships
     sys.modules["yt_dlp"] = types.SimpleNamespace(YoutubeDL=_FakeYDL)
     live._album_pos.pop("https://alb.example/a", None)
     assert live.find(".", "https://alb.example/a") == "Alb"
-    assert live.album("https://alb.example/a") == {"index": 0, "count": 3}, live.album("https://alb.example/a")
+    assert _ic("https://alb.example/a") == {"index": 0, "count": 3}, _ic("https://alb.example/a")
     assert [it[0][-5:] for it in live._album["https://alb.example/a"]["items"]] == ["a.mp4", "b.mp4", "c.mp4"]
     live.forget("https://alb.example/a")
     del sys.modules["yt_dlp"]
@@ -497,15 +527,15 @@ if sys.version_info >= (3, 10):  # find() needs the Python Anki ships
         (pl_link, False, "in_playlist", 200),
         ("https://www.youtube.com/watch?v=vid2", True, None, None),
     ], yt_calls
-    assert live.album(pl_link) == {"index": 1, "count": 4}, live.album(pl_link)
+    assert _ic(pl_link) == {"index": 1, "count": 4}, _ic(pl_link)
     assert live._streams[live._links[pl_link]][0] == "https://cdn.example/vid2.webm"
     # Stepping forward from vid2 hits dead3 (unavailable) -> automatically skips to vid4 (index 3).
     assert live.album_step(pl_link, 1) is True
-    assert live.album(pl_link) == {"index": 3, "count": 4}, live.album(pl_link)
+    assert _ic(pl_link) == {"index": 3, "count": 4}, _ic(pl_link)
     assert live._streams[live._links[pl_link]][0] == "https://cdn.example/vid4.webm"
     # Stepping forward from the last track (vid4) wraps cleanly back to Track 1 (vid1 -> index 0).
     assert live.album_step(pl_link, 1) is True
-    assert live.album(pl_link) == {"index": 0, "count": 4}, live.album(pl_link)
+    assert _ic(pl_link) == {"index": 0, "count": 4}, _ic(pl_link)
     assert live._streams[live._links[pl_link]][0] == "https://cdn.example/vid1.webm"
     live.forget(pl_link)
     # YouTube auto-generated RD Mix caps at 30 instead of inflating with radio repeats.
@@ -520,7 +550,7 @@ if sys.version_info >= (3, 10):  # find() needs the Python Anki ships
     other_pl = "https://vimeo.com/showcase/study"
     live._album_pos.pop(other_pl, None)
     assert live.find(".", other_pl) == "Other Site Showcase"
-    assert live.album(other_pl) == {"index": 0, "count": 2}, live.album(other_pl)
+    assert _ic(other_pl) == {"index": 0, "count": 2}, _ic(other_pl)
     assert live.album_step(other_pl, 1) is True
     assert live._streams[live._links[other_pl]][0] == "https://cdn.example/vimeo-20.webm"
     live.forget(other_pl)
@@ -1743,52 +1773,103 @@ finally:
     ns["_advancing"].clear()
 print("ok")
 
-# Glass mode and Backdrop's own video never run together: turning either on turns the other off, and the
-# window is switched only when Glass or its Background changes. If Glass can't work, the setting turns itself off.
+# Pages with Backdrop: Side by side = a page inside Anki (layer.py); Behind Anki = a browser window (player.py, Mac).
+import json
+import tempfile as _tf
 _store = {}
 _orig_get, _orig_write = aqt.mw.addonManager.getConfig, getattr(aqt.mw.addonManager, "writeConfig", None)
 aqt.mw.addonManager.getConfig = lambda n: dict(_store)
 aqt.mw.addonManager.writeConfig = lambda n, c: (_store.clear(), _store.update(c))
 aqt.mw.col = object()
-_real_glass = ns["glass"]
-_calls = []
-_works = [True]
-ns["glass"] = types.SimpleNamespace(apply=lambda on, bg: (_calls.append((on, bg)), on and _works[0])[1],
-                                    active=lambda: False, available=lambda: True)
+_saved_fns = {k: ns[k] for k in ("player_available", "tooltip", "refresh")}
+_tips, _refreshes = [], []
+ns["player_available"] = lambda: True
+ns["tooltip"] = lambda msg, period=0: _tips.append(msg)
+ns["refresh"] = lambda *a, **k: _refreshes.append(1)
 try:
-    g = lambda: ns["conf"]()["glass"]
-    ns["save"](on=True)
-    assert _store["on"] is True and g() is False and _calls == [], (_store, _calls)
-    ns["save"](glass=True)
-    assert g() is True and _store["on"] is False and _calls == [(True, 0)], (_store, _calls)
-    # Glass stays on this computer: it never enters the config Loadout copies to the others,
-    # and a glass value arriving in that config is ignored.
-    assert "glass" not in _store and ns["_local"]()["glass"] is True, (_store, ns["_local"]())
-    _store["glass"] = False
-    assert g() is True
-    ns["save"](glass_bg=40)
-    assert _calls[-1] == (True, 40), _calls
-    ns["save"](volume=20)  # unrelated changes leave the window alone
-    assert len(_calls) == 2, _calls
-    ns["save"](on=True)
-    assert g() is False and _calls[-1] == (False, 40), (_store, _calls)
-    _works[0] = False
-    ns["save"](glass=True)
-    assert g() is False, ns["_local"]()  # couldn't turn on: the setting goes back off
+    assert "glass" not in ns["DEFAULTS"] and ns["DEFAULTS"]["glass_bg"] == 0 and ns["DEFAULTS"]["resize_cards"] is False
     assert ns["_glass_bg"]({"glass_bg": 250}) == 100 and ns["_glass_bg"]({"glass_bg": "x"}) == 0 and ns["_glass_bg"]({"glass_bg": True}) == 0
-    assert ns["DEFAULTS"]["glass"] is False and ns["DEFAULTS"]["resize_cards"] is False and ns["DEFAULTS"]["glass_bg"] == 0
-    # Anki's own pages: a strong rule (beats themes' !important) only for the bar and deck-list pages, only while on.
-    css = _real_glass.page_css(150)
-    assert ",1.00)" in css and "html:not(#_):not(#_)" in css and "#outer" in css, css
-    assert _real_glass.head_html(type("TopToolbar", (), {})()) == ""  # off: nothing added
-    _real_glass._on = True
+    want = ns["_player_want"]
+    HOME = ns["layer"].HOME_URL
+    base = dict(ns["DEFAULTS"])
+    # Side by side: Backdrop's own video beside the card when it plays the link (any site; Anki's page engine
+    # can't play most sites' video), a page for looking things up when nothing plays, and a link Backdrop
+    # can't play opens as its page.
+    assert want({**base, "side_by_side": True, "on": True, "url": "https://youtu.be/x"}) == (None, None)
+    assert want({**base, "side_by_side": True, "on": True, "url": "spotify:app"}) == (None, None)
+    assert want({**base, "side_by_side": True, "on": False, "url": "https://youtu.be/x"}) == ("side", HOME)
+    ns["_pl_offer"] = "https://site.example/v/1"
+    assert want({**base, "side_by_side": True, "on": True, "url": "https://site.example/v/1"}) == ("side", "https://site.example/v/1")
+    ns["_pl_offer"] = None
+    ns["_pl_behind"] = "https://site.example/v/2"  # switched to Side by side while it played behind Anki
+    assert want({**base, "side_by_side": True, "on": True, "url": "https://site.example/v/2"}) == ("side", "https://site.example/v/2")
+    ns["_pl_behind"] = None
+    # Behind Anki: only the link you chose to play behind, while it is the one playing.
+    ns["_pl_behind"] = "https://www.netflix.com/watch/1"
+    assert want({**base, "on": True, "url": "https://www.netflix.com/watch/1"}) == ("behind", "https://www.netflix.com/watch/1")
+    assert want({**base, "on": False, "url": "https://www.netflix.com/watch/1"}) == (None, None)
+    assert want({**base, "on": True, "url": "https://other.example/v"}) == (None, None)
+    # No Chrome-family browser: the page beside the card still works (it's inside Anki); behind Anki doesn't.
+    ns["player_available"] = lambda: False
+    assert want({**base, "side_by_side": True, "on": False, "url": ""}) == ("side", HOME)
+    ns["_pl_behind"] = "https://www.netflix.com/watch/1"
+    assert want({**base, "on": True, "url": "https://www.netflix.com/watch/1"}) == (None, None)
+    ns["_pl_behind"] = None
+    ns["player_available"] = lambda: True
+    ns["_pl_behind"] = None
+    # The bar's box: links open, anything else is a Google search.
+    went = []
+    ns["_pane"] = types.SimpleNamespace(navigate=went.append, closed=False)
+    ns["_pl_mode"] = "side"
+    for text, url in (("loop of henle", "https://duckduckgo.com/?q=loop+of+henle"),
+                      ("uptodate.com", "https://uptodate.com"), ("nih.gov/health/x?y=1", "https://nih.gov/health/x?y=1"),
+                      ("https://a.example/p q", "https://a.example/p q"), ("nephron", "https://duckduckgo.com/?q=nephron"),
+                      ("  ", None)):
+        went.clear()
+        ns["_player_go"](text)
+        assert went == ([url] if url else []), (text, went)
+    # Where the page wants the browser: nonsense sizes are ignored.
+    placed = []
+    _orig_soon, _orig_reclear = ns["_place_soon"], ns["seethrough"].reclear
+    ns["_place_soon"] = lambda: placed.append(ns["_pl_rect"])
+    ns["seethrough"].reclear = lambda: None
     try:
-        assert "bd-glass-css" in _real_glass.head_html(type("ReviewerBottomBar", (), {})()) or not _real_glass.IS_MAC
-        assert _real_glass.head_html(type("Reviewer", (), {})()) == ""  # Backdrop's own pages draw the tint themselves
+        ns["_pl_rect"] = None
+        ns["_player_cmd"]({"act": "rect", "x": 0, "y": 0, "w": float("nan"), "h": 400})
+        ns["_player_cmd"]({"act": "rect", "x": 0, "y": 0, "w": 10, "h": 400})
+        ns["_player_cmd"]({"act": "rect", "x": "a", "y": 0, "w": 500, "h": 400})
+        assert placed == [] and ns["_pl_rect"] is None, placed
+        ns["_player_cmd"]({"act": "rect", "x": 900, "y": 34, "w": 540, "h": 800})
+        assert placed == [(900.0, 34.0, 540.0, 800.0)], placed
     finally:
-        _real_glass._on = False
+        ns["_place_soon"], ns["seethrough"].reclear = _orig_soon, _orig_reclear
+        ns["_pane"] = None
+        ns["_pl_mode"] = None
+        ns["_pl_rect"] = None
+    # A link that won't play inside Anki: the panel offers "Play behind Anki" (or says how to get a browser).
+    _store.update({**base, "on": True, "url": "https://www.netflix.com/watch/1"})
+    ns["_offer_behind"]("https://www.netflix.com/watch/1", "Netflix doesn't allow being shown inside other apps.")
+    assert ns["_pl_offer"] == "https://www.netflix.com/watch/1" and _refreshes and "Play behind Anki" in _tips[-1], _tips
+    st = ns["_player_state"](ns["conf"]())
+    assert st["offer"] == "https://www.netflix.com/watch/1" and st["mode"] is None, st
+    ns["_pl_offer"] = None
+    ns["player_available"] = lambda: False
+    _orig_mac = ns["player"].IS_MAC
+    ns["player"].IS_MAC = True
+    ns["_offer_behind"]("https://www.netflix.com/watch/1", "Nope.")
+    assert "install Chrome or Edge" in _tips[-1] and ns["_pl_offer"] is None, _tips
+    # In Side by side the link's page opens beside the card instead (no browser needed).
+    _store.update({**base, "on": True, "side_by_side": True, "url": "https://site.example/v/1"})
+    ns["_offer_behind"]("https://site.example/v/1", "Nope.")
+    assert ns["_pl_offer"] == "https://site.example/v/1" and "beside the card" in _tips[-1], _tips
+    assert ns["_player_want"](ns["conf"]()) == ("side", "https://site.example/v/1")
+    ns["_pl_offer"] = None
+    _store.update({"side_by_side": False})
+    ns["player"].IS_MAC = _orig_mac
 finally:
-    ns["glass"] = _real_glass
+    for k, v in _saved_fns.items():
+        ns[k] = v
+    ns["_pl_behind"] = ns["_pl_offer"] = None
     aqt.mw.addonManager.getConfig = _orig_get
     if _orig_write is None:
         del aqt.mw.addonManager.writeConfig
@@ -1796,4 +1877,64 @@ finally:
         aqt.mw.addonManager.writeConfig = _orig_write
     del aqt.mw.col
     ns["_local_cache"] = None
-print("glass ok")
+
+# player.py on its own: which browser, the private profile, what is wiped.
+P = ns["player"]
+_orig = (P.IS_MAC, P._app_path, P.default_browser_id)
+try:
+    P.IS_MAC = True
+    have = {"Google Chrome": "/A/chrome", "Microsoft Edge": "/A/edge"}
+    P._app_path = lambda name: have.get(name)
+    P.default_browser_id = lambda: "com.microsoft.edgemac"
+    assert P.find_browser() == ("Microsoft Edge", "/A/edge")  # your default browser, when it is Chrome-family
+    P.default_browser_id = lambda: "com.apple.safari"
+    assert P.find_browser() == ("Google Chrome", "/A/chrome")  # else the first one installed
+    have.clear()
+    assert P.find_browser() is None
+    P.IS_MAC = False
+    have["Google Chrome"] = "/A/chrome"
+    assert P.find_browser() is None  # Mac only for now
+finally:
+    P.IS_MAC, P._app_path, P.default_browser_id = _orig
+tmp = _tf.mkdtemp()
+prof = P.profile_dir(tmp)
+assert os.stat(prof).st_mode & 0o777 == 0o700 and prof == os.path.join(tmp, "backdrop_player")
+prefs = json.load(open(os.path.join(prof, "Default", "Preferences")))
+assert prefs["credentials_enable_service"] is False and prefs["autofill"]["profile_enabled"] is False
+assert os.stat(os.path.join(prof, "Default", "Preferences")).st_mode & 0o777 == 0o600
+for name in ("History", "Visited Links", "Login Data", "Cookies"):
+    open(os.path.join(prof, "Default", name), "w").close()
+os.makedirs(os.path.join(prof, "Default", "Sessions"))
+os.makedirs(os.path.join(prof, "Default", "Local Storage"))
+P.scrub(prof)
+left = sorted(os.listdir(os.path.join(prof, "Default")))
+assert left == ["Cookies", "Local Storage", "Preferences"], left  # sign-ins stay, the rest goes
+P.forget_all(tmp)
+assert not os.path.exists(prof)
+assert "__bdKey" in P.KEY_SCRIPT and "INPUT|TEXTAREA" in P.KEY_SCRIPT
+
+# The show must sit right behind Anki: another app's window in between (over the show) means it must come forward.
+ST = ns["seethrough"]
+me = os.getpid()
+show = (900, 40, 540, 800)
+assert ST.covered_between([(me, 7, (0, 0, 1440, 900)), (555, 9, show)], 7, 555) is False
+assert ST.covered_between([(me, 7, (0, 0, 1440, 900)), (321, 3, (850, 100, 400, 400)), (555, 9, show)], 7, 555) is True
+assert ST.covered_between([(me, 7, (0, 0, 1440, 900)), (321, 3, (0, 0, 300, 300)), (555, 9, show)], 7, 555) is False  # not over it
+assert ST.covered_between([(me, 7, (0, 0, 1440, 900)), (me, 8, (900, 40, 400, 400)), (555, 9, show)], 7, 555) is False  # Anki's own
+assert ST.covered_between([(555, 9, show), (me, 7, (0, 0, 1440, 900))], 7, 555) is True  # in front of Anki: put it back
+assert ST.covered_between([(321, 3, show)], 7, 555) is False  # Anki not on screen: nothing to fix
+# The page layer's script (every page and frame): P outside a text box goes back to Anki; Anki's volume and pause
+# reach other sites' players inside the page too; nothing in it can reach Anki beyond that one key line.
+L = ns["layer"]
+FS = L.FRAME_SCRIPT
+assert "INPUT|TEXTAREA" in FS and 'console.log("__bdkey:" + kind)' in FS and L._KEY == "__bdkey:"
+assert "postMessage({ __bdMedia: act }" in FS and "setRunsOnSubFrames(True)" in open(L.__file__).read()
+assert "PlaybackRequiresUserGesture, False" in open(L.__file__).read() and "req.accept()" in open(L.__file__).read()
+# No two top-level functions share a name in any module (the later one silently replaces the earlier).
+import ast as _ast
+for _mod in ("__init__.py", "live.py", "layer.py", "player.py", "seethrough.py", "spotify.py"):
+    _path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "backdrop_video", _mod)
+    _names = [n.name for n in _ast.parse(open(_path).read()).body if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef))]
+    _dupes = sorted({n for n in _names if _names.count(n) > 1})
+    assert not _dupes, (_mod, _dupes)
+print("player ok")

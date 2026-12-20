@@ -33,6 +33,8 @@ _fps = {}  # page link -> detected/effective integer fps
 _procs = set()  # running converters; mpv outlives Anki unless stopped
 _album = {}  # page link -> {"items": [(video, audio, headers, fps, length)], "q", "fps_cap"} for albums
 _album_pos = {}  # page link -> which album video plays (kept when the link is looked up again)
+_album_order = {}  # album link -> its videos in play order, when not their own order (shuffled, or you moved some)
+_album_shuffled = set()  # album links with shuffle on
 _meta = {}  # page link -> {"vod": bool, "duration": float}; vod = a normal video (can seek), not a live stream
 STALL_SECONDS = 15  # a converter that sends nothing this long is stuck (see _Handler)
 LIVE_TTL, OTHER_TTL, ERR_TTL = 180, 86400, 60  # seconds a live/offline, confirmed non-stream, or transient error answer is kept
@@ -812,8 +814,8 @@ def _yt_playlist_info(link: str) -> tuple:
     return pl_id, vid_id
 
 
-def _collect_flat_entries(info: dict) -> tuple:
-    """Collect deduplicated playable (urls, ids) from a playlist info dict."""
+def _collect_flat_entries(info: dict, titles: list = None) -> tuple:
+    """Collect deduplicated playable (urls, ids) from a playlist info dict (and their titles into `titles`)."""
     flat_urls, flat_ids, seen_urls, seen_ids = [], [], set(), set()
     for e in (info.get("entries") or []) if isinstance(info, dict) else []:
         if not isinstance(e, dict):
@@ -832,6 +834,8 @@ def _collect_flat_entries(info: dict) -> tuple:
                 seen_ids.add(eid)
             flat_urls.append(entry_url)
             flat_ids.append(eid)
+            if titles is not None:
+                titles.append(e.get("title") if isinstance(e.get("title"), str) else "")
     return flat_urls, flat_ids
 
 
@@ -1080,7 +1084,7 @@ def _extract_lazy_track(folder: str, urls: list, start_idx: int, direction: int,
 
 
 def _start_lazy_playlist(folder: str, link: str, flat_urls: list, flat_ids: list, start_vid_id: str,
-                         flat_info: dict, q: str, fps_cap: int, explicit_fps: bool) -> str:
+                         flat_info: dict, q: str, fps_cap: int, explicit_fps: bool, titles: list = None) -> str:
     """Register a lazy multi-website/YouTube playlist and start only its active track."""
     with _lock:
         if link in _album_pos:
@@ -1092,7 +1096,7 @@ def _start_lazy_playlist(folder: str, link: str, flat_urls: list, flat_ids: list
     resolved_idx, item, is_live, track_title = _extract_lazy_track(folder, flat_urls, start_idx, 1, q)
     with _lock:
         _album[link] = {
-            "lazy": True, "urls": flat_urls, "folder": folder,
+            "lazy": True, "urls": flat_urls, "folder": folder, "titles": titles or [],
             "q": q, "fps_cap": fps_cap, "explicit_fps": explicit_fps,
         }
         _album_pos[link] = resolved_idx
@@ -1126,15 +1130,19 @@ def find(folder: str, link: str, quality: str = "auto", stream_count: int = 1, c
                 flat_info = ydl.extract_info(link, download=False)
         except Exception:  # noqa: BLE001
             flat_info = None
-        flat_urls, flat_ids = _collect_flat_entries(flat_info)
+        flat_titles = []
+        flat_urls, flat_ids = _collect_flat_entries(flat_info, flat_titles)
         if len(flat_urls) > 1:
-            return _start_lazy_playlist(folder, link, flat_urls, flat_ids, vid_id, flat_info, q, fps_cap, explicit_fps)
+            return _start_lazy_playlist(folder, link, flat_urls, flat_ids, vid_id, flat_info, q, fps_cap, explicit_fps,
+                                        flat_titles)
 
     info = _extract_single_info(folder, bilibili_link(link), q, flat_playlist=not bool(pl_id))
     if _is_flat_playlist(info):
-        flat_urls, flat_ids = _collect_flat_entries(info)
+        flat_titles = []
+        flat_urls, flat_ids = _collect_flat_entries(info, flat_titles)
         if len(flat_urls) > 1:
-            return _start_lazy_playlist(folder, link, flat_urls, flat_ids, "", info, q, fps_cap, explicit_fps)
+            return _start_lazy_playlist(folder, link, flat_urls, flat_ids, "", info, q, fps_cap, explicit_fps,
+                                        flat_titles)
     # An album holds several videos: keep them all so the panel can switch and a finished one moves on.
     # A page can list a video twice (some sites do, through yt-dlp's generic reader): keep each video once.
     seen, seen_ids, entries = set(), set(), []
@@ -1157,7 +1165,8 @@ def find(folder: str, link: str, quality: str = "auto", stream_count: int = 1, c
     with _lock:
         idx = _album_pos.get(link, 0) % len(items) if len(items) > 1 else 0
         if len(items) > 1:
-            _album[link] = {"items": items, "q": q, "fps_cap": fps_cap, "explicit_fps": explicit_fps}
+            _album[link] = {"items": items, "q": q, "fps_cap": fps_cap, "explicit_fps": explicit_fps,
+                            "titles": [e.get("title") if isinstance(e.get("title"), str) else "" for e in entries]}
             _album_pos[link] = idx
         else:
             _album.pop(link, None)
@@ -1214,14 +1223,101 @@ def _play_item(link: str, item: tuple, q: str, fps_cap: int, is_live: bool = Fal
         _set_duration(link, probe_duration(video, headers))  # some sites: yt-dlp gives no length
 
 
+def _album_order_for(link: str, n: int):
+    """The album's play order when it isn't its own (shuffled or edited), else None (call with _lock held)."""
+    order = _album_order.get(link)
+    return order if order and all(0 <= i < n for i in order) else None
+
+
+def _album_count(a: dict) -> int:
+    return len(a["urls"]) if a.get("lazy") else len(a["items"])
+
+
 def album(link: str) -> dict:
-    """{"index": 0-based, "count": n} when the link is an album of several videos; else {}."""
+    """{"index", "count", "next", "shuffle"} when the link is an album of several videos; else {}. With shuffle on,
+    "index" is the place in the shuffled order (so "the last one" means the last of that order); "next" is the
+    number (1-based) of the video that plays next."""
     with _lock:
         a = _album.get(link)
         if not a:
             return {}
         count = len(a["urls"]) if a.get("lazy") else len(a["items"])
-        return {"index": _album_pos.get(link, 0), "count": count} if count > 1 else {}
+        if count <= 1:
+            return {}
+        cur = _album_pos.get(link, 0) % count
+        order = _album_order_for(link, count)
+        if order:
+            p = order.index(cur) if cur in order else 0
+            return {"index": p, "count": len(order), "next": order[(p + 1) % len(order)] + 1,
+                    "shuffle": link in _album_shuffled, "item": cur}
+        return {"index": cur, "count": count, "next": (cur + 1) % count + 1, "shuffle": False, "item": cur}
+
+
+def album_set_shuffle(link: str, on: bool) -> bool:
+    """Shuffle an album (a new order that starts with the video playing now) or go back to its own order."""
+    with _lock:
+        a = _album.get(link)
+        if not a:
+            return False
+        count = len(a["urls"]) if a.get("lazy") else len(a["items"])
+        if count <= 1:
+            return False
+        if on:
+            _album_order[link] = _shuffled(count, first=_album_pos.get(link, 0) % count)
+            _album_shuffled.add(link)
+        else:
+            _album_order.pop(link, None)
+            _album_shuffled.discard(link)
+        return True
+
+
+def _album_upcoming_slice(link: str):
+    """(album, order, place of the next video in it), the order made editable (call with _lock held)."""
+    a = _album.get(link)
+    if not a or _album_count(a) <= 1:
+        return None, None, 0
+    n = _album_count(a)
+    order = _album_order_for(link, n)
+    if order is None:
+        order = _album_order[link] = list(range(n))
+    cur = _album_pos.get(link, 0) % n
+    return a, order, (order.index(cur) if cur in order else 0) + 1
+
+
+def album_upcoming(link: str, limit: int = 40) -> list:
+    """The album's videos still to come, in play order: [{"index": place among them, "title"}]."""
+    with _lock:
+        a = _album.get(link)
+        if not a or _album_count(a) <= 1:
+            return []
+        n = _album_count(a)
+        order = _album_order_for(link, n) or list(range(n))
+        cur = _album_pos.get(link, 0) % n
+        base = (order.index(cur) if cur in order else 0) + 1
+        titles = a.get("titles") or []
+        return [{"index": rel, "title": (titles[i] if i < len(titles) else "") or f"Video {i + 1}"}
+                for rel, i in enumerate(order[base: base + max(0, int(limit))])]
+
+
+def album_move(link: str, from_rel: int, to_rel: int) -> bool:
+    """Move a video still to come to another place among those to come."""
+    with _lock:
+        a, order, base = _album_upcoming_slice(link)
+        up = len(order) - base if order else 0
+        if not (0 <= from_rel < up and 0 <= to_rel < up) or from_rel == to_rel:
+            return False
+        order.insert(base + to_rel, order.pop(base + from_rel))
+        return True
+
+
+def album_remove(link: str, rel: int) -> bool:
+    """Take a video still to come out of this play-through (the album keeps it for next time it's opened)."""
+    with _lock:
+        a, order, base = _album_upcoming_slice(link)
+        if not order or not 0 <= rel < len(order) - base or len(order) <= 2:
+            return False
+        order.pop(base + rel)
+        return True
 
 
 def album_step(link: str, step: int) -> bool:
@@ -1232,12 +1328,19 @@ def album_step(link: str, step: int) -> bool:
             return False
         explicit_fps = bool(a.get("explicit_fps"))
         is_lazy = bool(a.get("lazy"))
+        n = len(a["urls"]) if is_lazy else len(a["items"])
+        cur = _album_pos.get(link, 0) % n
+        order = _album_order_for(link, n)
+        if order:  # shuffled or edited: the video `step` away in that order
+            target = order[((order.index(cur) if cur in order else 0) + int(step)) % len(order)]
+        else:
+            target = (cur + int(step)) % n
         if is_lazy:
             urls = list(a["urls"])
-            start_idx = (_album_pos.get(link, 0) + int(step)) % len(urls)
+            start_idx = target
             folder, q, fps_cap = a["folder"], a["q"], a["fps_cap"]
         else:
-            idx = (_album_pos.get(link, 0) + int(step)) % len(a["items"])
+            idx = target
             _album_pos[link] = idx
             item, q, fps_cap = a["items"][idx], a["q"], a["fps_cap"]
     if is_lazy:
@@ -1361,7 +1464,12 @@ def forget(link: str) -> None:
             _auds.pop(old_aid, None)
         _fps.pop(link, None)
         _meta.pop(link, None)
-        _album.pop(link, None)
+        a = _album.pop(link, None)
+        order = _album_order.get(link)
+        if order and link not in _album_shuffled:
+            _album_order.pop(link, None)  # moves and removals last one play-through
+        elif order and a and len(order) != _album_count(a):
+            _album_order[link] = _shuffled(_album_count(a))  # shuffle stays on, with every video back
 
 
 def _mpv_cmd_env() -> tuple:

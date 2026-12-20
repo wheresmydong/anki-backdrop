@@ -431,7 +431,7 @@ extra_res = run_html(
 )
 assert "4K, 60 fps" in extra_res["hint60"], extra_res
 assert "blur(14px)" in extra_res["frostFilter"] and extra_res["frostShadow"] != "none" and not extra_res["frostNoGlass"], extra_res
-assert extra_res["tt0Filter"] == "none" and extra_res["tt0Shadow"] == "none" and "0.000" in extra_res["tt0Border"] and extra_res["tt0NoGlass"], extra_res
+assert extra_res["tt0Filter"] == "none" and extra_res["tt0Shadow"] == "none" and extra_res["tt0Border"] == "rgba(255, 255, 255, 0.300)" and extra_res["tt0NoGlass"], extra_res
 assert "blur(7px)" in extra_res["tt50GlassVar"] and not extra_res["tt50NoGlass"], extra_res
 assert any(c == 'backdrop:set:{"true_transparency":true}' for c in extra_res["cmds"]), extra_res
 assert extra_res["recentCountBefore"] == 1 and extra_res["recentCountAfter"] == 0, extra_res
@@ -2142,66 +2142,153 @@ assert r_sp["miniPosRight"]["hasClass"] is False and r_sp["miniPosRight"]["barRi
 assert r_sp["miniDarkPauseSvg"] == {"fill": "none", "stroke": "rgb(249, 250, 251)"}, r_sp
 view_sp.close()
 
-# Glass mode: the page goes clear with a tint at the Background setting, no video layer, the card keeps its plate;
-# the sidebar shows the switch and both sliders; peek hides the tint. Resize cards works with no video at all.
+# Browser player. Behind Anki: the page goes clear with a tint at the Background setting, no video layer, the card keeps
+# its plate; the panel shows the show (pause, close) and the Background + Study card sliders; peek hides the tint and
+# tells Anki to let clicks through. Beside the card: a bar and a clear area where the browser shows; the card side keeps
+# its colour. A link that won't play in Anki gets "Play behind Anki". Card window when nothing plays.
 r_gl = run_html(reviewer_html, """(() => {
   window._g = []; window.pycmd = (m) => window._g.push(m);
-  const base = {plate:true, lite:false, picture:true, panel:true, auto_scale:false, card_scale:100, url:"", urls:[], streams:[],
-    strength:50, plate_opacity:70, true_transparency:false, volume:50, quality:"auto", paused:false, title:"", recent:[], folders:[]};
-  backdrop.start({...base, on:false, glass:true, glass_bg:40, glass_available:true});
+  const pl = (mode, extra) => Object.assign({mode, available:true, browser:"Google Chrome", title:"", url:"", paused:false, offer:null, mac:true}, extra || {});
+  const base = {plate:true, lite:false, picture:true, panel:false, auto_scale:false, card_scale:100, url:"", urls:[], streams:[],
+    strength:50, plate_opacity:70, true_transparency:false, volume:50, quality:"auto", paused:false, title:"", recent:[], folders:[],
+    side_width:40, side_position:"right", player:pl(null)};
+  const sent = () => window._g.filter((m) => m.startsWith("backdrop:player:")).map((m) => JSON.parse(m.slice(16)));
+  backdrop.start({...base, panel:true, player:pl("behind", {title:"Episode 1"}), glass_bg:40});
   const root = document.documentElement, tint = document.getElementById("bd-glass");
   const panel = document.getElementById("bd-panel");
   const out = {
-    classes: ["bd-on", "bd-glass", "bd-plate"].filter((c) => root.classList.contains(c)),
+    classes: ["bd-on", "bd-behind", "bd-plate", "bd-pside", "bd-side"].filter((c) => root.classList.contains(c)),
     tint: tint ? getComputedStyle(tint).backgroundColor : null,
     layer: !!document.getElementById("bd-layer"),
     bodyBg: getComputedStyle(document.body).backgroundColor,
     qaBorder: getComputedStyle(document.getElementById("qa")).borderTopStyle,
-    glassChecked: panel.querySelector("input[data-key=glass]").checked,
-    glassSliders: Array.from(panel.querySelectorAll(".bd-glass-only input[type=range]")).map((r) => r.dataset.key + "=" + r.value),
-    glassOnlyHidden: panel.querySelector(".bd-glass-only").hidden,
+    behindSliders: Array.from(panel.querySelectorAll(".bd-behind-only input[type=range]")).map((r) => r.dataset.key + "=" + r.value),
+    behindOnlyHidden: panel.querySelector(".bd-behind-only").hidden,
+    glassLeft: !!panel.querySelector("input[data-key=glass]"),
     clearLabel: panel.querySelector("input[data-key=true_transparency]").nextElementSibling.textContent,
     resizeLabel: panel.querySelector("input[data-key=resize_cards]").nextElementSibling.textContent,
-    glassInAdvanced: !!panel.querySelector(".bd-adv-body input[data-key=glass]"),
+    soloInEmptyBox: !!panel.querySelector(".bd-empty-play input[data-key=resize_cards]"),
+    soloInAdvanced: !!panel.querySelector(".bd-adv-body input[data-key=resize_cards]"),
     headLabel: panel.querySelector(".bd-now").textContent,
+    rowTitle: (panel.querySelector(".bd-player-row .bd-player-title") || {}).textContent,
+    slotsHidden: panel.querySelector(".bd-slots").hidden,
+    emptyHidden: panel.querySelector(".bd-empty-play").hidden,
     videoOnlyShown: [".bd-mode-pills", ".bd-backdrop-only", ".bd-quality"].filter((q) => getComputedStyle(panel.querySelector(q)).display !== "none"),
+    rect: sent().filter((m) => m.act === "rect").pop(),
+    size: [innerWidth, innerHeight],
   };
-  const bgRange = panel.querySelector(".bd-glass-only input[data-key=glass_bg]");
+  const bgRange = panel.querySelector(".bd-behind-only input[data-key=glass_bg]");
   bgRange.value = "80"; bgRange.dispatchEvent(new Event("input")); bgRange.dispatchEvent(new Event("change"));
   out.tintAfterSlide = getComputedStyle(tint).backgroundColor;
   out.cmdsAfterSlide = window._g.slice();
   document.getElementById("bd-glass").style.transition = "none";  // read the end state, not the fade
+  window._g.length = 0;
   backdrop.peekKey(true);
   out.peekTint = getComputedStyle(document.getElementById("bd-glass")).opacity;
   out.peekClass = root.classList.contains("bd-peek");
   backdrop.peekKey(false);
-  // Python never sends both, but the page keeps Glass and the video apart anyway.
-  backdrop.start({...base, on:true, glass:true, glass_bg:0, url:"https://example.com/v.webm", kind:"video", src:"", start:0});
-  out.layerWithBoth = !!document.getElementById("bd-layer");
+  out.peekSent = sent().filter((m) => m.act === "peek").map((m) => m.on);
   window._g.length = 0;
-  panel.querySelector("input[data-key=glass]").click();
-  out.uncheckSent = window._g.slice();
-  backdrop.start({...base, on:false, glass:false, resize_cards:true, card_scale:150});
-  out.alone = {tint: !!document.getElementById("bd-glass"), on: root.classList.contains("bd-on"),
+  panel.querySelector(".bd-player-row [data-pl=pause]").click();
+  panel.querySelector(".bd-player-row [data-pl=close]").click();
+  out.rowSent = sent().map((m) => m.act);
+  // Python never sends both, but the page keeps the browser and Backdrop's own video apart anyway.
+  backdrop.start({...base, on:true, player:pl("behind"), url:"https://example.com/v.webm", kind:"video", src:"", start:0});
+  out.layerWithBoth = !!document.getElementById("bd-layer");
+  // Clear card: blur and shadow fade with Study card, but the card's thin edge stays.
+  backdrop.start({...base, player:pl("behind"), glass_bg:0, true_transparency:true, plate_opacity:10});
+  out.clearEdge = root.style.getPropertyValue("--bd-plate-border");
+  // Beside the card.
+  window._g.length = 0;
+  backdrop.start({...base, player:pl("side", {url:"https://duckduckgo.com/", title:"DuckDuckGo"})});
+  const pane = document.getElementById("bd-pane");
+  const hole = pane && pane.querySelector(".bd-phole");
+  const hb = hole && hole.getBoundingClientRect();
+  const cardBg = document.getElementById("bd-glass");
+  out.side = {
+    classes: ["bd-on", "bd-behind", "bd-pside", "bd-side"].filter((c) => root.classList.contains(c)),
+    addr: pane && pane.querySelector(".bd-paddr").value,
+    hole: hb && [Math.round(hb.left), Math.round(hb.top), Math.round(hb.right)],
+    rect: sent().filter((m) => m.act === "rect").pop(),
+    htmlBg: getComputedStyle(root).backgroundColor, bodyBg: getComputedStyle(document.body).backgroundColor,
+    cardBgRight: cardBg && Math.round(cardBg.getBoundingClientRect().right),
+    cardBgColor: cardBg && getComputedStyle(cardBg).backgroundColor,
+    handle: getComputedStyle(document.getElementById("bd-split-handle")).display,
+    layer: !!document.getElementById("bd-layer"),
+  };
+  window._g.length = 0;
+  const addr = pane.querySelector(".bd-paddr");
+  addr.value = "loop of henle";
+  addr.dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", bubbles:true}));
+  hole.dispatchEvent(new MouseEvent("mousedown", {button:0, clientX:hb.left + 50, clientY:hb.top + 60, bubbles:true}));
+  pane.querySelector("[data-pact=back]").click();
+  out.paneSent = sent().map((m) => m.act === "go" ? "go:" + m.text : m.act === "click" ? "click:" + m.x + "," + m.y : m.act);
+  backdrop.playerInfo({url:"https://www.google.com/search?q=loop+of+henle", title:"loop of henle - Google"});
+  out.addrAfter = addr.value;
+  backdrop.start({...base, panel:true, player:pl("side")});
+  const hb2 = document.querySelector("#bd-pane .bd-phole").getBoundingClientRect();
+  out.sidePanelRight = Math.round(innerWidth - hb2.right);
+  // A link that won't play inside Anki: offered for the browser behind Anki.
+  window._g.length = 0;
+  backdrop.start({...base, panel:true, on:true, url:"https://www.netflix.com/watch/1", player:pl(null, {offer:"https://www.netflix.com/watch/1"})});
+  out.offerPane = !!document.getElementById("bd-pane");
+  const ob = panel.querySelector(".bd-player-row [data-pl=behind]");
+  out.offerBtn = ob && ob.textContent;
+  if (ob) ob.click();
+  out.offerSent = sent();
+  // Card window when nothing plays: the plate on a plain desk, solid, sized by Card size.
+  backdrop.start({...base, on:false, resize_cards:true, card_scale:150});
+  const qa = document.getElementById("qa"), desk = document.getElementById("bd-glass");
+  out.alone = {desk: desk ? getComputedStyle(desk).backgroundColor : null, on: root.classList.contains("bd-on"),
+    solo: root.classList.contains("bd-solo"), behind: root.classList.contains("bd-behind"),
     resize: root.classList.contains("bd-resize"), scaled: root.classList.contains("bd-scaled"),
-    zoom: getComputedStyle(document.getElementById("qa")).zoom, bodyBg: getComputedStyle(document.body).backgroundColor};
-  backdrop.start({...base, on:false, glass:false, resize_cards:false, card_scale:150});
+    zoom: getComputedStyle(qa).zoom, plateAlpha: root.style.getPropertyValue("--bd-plate-alpha"),
+    border: getComputedStyle(qa).borderTopStyle, width: parseFloat(getComputedStyle(qa).width)};
+  // A video playing with its picture hidden: no card window, the card is only resized (as before).
+  backdrop.start({...base, on:true, picture:false, resize_cards:true, card_scale:150,
+    url:"https://example.com/v.webm", kind:"video", src:"", start:0});
+  out.nopic = {solo: root.classList.contains("bd-solo"), desk: !!document.getElementById("bd-glass"),
+    resize: root.classList.contains("bd-resize"), zoom: getComputedStyle(document.getElementById("qa")).zoom};
+  window._g.length = 0;
+  backdrop.start({...base, on:false, resize_cards:false, card_scale:150});
   out.videoOnlyAfter = [".bd-mode-pills", ".bd-backdrop-only", ".bd-quality"].filter((q) => getComputedStyle(panel.querySelector(q)).display !== "none").length;
-  out.off = {scaled: root.classList.contains("bd-scaled"), zoom: getComputedStyle(document.getElementById("qa")).zoom};
+  out.off = {scaled: root.classList.contains("bd-scaled"), zoom: getComputedStyle(document.getElementById("qa")).zoom,
+    solo: root.classList.contains("bd-solo"), desk: !!document.getElementById("bd-glass"), on: root.classList.contains("bd-on"),
+    pane: !!document.getElementById("bd-pane"), row: !!panel.querySelector(".bd-player-row"), sent: sent().length};
   return out;
 })()""")
-assert r_gl["classes"] == ["bd-on", "bd-glass", "bd-plate"] and r_gl["layer"] is False, r_gl
+W, H = r_gl["size"]
+assert r_gl["classes"] == ["bd-on", "bd-behind", "bd-plate"] and r_gl["layer"] is False, r_gl
 assert r_gl["tint"] == "rgba(44, 44, 44, 0.4)" and r_gl["bodyBg"] == "rgba(0, 0, 0, 0)" and r_gl["qaBorder"] == "solid", r_gl
-assert r_gl["glassChecked"] is True and r_gl["glassOnlyHidden"] is False, r_gl
-assert r_gl["glassSliders"] == ["glass_bg=40", "plate_opacity=70"], r_gl
-assert r_gl["clearLabel"] == "Clear card (no blur or border)" and r_gl["resizeLabel"] == "Resize cards even with no video", r_gl
+assert r_gl["behindOnlyHidden"] is False and r_gl["behindSliders"] == ["glass_bg=40", "plate_opacity=70"] and r_gl["glassLeft"] is False, r_gl
+assert r_gl["clearLabel"] == "Clear card (no blur)" and r_gl["resizeLabel"] == "Card window when nothing plays", r_gl
+assert r_gl["soloInEmptyBox"] is True and r_gl["soloInAdvanced"] is False, r_gl
+assert r_gl["headLabel"] == "Behind Anki" and r_gl["rowTitle"] == "Episode 1", r_gl
+assert r_gl["slotsHidden"] is True and r_gl["emptyHidden"] is True, r_gl
+assert r_gl["videoOnlyShown"] == [".bd-mode-pills"], r_gl
+assert r_gl["rect"] == {"act": "rect", "x": 0, "y": 0, "w": W, "h": H}, r_gl
 assert r_gl["tintAfterSlide"] == "rgba(44, 44, 44, 0.8)" and 'backdrop:set:{"glass_bg":80}' in r_gl["cmdsAfterSlide"], r_gl
-assert r_gl["peekClass"] is True and r_gl["peekTint"] == "0", r_gl
+assert r_gl["peekClass"] is True and r_gl["peekTint"] == "0" and r_gl["peekSent"] == [True, False], r_gl
+assert r_gl["rowSent"] == ["pause", "close"], r_gl
 assert r_gl["layerWithBoth"] is False, r_gl
-assert r_gl["uncheckSent"] == ['backdrop:set:{"glass":false}'], r_gl
-assert r_gl["alone"] == {"tint": False, "on": False, "resize": True, "scaled": True, "zoom": "1.5", "bodyBg": "rgb(39, 40, 40)"}, r_gl
-assert r_gl["off"] == {"scaled": False, "zoom": "1"}, r_gl
-assert r_gl["glassInAdvanced"] is True and r_gl["headLabel"] == "Glass" and r_gl["videoOnlyShown"] == [], r_gl
+assert r_gl["clearEdge"] == "rgba(255, 255, 255, 0.300)", r_gl
+sd = r_gl["side"]
+assert sd["classes"] == ["bd-on", "bd-pside", "bd-side"] and sd["layer"] is False and sd["addr"] == "https://duckduckgo.com/", sd
+assert abs(sd["hole"][0] - W * 0.6) <= 2 and sd["hole"][1] == 34 and sd["hole"][2] == W, sd
+assert sd["rect"] == {"act": "rect", "x": sd["hole"][0], "y": 34, "w": W - sd["hole"][0], "h": H - 34}, sd
+assert sd["htmlBg"] == "rgba(0, 0, 0, 0)" and sd["bodyBg"] == "rgba(0, 0, 0, 0)", sd
+assert abs(sd["cardBgRight"] - W * 0.6) <= 2 and sd["cardBgColor"].startswith("rgb(") and sd["handle"] == "block", sd
+assert r_gl["paneSent"] == ["go:loop of henle", "back"], r_gl  # the page beside the card takes its own clicks
+assert r_gl["addrAfter"] == "https://www.google.com/search?q=loop+of+henle", r_gl
+assert r_gl["sidePanelRight"] == 290, r_gl
+assert r_gl["offerPane"] is False and r_gl["offerBtn"] == "Play behind Anki", r_gl
+assert r_gl["offerSent"] == [{"act": "behind", "url": "https://www.netflix.com/watch/1"}], r_gl
+assert r_gl["alone"]["width"] <= 760 and {k: v for k, v in r_gl["alone"].items() if k != "width"} == {
+    "desk": "rgb(17, 17, 19)", "on": True, "solo": True, "behind": False, "resize": False, "scaled": True, "zoom": "1.5",
+    "plateAlpha": "1.00", "border": "solid"}, r_gl
+assert r_gl["nopic"] == {"solo": False, "desk": False, "resize": True, "zoom": "1.5"}, r_gl
+assert r_gl["off"] == {"scaled": False, "zoom": "1", "solo": False, "desk": False, "on": False, "pane": False, "row": False,
+                       "sent": 0}, r_gl
 assert r_gl["videoOnlyAfter"] == 3, r_gl
 
 print("web ok", flush=True)

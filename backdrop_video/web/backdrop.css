@@ -217,14 +217,15 @@
 }
 
 /* "Resize cards even with no video": only the card's size changes; the page keeps its normal look. */
-:root.bd-resize.bd-scaled:not(.bd-on) #qa {
+:root.bd-resize.bd-scaled #qa {
   zoom: var(--bd-card-scale, 1);
 }
-:root.bd-resize.bd-scaled:not(.bd-on) #popup-container {
+:root.bd-resize.bd-scaled #popup-container {
   zoom: calc(1 / var(--bd-card-scale, 1));
 }
 
-/* Glass mode: Anki's window is see-through; this tint (Background setting) sits over the other app, under the card. */
+/* Behind Anki: the browser window sits right behind this see-through page; this tint (Background setting)
+   sits over the show, under the card. Beside the card: the same element is the card side's own background. */
 #bd-glass {
   position: fixed;
   inset: 0;
@@ -232,13 +233,148 @@
   pointer-events: none;
   transition: opacity 0.2s;
 }
-/* Glass: the video's own settings (layout, Backdrop strength, its Study card twin, quality) do nothing, so they step aside. */
-:root.bd-glass #bd-panel .bd-mode-pills,
-:root.bd-glass #bd-panel .bd-side-only,
-:root.bd-glass #bd-panel .bd-backdrop-only,
-:root.bd-glass #bd-panel .bd-quality,
-:root.bd-glass #bd-panel .bd-adv-sep:has(+ .bd-quality) {
+/* Behind Anki: the video's own settings (Backdrop strength, quality, fill) do nothing, so they step aside. */
+:root.bd-behind #bd-panel .bd-backdrop-only,
+:root.bd-behind #bd-panel .bd-quality,
+:root.bd-behind #bd-panel .bd-adv-sep:has(+ .bd-quality),
+:root.bd-pside #bd-panel .bd-backdrop-only,
+:root.bd-pside #bd-panel .bd-quality,
+:root.bd-pside #bd-panel .bd-adv-sep:has(+ .bd-quality) {
   display: none !important;
+}
+
+/* Beside the card: the page is clear only over the browser; the card side keeps the card's own colour. */
+:root.bd-pside.bd-pside:not(#_),
+:root.bd-pside.bd-pside:not(#_) body:not(#_) {
+  background: transparent !important;
+  background-image: none !important;
+}
+:root.bd-pside #bd-glass {
+  background: rgb(var(--bd-plate-rgb, 44, 44, 44)) !important;
+  right: var(--bd-side-w, 38vw);
+}
+:root.bd-pside.bd-side-left #bd-glass {
+  right: 0;
+  left: var(--bd-side-w, 38vw);
+}
+#bd-pane {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: var(--bd-side-w, 38vw);
+  z-index: 9;
+  display: flex;
+  flex-direction: column;
+  pointer-events: none;
+  font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --bd-pbar-bg: #f3f4f6;
+  --bd-pbar-fg: #1f2937;
+  --bd-pbar-line: rgba(0, 0, 0, 0.12);
+}
+#bd-pane.bd-dark {
+  --bd-pbar-bg: #1f2023;
+  --bd-pbar-fg: #e5e7eb;
+  --bd-pbar-line: rgba(255, 255, 255, 0.14);
+}
+:root.bd-side-left #bd-pane {
+  right: auto;
+  left: 0;
+}
+/* The page beside the card is drawn over this page, so Backdrop's tab (and a narrow window's panel) sit on the
+   card side of it, where they can be seen and clicked. */
+:root.bd-pside:not(.bd-side-left) #bd-panel {
+  right: var(--bd-side-w, 38vw);
+}
+@media (min-width: 621px) {
+  :root.bd-pside.bd-panel-open:not(.bd-side-left) #bd-panel {
+    right: 0;
+  }
+}
+/* The open panel sits at the right edge: the page beside it moves over (keeping its width) and the card side
+   gives up the room, so the page is never squeezed to a sliver. */
+@media (min-width: 621px) {
+  :root.bd-panel-open:not(.bd-side-left) #bd-pane {
+    right: 290px;
+  }
+  :root.bd-on.bd-pside.bd-panel-open:not(.bd-side-left):not(.bd-break):not(.bd-peek) body {
+    width: calc(100vw - var(--bd-side-w, 38vw) - 290px) !important;
+    max-width: calc(100vw - var(--bd-side-w, 38vw) - 290px) !important;
+    margin-right: calc(var(--bd-side-w, 38vw) + 290px) !important;
+  }
+  :root.bd-pside.bd-panel-open:not(.bd-side-left) #bd-glass {
+    right: calc(var(--bd-side-w, 38vw) + 290px);
+  }
+}
+#bd-pane .bd-pbar {
+  flex: none;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  box-sizing: border-box;
+  pointer-events: auto;
+  background: var(--bd-pbar-bg);
+  color: var(--bd-pbar-fg);
+  border-bottom: 1px solid var(--bd-pbar-line);
+  border-left: 1px solid var(--bd-pbar-line);
+}
+#bd-pane .bd-pbtn {
+  flex: none;
+  width: 26px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+#bd-pane .bd-pbtn:hover {
+  background: var(--bd-pbar-line);
+}
+#bd-pane .bd-paddr {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  border: 1px solid var(--bd-pbar-line);
+  border-radius: 6px;
+  padding: 0 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  outline: none;
+}
+#bd-pane .bd-paddr:focus {
+  border-color: #3b82f6;
+}
+#bd-pane .bd-phole {
+  flex: 1;
+  pointer-events: auto;
+}
+#bd-panel .bd-player-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 2px;
+  font-size: 12px;
+}
+#bd-panel .bd-player-row .bd-player-title,
+#bd-panel .bd-player-row .bd-player-note {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#bd-panel .bd-player-row .bd-player-note {
+  white-space: normal;
+  color: var(--bd-dim);
+}
+#bd-panel .bd-slots[hidden] {
+  display: none;
 }
 :root.bd-peek #bd-glass {
   opacity: 0;
@@ -484,6 +620,11 @@
   box-shadow: none;
 }
 
+/* A hidden control stays hidden whatever its own display style says. */
+#bd-panel [hidden] {
+  display: none !important;
+}
+
 #bd-panel button {
   background: none;
   border: 0;
@@ -696,6 +837,9 @@
 
 #bd-panel .bd-empty-play[hidden] {
   display: none;
+}
+#bd-panel .bd-solo-check {
+  margin-top: 2px;
 }
 
 #bd-panel .bd-primary-btn {
@@ -2155,3 +2299,7 @@
   color: #111;
 }
 #bd-mini .bd-mini-bubble[hidden] { display: none; }
+#bd-mini-queue .bd-q-empty .bd-q-title {
+  width: 100%;
+  font-weight: 600;
+}
