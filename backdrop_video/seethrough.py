@@ -173,11 +173,11 @@ def ignore_mouse(on: bool) -> None:
         pass
 
 
-def allow_on_fullscreen_space(widget, attach: bool = False) -> None:
-    """Keep a Backdrop dialog on Anki's active macOS Full-Screen Space instead of swiping to another desktop.
+def allow_on_fullscreen_space(widget) -> None:
+    """Keep a Backdrop QDialog on Anki's active macOS Space (including native Full-Screen) without swiping desktops.
 
-    Call once BEFORE widget.show() (sets CanJoinAllSpaces | FullScreenAuxiliary before AppKit orders the window
-    front) and optionally with attach=True right AFTER widget.show() so macOS binds it to the full-screen parent.
+    Call BEFORE widget.show() so AppKit configures the underlying QNSPanel as a floating auxiliary panel
+    (CanJoinAllSpaces | FullScreenAuxiliary + NSFloatingWindowLevel) before ordering it front.
     """
     if not _is_cocoa() or widget is None:
         return
@@ -188,19 +188,14 @@ def allow_on_fullscreen_space(widget, attach: bool = False) -> None:
             return
         cur = _send(nswin, "collectionBehavior", res=ctypes.c_ulong)
         # Clear MoveToActiveSpace (1<<1) and FullScreenPrimary (1<<7);
-        # set CanJoinAllSpaces (1<<0) | FullScreenAuxiliary (1<<8) so macOS never swipes Spaces to show it.
+        # set CanJoinAllSpaces (1<<0) | FullScreenAuxiliary (1<<8).
         want = (cur & ~((1 << 1) | (1 << 7))) | (1 << 0) | (1 << 8)
         if want != cur:
             _send(nswin, "setCollectionBehavior:", want, res=None, types=(ctypes.c_ulong,))
-        if attach and mw is not None:
-            mw_win = _nswindow()
-            if mw_win and mw_win != nswin:
-                parent = _send(nswin, "parentWindow")
-                if full_screen():
-                    if parent != mw_win:
-                        _send(mw_win, "addChildWindow:ordered:", nswin, 1, res=None, types=(ctypes.c_void_p, ctypes.c_long))
-                elif parent == mw_win:
-                    _send(mw_win, "removeChildWindow:", nswin, res=None, types=(ctypes.c_void_p,))
+        sel_fp = _objc_lib().sel_registerName(b"setFloatingPanel:")
+        if _send(nswin, "respondsToSelector:", sel_fp, res=ctypes.c_bool, types=(ctypes.c_void_p,)):
+            _send(nswin, "setFloatingPanel:", True, res=None, types=(ctypes.c_bool,))
+            _send(nswin, "setHidesOnDeactivate:", True, res=None, types=(ctypes.c_bool,))
     except Exception:
         pass
 
