@@ -3152,15 +3152,16 @@ def open_spotify_queue_setup() -> None:
     global _spotify_queue_dialog
     if _spotify_queue_dialog is not None:
         try:
-            seethrough.allow_on_fullscreen_space(_spotify_queue_dialog)
+            seethrough.allow_on_fullscreen_space(_spotify_queue_dialog, attach=True)
             _spotify_queue_dialog.raise_()
             _spotify_queue_dialog.activateWindow()
             return
         except Exception:
             _spotify_queue_dialog = None
     _spotify_queue_dialog = SpotifyQueueSetupDialog(mw)
-    _spotify_queue_dialog.show()
     seethrough.allow_on_fullscreen_space(_spotify_queue_dialog)
+    _spotify_queue_dialog.show()
+    seethrough.allow_on_fullscreen_space(_spotify_queue_dialog, attach=True)
     _spotify_queue_dialog.raise_()
     _spotify_queue_dialog.activateWindow()
 
@@ -4597,8 +4598,9 @@ def open_dialog() -> None:
     if _dialog is None:
         _dialog = BackdropDialog()
         _dialog.finished.connect(lambda _: globals().update(_dialog=None))
-    _dialog.show()
     seethrough.allow_on_fullscreen_space(_dialog)
+    _dialog.show()
+    seethrough.allow_on_fullscreen_space(_dialog, attach=True)
     _dialog.raise_()
     _dialog.activateWindow()
 
@@ -4623,8 +4625,9 @@ def open_browse(url: str = None) -> None:
                 _browse._open_tab(target, switch=True)
         if hasattr(_browse, "_sync_buttons"):
             _browse._sync_buttons()
-        _browse.show()
         seethrough.allow_on_fullscreen_space(_browse)
+        _browse.show()
+        seethrough.allow_on_fullscreen_space(_browse, attach=True)
         _browse.raise_()
         _browse.activateWindow()
         return
@@ -5184,8 +5187,9 @@ def open_browse(url: str = None) -> None:
     open_tab(target or _browse_start_url(), switch=True)
     sync_buttons()
     _browse = dlg
-    dlg.show()
     seethrough.allow_on_fullscreen_space(dlg)
+    dlg.show()
+    seethrough.allow_on_fullscreen_space(dlg, attach=True)
     dlg.raise_()
     dlg.activateWindow()
 
