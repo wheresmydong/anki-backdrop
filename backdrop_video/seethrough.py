@@ -174,14 +174,14 @@ def ignore_mouse(on: bool) -> None:
 
 
 def allow_on_fullscreen_space(widget) -> None:
-    """Keep a Backdrop QDialog on Anki's active macOS Space (including native Full-Screen) without swiping desktops.
-
-    Call BEFORE widget.show() so AppKit configures the underlying QNSPanel as a floating auxiliary panel
-    (CanJoinAllSpaces | FullScreenAuxiliary + NSFloatingWindowLevel) before ordering it front.
+    """Configure a Backdrop QDialog's underlying macOS QNSPanel as a non-activating floating auxiliary panel
+    so showing/focusing it over a native Full-Screen Space never yanks macOS to Desktop 1.
     """
     if not _is_cocoa() or widget is None:
         return
     try:
+        from aqt.qt import Qt
+        widget.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         view = int(widget.winId())
         nswin = _send(view, "window") if view else None
         if not nswin:
@@ -194,10 +194,34 @@ def allow_on_fullscreen_space(widget) -> None:
             _send(nswin, "setCollectionBehavior:", want, res=None, types=(ctypes.c_ulong,))
         sel_fp = _objc_lib().sel_registerName(b"setFloatingPanel:")
         if _send(nswin, "respondsToSelector:", sel_fp, res=ctypes.c_bool, types=(ctypes.c_void_p,)):
+            sm = _send(nswin, "styleMask", res=ctypes.c_ulong)
+            if not (sm & (1 << 7)):  # NSWindowStyleMaskNonactivatingPanel
+                _send(nswin, "setStyleMask:", sm | (1 << 7), res=None, types=(ctypes.c_ulong,))
             _send(nswin, "setFloatingPanel:", True, res=None, types=(ctypes.c_bool,))
             _send(nswin, "setHidesOnDeactivate:", True, res=None, types=(ctypes.c_bool,))
     except Exception:
         pass
+
+
+def present_dialog(widget) -> None:
+    """Show and focus a Backdrop dialog without triggering a macOS Space switch."""
+    if widget is None:
+        return
+    if _is_cocoa():
+        allow_on_fullscreen_space(widget)
+        widget.show()
+        try:
+            view = int(widget.winId())
+            nswin = _send(view, "window") if view else None
+            if nswin:
+                _send(nswin, "orderFront:", None, res=None, types=(ctypes.c_void_p,))
+                _send(nswin, "makeKeyWindow", res=None)
+                return
+        except Exception:
+            pass
+    widget.show()
+    widget.raise_()
+    widget.activateWindow()
 
 
 def bring_anki_forward() -> None:

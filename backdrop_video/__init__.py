@@ -3152,17 +3152,12 @@ def open_spotify_queue_setup() -> None:
     global _spotify_queue_dialog
     if _spotify_queue_dialog is not None:
         try:
-            seethrough.allow_on_fullscreen_space(_spotify_queue_dialog)
-            _spotify_queue_dialog.raise_()
-            _spotify_queue_dialog.activateWindow()
+            seethrough.present_dialog(_spotify_queue_dialog)
             return
         except Exception:
             _spotify_queue_dialog = None
     _spotify_queue_dialog = SpotifyQueueSetupDialog(mw)
-    seethrough.allow_on_fullscreen_space(_spotify_queue_dialog)
-    _spotify_queue_dialog.show()
-    _spotify_queue_dialog.raise_()
-    _spotify_queue_dialog.activateWindow()
+    seethrough.present_dialog(_spotify_queue_dialog)
 
 
 def _record_history(url: str, title: str = "") -> None:
@@ -4597,10 +4592,7 @@ def open_dialog() -> None:
     if _dialog is None:
         _dialog = BackdropDialog()
         _dialog.finished.connect(lambda _: globals().update(_dialog=None))
-    seethrough.allow_on_fullscreen_space(_dialog)
-    _dialog.show()
-    _dialog.raise_()
-    _dialog.activateWindow()
+    seethrough.present_dialog(_dialog)
 
 
 def open_browse(url: str = None) -> None:
@@ -4623,10 +4615,7 @@ def open_browse(url: str = None) -> None:
                 _browse._open_tab(target, switch=True)
         if hasattr(_browse, "_sync_buttons"):
             _browse._sync_buttons()
-        seethrough.allow_on_fullscreen_space(_browse)
-        _browse.show()
-        _browse.raise_()
-        _browse.activateWindow()
+        seethrough.present_dialog(_browse)
         return
     try:
         from aqt.qt import QInputDialog, QMenu, QTabWidget, QToolButton, QUrl
@@ -5184,10 +5173,7 @@ def open_browse(url: str = None) -> None:
     open_tab(target or _browse_start_url(), switch=True)
     sync_buttons()
     _browse = dlg
-    seethrough.allow_on_fullscreen_space(dlg)
-    dlg.show()
-    dlg.raise_()
-    dlg.activateWindow()
+    seethrough.present_dialog(dlg)
 
 
 BRIDGE_JS = r"""
