@@ -4955,7 +4955,9 @@ def open_browse(url: str = None) -> None:
     play_b.setDefault(False)
     play_b.setStyleSheet("QPushButton { background: #3b82f6; color: #ffffff; font-weight: 600; padding: 5px 12px; border-radius: 6px; }")
 
-    behind_b = QPushButton("Play behind Anki")
+    # Made inside dlg: shown without a parent it is a window of its own for a moment, and in full screen macOS
+    # gives that its own desktop and slides over to it and back.
+    behind_b = QPushButton("Play behind Anki", dlg)
     behind_b.setAutoDefault(False)
     behind_b.setToolTip("Play this page in your browser, right behind Anki's see-through card screen.\n"
                         "For sites that won't play inside Anki (Netflix, Disney+, some music videos).")

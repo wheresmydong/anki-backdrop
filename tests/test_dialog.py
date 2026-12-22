@@ -26,7 +26,33 @@ app.clipboard().setText("https://youtu.be/M7lc1UVf-VE")
 import backdrop_video as b
 b.mw = mw
 b.tooltip = lambda *a, **k: None
-b.open_dialog()
+from PyQt6.QtCore import QEvent, QObject
+from PyQt6.QtWidgets import QDialog
+
+
+class LooseWindows(QObject):
+    """Notes any widget shown as a window of its own while a dialog is being built. In full screen macOS gives even a
+    split-second one its own desktop and slides over to it (the 2026-12-22 Browse kick)."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen = []
+
+    def eventFilter(self, obj, event):  # noqa: N802 - Qt's name
+        if event.type() == QEvent.Type.Show and obj.isWidgetType() and obj.isWindow() and not isinstance(obj, QDialog):
+            self.seen.append(f"{type(obj).__name__} {obj.property('text')!r}")
+        return False
+
+
+def no_loose_windows(open_it):
+    loose = LooseWindows()
+    app.installEventFilter(loose)
+    open_it()
+    app.removeEventFilter(loose)
+    assert not loose.seen, f"shown as separate windows: {loose.seen}"
+
+
+no_loose_windows(b.open_dialog)
 d = b._dialog
 # Compact 3-tab Settings dialog: no duplicate sidebar sliders, no Saved Folders / Pre-find Videos clutter.
 assert d.tabs.count() == 3
@@ -95,7 +121,10 @@ assert all(u.startswith("https://ankiweb.net/shared/info/") for _, u, _ in b.OTH
 b._open_link = _orig_open_link
 d.close(); app.processEvents()
 assert b._dialog is None
-b.open_browse()
+_orig_pa = b.player_available
+b.player_available = lambda: True  # "Play behind Anki" shows only with a Chrome-type browser installed
+no_loose_windows(b.open_browse)
+b.player_available = _orig_pa
 assert b._browse is not None
 br = b._browse
 assert br._tabs.count() == 1 and not br._play_btn.isHidden() and br._add_btn.isHidden() and br._replace_btn.isHidden()
