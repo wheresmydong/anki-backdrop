@@ -4605,6 +4605,114 @@ def open_dialog() -> None:
     _dialog.activateWindow()
 
 
+from aqt.qt import QWidget as _OverlayBase, pyqtSignal as _pyqtSignal
+
+
+class _FullscreenBrowseOverlay(_OverlayBase):
+    """In-window modal overlay for Browse/Search when Anki is in macOS Full-Screen.
+
+    Lives as a child widget inside mw (no separate NSWindow), so macOS can never swipe to another desktop.
+    Exposes the same accept()/reject()/finished API as QDialog.
+    """
+    finished = _pyqtSignal(int)
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        from aqt.qt import QEvent, QKeySequence, QShortcut, QWidget
+        self._closed = False
+        self._parent_win = parent
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setObjectName("bd_fs_scrim")
+        self.setStyleSheet("#bd_fs_scrim { background: rgba(0, 0, 0, 0.56); }")
+
+        try:
+            from aqt.theme import theme_manager
+            dark = bool(theme_manager.night_mode)
+        except Exception:
+            dark = True
+
+        self._card = QWidget(self)
+        self._card.setObjectName("bd_fs_card")
+        if dark:
+            self._card.setStyleSheet(
+                "#bd_fs_card { background: #26272b; border: 1px solid rgba(255,255,255,0.16); border-radius: 12px; }"
+            )
+        else:
+            self._card.setStyleSheet(
+                "#bd_fs_card { background: #f5f5f7; border: 1px solid rgba(0,0,0,0.16); border-radius: 12px; }"
+            )
+
+        self._body_lay = QVBoxLayout(self._card)
+        self._body_lay.setContentsMargins(12, 10, 12, 12)
+        self._body_lay.setSpacing(8)
+
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(2, 0, 2, 2)
+        title_lbl = QLabel("Backdrop Video — Find a Video or Stream")
+        title_lbl.setStyleSheet("font-weight: 600; font-size: 13px; background: transparent; border: 0;")
+        close_btn = QPushButton("×")
+        close_btn.setAutoDefault(False)
+        close_btn.setFixedSize(26, 26)
+        close_btn.setToolTip("Close (Esc)")
+        close_btn.setStyleSheet("font-size: 16px; font-weight: 600; border-radius: 6px;")
+        close_btn.clicked.connect(self.reject)
+        hdr.addWidget(title_lbl)
+        hdr.addStretch()
+        hdr.addWidget(close_btn)
+        self._body_lay.addLayout(hdr)
+
+        self._esc = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self._esc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._esc.activated.connect(self.reject)
+
+        if parent is not None:
+            parent.installEventFilter(self)
+        self._sync_geometry()
+
+    def _sync_geometry(self) -> None:
+        p = self._parent_win
+        if p is None:
+            return
+        r = p.rect()
+        self.setGeometry(r)
+        w = max(560, min(1160, r.width() - 80))
+        h = max(420, min(780, r.height() - 72))
+        w = min(w, max(320, r.width() - 24))
+        h = min(h, max(260, r.height() - 24))
+        self._card.setGeometry((r.width() - w) // 2, (r.height() - h) // 2, w, h)
+
+    def eventFilter(self, obj, ev) -> bool:
+        from aqt.qt import QEvent
+        if obj is self._parent_win and ev.type() in (QEvent.Type.Resize, QEvent.Type.WindowStateChange):
+            self._sync_geometry()
+        return super().eventFilter(obj, ev)
+
+    def mousePressEvent(self, ev) -> None:
+        if not self._card.geometry().contains(ev.pos()):
+            self.reject()
+            return
+        super().mousePressEvent(ev)
+
+    def _finish(self, code: int) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._parent_win is not None:
+                self._parent_win.removeEventFilter(self)
+        except Exception:
+            pass
+        self.hide()
+        self.finished.emit(code)
+        self.deleteLater()
+
+    def accept(self) -> None:
+        self._finish(1)
+
+    def reject(self) -> None:
+        self._finish(0)
+
+
 def open_browse(url: str = None) -> None:
     """Built-in tabbed browser pop-up with smart search, 1-click Favorite, and safe + Add / Replace buttons."""
     global _browse, _last_browse_url
@@ -4625,11 +4733,16 @@ def open_browse(url: str = None) -> None:
                 _browse._open_tab(target, switch=True)
         if hasattr(_browse, "_sync_buttons"):
             _browse._sync_buttons()
-        seethrough.allow_on_fullscreen_space(_browse)
-        _browse.show()
-        seethrough.allow_on_fullscreen_space(_browse, attach=True)
-        _browse.raise_()
-        _browse.activateWindow()
+        if isinstance(_browse, _FullscreenBrowseOverlay):
+            _browse._sync_geometry()
+            _browse.show()
+            _browse.raise_()
+        else:
+            seethrough.allow_on_fullscreen_space(_browse)
+            _browse.show()
+            seethrough.allow_on_fullscreen_space(_browse, attach=True)
+            _browse.raise_()
+            _browse.activateWindow()
         return
     try:
         from aqt.qt import QInputDialog, QMenu, QTabWidget, QToolButton, QUrl
@@ -4639,9 +4752,13 @@ def open_browse(url: str = None) -> None:
         tooltip("Built-in browser isn't available in this Qt build.", period=4000)
         return
 
-    dlg = QDialog(mw)
-    dlg.setWindowTitle("Backdrop Video — Find a Video or Stream")
-    dlg.resize(980, 680)
+    use_overlay = bool(seethrough.IS_MAC and seethrough.full_screen())
+    if use_overlay:
+        dlg = _FullscreenBrowseOverlay(mw)
+    else:
+        dlg = QDialog(mw)
+        dlg.setWindowTitle("Backdrop Video — Find a Video or Stream")
+        dlg.resize(980, 680)
 
     from aqt.qt import QWidget as _QW
     safety_bar = _QW(dlg)
@@ -5002,7 +5119,7 @@ def open_browse(url: str = None) -> None:
         faved = bool(cur_u and is_favorite(cur_u, c))
         save_b.setText("★ Favorited" if faved else "☆ Favorite")
 
-    lay = QVBoxLayout(dlg)
+    lay = dlg._body_lay if use_overlay else QVBoxLayout(dlg)
     lay.addLayout(sites_bar)
     lay.addLayout(bar)
     lay.addWidget(safety_bar)
@@ -5187,11 +5304,17 @@ def open_browse(url: str = None) -> None:
     open_tab(target or _browse_start_url(), switch=True)
     sync_buttons()
     _browse = dlg
-    seethrough.allow_on_fullscreen_space(dlg)
-    dlg.show()
-    seethrough.allow_on_fullscreen_space(dlg, attach=True)
-    dlg.raise_()
-    dlg.activateWindow()
+    if use_overlay:
+        dlg._sync_geometry()
+        dlg.show()
+        dlg.raise_()
+        addr.setFocus()
+    else:
+        seethrough.allow_on_fullscreen_space(dlg)
+        dlg.show()
+        seethrough.allow_on_fullscreen_space(dlg, attach=True)
+        dlg.raise_()
+        dlg.activateWindow()
 
 
 BRIDGE_JS = r"""
