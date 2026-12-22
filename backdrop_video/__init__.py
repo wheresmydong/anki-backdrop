@@ -4615,7 +4615,10 @@ def open_browse(url: str = None) -> None:
                 _browse._open_tab(target, switch=True)
         if hasattr(_browse, "_sync_buttons"):
             _browse._sync_buttons()
-        seethrough.present_dialog(_browse)
+        seethrough.present_dialog(
+            _browse,
+            on_sheet=_browse._close_btn.setVisible if hasattr(_browse, "_close_btn") else None,
+        )
         return
     try:
         from aqt.qt import QInputDialog, QMenu, QTabWidget, QToolButton, QUrl
@@ -4627,7 +4630,10 @@ def open_browse(url: str = None) -> None:
 
     dlg = QDialog(mw)
     dlg.setWindowTitle("Backdrop Video — Find a Video or Stream")
-    dlg.resize(980, 680)
+    if seethrough.IS_MAC and seethrough.full_screen() and mw is not None:
+        dlg.resize(min(980, max(640, mw.width() - 60)), min(680, max(440, mw.height() - 80)))
+    else:
+        dlg.resize(980, 680)
 
     from aqt.qt import QWidget as _QW
     safety_bar = _QW(dlg)
@@ -4955,6 +4961,12 @@ def open_browse(url: str = None) -> None:
                         "For sites that won't play inside Anki (Netflix, Disney+, some music videos).")
     behind_b.setVisible(player_available())
 
+    close_b = QPushButton("Close")
+    close_b.setAutoDefault(False)
+    close_b.setToolTip("Close (Esc)")
+    close_b.clicked.connect(dlg.reject)
+    close_b.setVisible(False)
+
     bottom_bar = QHBoxLayout()
     bottom_bar.addWidget(status_lbl)
     bottom_bar.addStretch()
@@ -4963,6 +4975,7 @@ def open_browse(url: str = None) -> None:
     bottom_bar.addWidget(save_b)
     bottom_bar.addWidget(add_b)
     bottom_bar.addWidget(play_b)
+    bottom_bar.addWidget(close_b)
 
     def sync_buttons() -> None:
         c = conf()
@@ -5166,6 +5179,7 @@ def open_browse(url: str = None) -> None:
     dlg._replace_btn = replace_b
     dlg._pick_replace = pick_replace
     dlg._play_btn = play_b
+    dlg._close_btn = close_b
     dlg._toggle_favorite = toggle_current_favorite
     dlg._safety_bar = safety_bar
     dlg._allow_popup_btn = allow_popup_btn
@@ -5173,7 +5187,7 @@ def open_browse(url: str = None) -> None:
     open_tab(target or _browse_start_url(), switch=True)
     sync_buttons()
     _browse = dlg
-    seethrough.present_dialog(dlg)
+    seethrough.present_dialog(dlg, on_sheet=dlg._close_btn.setVisible)
 
 
 BRIDGE_JS = r"""

@@ -173,52 +173,26 @@ def ignore_mouse(on: bool) -> None:
         pass
 
 
-def allow_on_fullscreen_space(widget) -> None:
-    """Configure a Backdrop QDialog's underlying macOS QNSPanel as a non-activating floating auxiliary panel
-    so showing/focusing it over a native Full-Screen Space never yanks macOS to Desktop 1.
+def present_dialog(widget, *, on_sheet=None) -> None:
+    """Show a Backdrop dialog: native macOS Sheet when Anki is in Full-Screen (stays attached to the
+    active Full-Screen Space with zero desktop switching), or a normal dialog when windowed.
     """
-    if not _is_cocoa() or widget is None:
-        return
-    try:
-        from aqt.qt import Qt
-        widget.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        view = int(widget.winId())
-        nswin = _send(view, "window") if view else None
-        if not nswin:
-            return
-        cur = _send(nswin, "collectionBehavior", res=ctypes.c_ulong)
-        # Clear MoveToActiveSpace (1<<1) and FullScreenPrimary (1<<7);
-        # set CanJoinAllSpaces (1<<0) | FullScreenAuxiliary (1<<8).
-        want = (cur & ~((1 << 1) | (1 << 7))) | (1 << 0) | (1 << 8)
-        if want != cur:
-            _send(nswin, "setCollectionBehavior:", want, res=None, types=(ctypes.c_ulong,))
-        sel_fp = _objc_lib().sel_registerName(b"setFloatingPanel:")
-        if _send(nswin, "respondsToSelector:", sel_fp, res=ctypes.c_bool, types=(ctypes.c_void_p,)):
-            sm = _send(nswin, "styleMask", res=ctypes.c_ulong)
-            if not (sm & (1 << 7)):  # NSWindowStyleMaskNonactivatingPanel
-                _send(nswin, "setStyleMask:", sm | (1 << 7), res=None, types=(ctypes.c_ulong,))
-            _send(nswin, "setFloatingPanel:", True, res=None, types=(ctypes.c_bool,))
-            _send(nswin, "setHidesOnDeactivate:", True, res=None, types=(ctypes.c_bool,))
-    except Exception:
-        pass
-
-
-def present_dialog(widget) -> None:
-    """Show and focus a Backdrop dialog without triggering a macOS Space switch."""
     if widget is None:
         return
-    if _is_cocoa():
-        allow_on_fullscreen_space(widget)
-        widget.show()
+    from aqt.qt import Qt
+    use_sheet = bool(IS_MAC and full_screen())
+    if on_sheet is not None:
         try:
-            view = int(widget.winId())
-            nswin = _send(view, "window") if view else None
-            if nswin:
-                _send(nswin, "orderFront:", None, res=None, types=(ctypes.c_void_p,))
-                _send(nswin, "makeKeyWindow", res=None)
-                return
+            on_sheet(use_sheet)
         except Exception:
             pass
+    if use_sheet:
+        if widget.isVisible() and widget.windowModality() == Qt.WindowModality.WindowModal:
+            return
+        widget.setWindowModality(Qt.WindowModality.WindowModal)
+        widget.open()
+        return
+    widget.setWindowModality(Qt.WindowModality.NonModal)
     widget.show()
     widget.raise_()
     widget.activateWindow()
