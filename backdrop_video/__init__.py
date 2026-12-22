@@ -4712,6 +4712,10 @@ class _FullscreenBrowseOverlay(_OverlayBase):
     def reject(self) -> None:
         self._finish(0)
 
+    def close(self) -> bool:
+        self.reject()
+        return True
+
 
 def open_browse(url: str = None) -> None:
     """Built-in tabbed browser pop-up with smart search, 1-click Favorite, and safe + Add / Replace buttons."""
@@ -4752,7 +4756,7 @@ def open_browse(url: str = None) -> None:
         tooltip("Built-in browser isn't available in this Qt build.", period=4000)
         return
 
-    use_overlay = bool(seethrough.IS_MAC and seethrough.full_screen())
+    use_overlay = bool(seethrough.IS_MAC and mw is not None and (seethrough.full_screen() or (mw.width() >= 640 and mw.height() >= 440)))
     if use_overlay:
         dlg = _FullscreenBrowseOverlay(mw)
     else:
