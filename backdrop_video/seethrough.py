@@ -42,7 +42,19 @@ def _send(obj, sel: str, *args, res=ctypes.c_void_p, types=()):
     return fn(obj, lib.sel_registerName(sel.encode()), *args)
 
 
+def _is_cocoa() -> bool:
+    if not IS_MAC:
+        return False
+    try:
+        from aqt.qt import QGuiApplication
+        return QGuiApplication.platformName() == "cocoa"
+    except Exception:
+        return False
+
+
 def _nswindow():
+    if not _is_cocoa():
+        raise RuntimeError("not running on cocoa")
     view = int(mw.winId())
     win = _send(view, "window") if view else None
     if not win:
@@ -157,6 +169,24 @@ def ignore_mouse(on: bool) -> None:
         return
     try:
         _send(_nswindow(), "setIgnoresMouseEvents:", bool(on), res=None, types=(ctypes.c_bool,))
+    except Exception:
+        pass
+
+
+def allow_on_fullscreen_space(widget) -> None:
+    """Allow a Backdrop dialog to appear on Anki's active macOS Full-Screen Space instead of swiping desktops."""
+    if not _is_cocoa() or widget is None:
+        return
+    try:
+        view = int(widget.winId())
+        nswin = _send(view, "window") if view else None
+        if not nswin:
+            return
+        cur = _send(nswin, "collectionBehavior", res=ctypes.c_ulong)
+        # Clear CanJoinAllSpaces (1<<0) and FullScreenPrimary (1<<7); set MoveToActiveSpace (1<<1) | FullScreenAuxiliary (1<<8)
+        want = (cur & ~((1 << 0) | (1 << 7))) | (1 << 1) | (1 << 8)
+        if want != cur:
+            _send(nswin, "setCollectionBehavior:", want, res=None, types=(ctypes.c_ulong,))
     except Exception:
         pass
 

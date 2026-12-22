@@ -12,6 +12,8 @@
     "side_by_side": false,
     "side_position": "right",
     "side_width": 38,
+    "side_browser_home": "https://www.google.com/",
+    "side_browser_shortcut": "Ctrl+Shift+S",
     "peek_key": "P",
     "dialog_shortcut": "Ctrl+Shift+B",
     "volume": 50,
@@ -27,7 +29,8 @@
     "show_spotify_button": true,
     "show_mini_bar": true,
     "mini_position": "right",
+    "stay_signed_in": false,
     "title": "",
     "recent": [],
-    "folders": []
+    "favorites": []
 }

@@ -3,8 +3,8 @@
 window.backdrop = (() => {
   const root = document.documentElement;
   let cfg = null, layer = null, slots = [], time = 0, duration = 0, seeking = false, timer = null, fpsTimer = null, panel = null, breakPill = null, splitHandle = null, miniBar = null, miniQueuePop = null, miniQueueOpen = false, qDrag = null;
-  let openFolder = null, selectMode = false, savingItem = null, addingFolder = false, confirmDeleteFolder = null, activeTab = null;
-  let renaming = null;  // {folder, url} of the saved link being renamed in the panel
+  let selectMode = false, activeTab = null;
+  let renaming = null;  // url of the favorite link being renamed in the panel
   let replacing = null;  // {url, title}: max streams playing, picking which one this link replaces
   let layerRO = null;
   let advOpen = false;
@@ -57,16 +57,20 @@ window.backdrop = (() => {
     };
     setTimeout(flush, 50);
   };
-  // The browser player (Mac): "behind" = a show in a browser window right behind this see-through page;
-  // "side" = a browser beside the card. Anki moves that window; this page only says where it goes.
+  // Behind Anki (Mac): "behind" = a show in a browser window right behind this see-through page.
   const pmode = () => (cfg && cfg.player && cfg.player.mode) || null;
+  // Independent Side Browser: works alone or alongside Backdrop video / Behind Anki.
+  const paneOpen = () => !!(cfg && cfg.pane && cfg.pane.open);
+  // Backdrop's own video docked on the side (temporarily moves behind the card while Side Browser is open).
+  const videoDocked = () => !!(cfg && cfg.side_by_side && cfg.on && normalizeStreams(cfg).length && !paneOpen() && pmode() !== "behind");
   // The page is see-through: Backdrop's video plays, or a show plays behind Anki.
   const shown = () => !!(cfg && (cfg.on || pmode() === "behind"));
-  // "Card window when nothing plays": the narrow study card on a plain desk, with no video and no browser (review screen).
-  const solo = () => !!(cfg && cfg.resize_cards && cfg.plate && !pmode() && !(cfg.on && normalizeStreams(cfg).length));
+  // "Card window when nothing plays": narrow study card on a plain desk, with no video and no Side Browser.
+  const solo = () => !!(cfg && cfg.resize_cards && cfg.plate && !shown() && !paneOpen());
   let glassEl = null;
-  let pane = null;  // the browser pane's bar and the clear area the browser shows through
-  let lastRect = "";
+  let pane = null;  // the independent Side Browser bar and clear area
+  let lastBehindRect = "";
+  let lastPaneRect = "";
   let lastPeekSent = false;
   const sendPlayer = (msg) => send("backdrop:player:" + JSON.stringify(msg));
   const set = (changes) => send("backdrop:set:" + JSON.stringify(changes));
@@ -83,9 +87,9 @@ window.backdrop = (() => {
 
   function start(next) {
     const wasOn = !!(cfg && cfg.on);
-    const prevFolders = cfg && Array.isArray(cfg.folders) ? cfg.folders : [];
+    const prevFavs = cfg && Array.isArray(cfg.favorites) ? cfg.favorites : [];
     cfg = next;
-    if (!Array.isArray(cfg.folders)) cfg.folders = prevFolders;
+    if (!Array.isArray(cfg.favorites)) cfg.favorites = prevFavs;
     root.classList.toggle("bd-plate", !!cfg.plate);
     root.classList.toggle("bd-lite", !!cfg.lite);
     root.classList.toggle("bd-nopic", cfg.picture === false);
@@ -94,31 +98,30 @@ window.backdrop = (() => {
     const sideW = Math.max(18, Math.min(65, Math.round(typeof cfg.side_width === "number" ? cfg.side_width : 38)));
     root.style.setProperty("--bd-side-w", sideW + "vw");
     buildPanel();
+
+    // 1. Independent Side Browser (never blocks or stops Backdrop video / Behind Anki)
+    const isBrowserOpen = paneOpen();
+    root.classList.toggle("bd-browser-open", isBrowserOpen);
+    root.classList.toggle("bd-browser-left", !!(isBrowserOpen && cfg.side_position === "left"));
+    if (isBrowserOpen) showPane();
+    else hidePane();
+
+    // 2. Backdrop / Behind Anki / Solo desk
     const list = normalizeStreams(cfg);
-    root.classList.remove("bd-solo", "bd-pside");
+    const docked = !!(cfg.side_by_side && cfg.on && list.length && !isBrowserOpen && pmode() !== "behind");
+    root.classList.remove("bd-solo");
     if (pmode() === "behind") {
-      if (layer || slots.length) stop();  // the browser plays instead of Backdrop's own video
-      hidePane();
+      if (layer || slots.length) stop();  // Behind Anki plays instead of Backdrop's own video
       root.classList.add("bd-on", "bd-behind");
       root.classList.remove("bd-side", "bd-side-left");
       showGlass();
       readPlate();
       watchCards();
-    } else if (pmode() === "side") {
-      if (layer || slots.length) stop();
-      hideGlass();
-      root.classList.add("bd-on", "bd-pside", "bd-side");
-      root.classList.toggle("bd-side-left", cfg.side_position === "left");
-      showGlass();  // here: the card side's own background (the browser side stays clear)
-      showPane();
-      readPlate();
-      watchCards();
     } else if (cfg.on && list.length) {
       hideGlass();
-      hidePane();
       root.classList.add("bd-on");
-      root.classList.toggle("bd-side", !!cfg.side_by_side);
-      root.classList.toggle("bd-side-left", !!(cfg.side_by_side && cfg.side_position === "left"));
+      root.classList.toggle("bd-side", docked);
+      root.classList.toggle("bd-side-left", !!(docked && cfg.side_position === "left"));
       root.style.setProperty("--bd-canvas", night() ? "#2c2c2c" : "#f5f5f5");
       syncSlots(list, !wasOn || !!cfg.rebuild);
       style(cfg.strength);
@@ -129,14 +132,12 @@ window.backdrop = (() => {
     } else if (solo()) {
       stop();
       hideGlass();
-      hidePane();
       root.classList.add("bd-on", "bd-solo");
       showDesk();
       readPlate();
       watchCards();
     } else {
       hideGlass();
-      hidePane();
       stop();
     }
     updateBreak(cfg.break_info);
@@ -145,7 +146,7 @@ window.backdrop = (() => {
     layoutSlots();
     updateCardScale();
     reportRect(true);
-    if (pmode() === "side") {
+    if (isBrowserOpen) {
       // Themes add their top bar a moment after the page draws (Onigiri): check the pane's place again then.
       setTimeout(() => reportRect(), 400);
       setTimeout(() => reportRect(), 1500);
@@ -720,19 +721,25 @@ window.backdrop = (() => {
     root.classList.remove("bd-behind");
   }
 
-  // Beside the card: a bar (back, forward, search or link, close) over the clear area the browser shows through.
+  // Independent Side Browser: compact top bar (back, forward, home, search/URL, open external, close & unload)
+  // over the area where Anki's QtWebEngineView sits.
   function showPane() {
     if (!pane) {
       pane = document.createElement("div");
       pane.id = "bd-pane";
       pane.innerHTML = `
         <div class="bd-pbar">
-          <button type="button" class="bd-pbtn" data-pact="back" title="Back" aria-label="Back">‹</button>
-          <button type="button" class="bd-pbtn" data-pact="forward" title="Forward" aria-label="Forward">›</button>
-          <input type="text" class="bd-paddr" spellcheck="false" placeholder="Search or type a link" aria-label="Search or link">
-          <button type="button" class="bd-pbtn" data-pact="close" title="Close the page" aria-label="Close the page">×</button>
+          <button type="button" class="bd-pbtn" data-pact="pane_back" title="Back" aria-label="Back">‹</button>
+          <button type="button" class="bd-pbtn" data-pact="pane_forward" title="Forward" aria-label="Forward">›</button>
+          <button type="button" class="bd-pbtn bd-pbtn-sm" data-pact="pane_home" title="Home page" aria-label="Home page">⌂</button>
+          <input type="text" class="bd-paddr" spellcheck="false" placeholder="Search or enter a link" aria-label="Search or link">
+          <button type="button" class="bd-pbtn bd-pbtn-sm" data-pact="pane_external" title="Open in your normal browser" aria-label="Open in your normal browser">↗</button>
+          <button type="button" class="bd-pbtn" data-pact="pane_close" title="Close &amp; unload (clears page; click edge tab to just hide)" aria-label="Close and unload Side Browser">×</button>
         </div>
         <div class="bd-phole"></div>`;
+      pane.addEventListener("mousedown", (e) => {
+        if (!e.target.closest("input")) e.preventDefault();  // bar buttons never steal Space/1–4 from the card
+      });
       pane.addEventListener("click", (e) => {
         const b = e.target.closest("[data-pact]");
         if (b) sendPlayer({ act: b.dataset.pact });
@@ -741,7 +748,7 @@ window.backdrop = (() => {
       addr.addEventListener("keydown", (e) => {
         e.stopPropagation();  // typing here never reaches Anki's shortcuts
         if (e.key === "Enter" && addr.value.trim()) {
-          sendPlayer({ act: "go", text: addr.value.trim() });
+          sendPlayer({ act: "pane_go", text: addr.value.trim() });
           addr.blur();
         } else if (e.key === "Escape") {
           addr.blur();
@@ -752,12 +759,13 @@ window.backdrop = (() => {
       root.appendChild(pane);
     }
     pane.classList.toggle("bd-dark", night());
-    playerInfo(cfg.player || {});
+    paneInfo((cfg && cfg.pane) || {});
   }
 
   function hidePane() {
     if (pane) pane.remove();
     pane = null;
+    lastPaneRect = "";
   }
 
   // A theme's bar fixed at the top of the page (Onigiri's) would cover the pane's own bar: start below it.
@@ -767,45 +775,80 @@ window.backdrop = (() => {
     const r = pane.getBoundingClientRect();
     const tall = window.innerHeight * 0.3;
     let top = 0;
-    // The pane's side of the page is otherwise empty, so anything near its top is a theme's bar (buttons included).
     for (let x = r.left + 4; x < r.right; x += 24) {
       for (const y of [4, 16, 28]) {
         let el = document.elementFromPoint(x, y);
-        // Look inside sealed layers (Onigiri draws the card screen's top bar in one that covers the page).
         while (el && el.shadowRoot) {
           const inner = el.shadowRoot.elementFromPoint(x, y);
           if (!inner || inner === el) break;
           el = inner;
         }
         if (!el || el === root || el === document.body || el.id === "bd-glass" || el.id === "bd-split-handle"
+            || el.id === "bd-layer" || (layer && layer.contains(el))
             || pane.contains(el) || (panel && panel.contains(el))) continue;
         const b = el.getBoundingClientRect();
         if (b.height < tall && b.bottom > top) top = b.bottom;
       }
     }
     pane.style.visibility = "";
-    const floating = +((cfg && cfg.player && cfg.player.top_inset) || 0);  // a toolbar layer over the page (Onigiri)
+    const floating = +((cfg && cfg.pane && cfg.pane.top_inset) || 0);  // a toolbar layer over the page (Onigiri)
     top = Math.max(top ? top + 4 : 0, floating > 0 ? floating + 4 : 0);
     pane.style.top = Math.ceil(top) + "px";
   }
 
-  // Where the browser window goes, in page pixels; Anki turns it into a place on screen.
+  // Report screen rects independently for Side Browser (pane_rect) and Behind Anki (rect).
   function reportRect(force = false) {
-    if (!pmode()) { lastRect = ""; return; }
-    let r;
-    if (pmode() === "behind") {
-      r = { x: 0, y: 0, w: window.innerWidth, h: window.innerHeight };
-    } else {
+    const isBrowser = paneOpen() && !root.classList.contains("bd-break");
+    if (isBrowser && pane) {
       fitPaneTop();
-      const hole = pane && pane.querySelector(".bd-phole");
-      if (!hole) return;
-      const b = hole.getBoundingClientRect();
-      r = { x: Math.round(b.left), y: Math.round(b.top), w: Math.round(b.width), h: Math.round(b.height) };
+      const hole = pane.querySelector(".bd-phole");
+      if (hole) {
+        const b = hole.getBoundingClientRect();
+        const pr = { x: Math.round(b.left), y: Math.round(b.top), w: Math.round(b.width), h: Math.round(b.height) };
+        const pkey = JSON.stringify(pr);
+        if (force || pkey !== lastPaneRect) {
+          lastPaneRect = pkey;
+          sendPlayer(Object.assign({ act: "pane_rect" }, pr));
+        }
+      }
+    } else {
+      lastPaneRect = "";
     }
-    const key = JSON.stringify(r);
-    if (!force && key === lastRect) return;
-    lastRect = key;
-    sendPlayer(Object.assign({ act: "rect" }, r));
+
+    if (pmode() === "behind") {
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 800;
+      let bx = 0, bw = vw;
+      if (isBrowser) {
+        const sideW = Math.max(18, Math.min(65, Math.round(typeof cfg?.side_width === "number" ? cfg.side_width : 38)));
+        const sidePx = Math.round(vw * sideW / 100);
+        const panelPad = (!root.classList.contains("bd-browser-left") && cfg && cfg.panel && vw >= 820) ? 290 : 0;
+        if (root.classList.contains("bd-browser-left")) {
+          bx = sidePx;
+          bw = Math.max(100, vw - sidePx);
+        } else {
+          bx = 0;
+          bw = Math.max(100, vw - sidePx - panelPad);
+        }
+      }
+      const br = { x: bx, y: 0, w: bw, h: vh };
+      const bkey = JSON.stringify(br);
+      if (force || bkey !== lastBehindRect) {
+        lastBehindRect = bkey;
+        sendPlayer(Object.assign({ act: "rect" }, br));
+      }
+    } else {
+      lastBehindRect = "";
+    }
+  }
+
+  function paneInfo(info) {
+    if (cfg && cfg.pane && info) {
+      if (typeof info.title === "string") cfg.pane.title = info.title;
+      if (typeof info.url === "string") cfg.pane.url = info.url;
+    }
+    const addr = pane && pane.querySelector(".bd-paddr");
+    if (addr && document.activeElement !== addr) addr.value = (cfg && cfg.pane && cfg.pane.url) || "";
   }
 
   function playerInfo(info) {
@@ -813,10 +856,8 @@ window.backdrop = (() => {
       if (typeof info.title === "string") cfg.player.title = info.title;
       if (typeof info.url === "string") cfg.player.url = info.url;
     }
-    const addr = pane && pane.querySelector(".bd-paddr");
-    if (addr && document.activeElement !== addr) addr.value = (cfg && cfg.player && cfg.player.url) || "";
     const t = panel && panel.querySelector(".bd-player-title");
-    if (t && cfg && cfg.player) t.textContent = cfg.player.title || cfg.player.url || cfg.player.browser || "Page";
+    if (t && cfg && cfg.player) t.textContent = cfg.player.title || cfg.player.url || cfg.player.browser || "Browser";
   }
 
   function stop() {
@@ -844,7 +885,7 @@ window.backdrop = (() => {
       send("backdrop:peek_locked:0");
     }
     root.classList.remove("bd-on", "bd-peek", "bd-stock-over", "bd-noglass", "bd-true-trans", "bd-break", "bd-side", "bd-side-left", "bd-resizing", "bd-scaled", "bd-fill");
-    if (pmode()) root.classList.add("bd-on");  // the browser player keeps the clear page
+    if (pmode() === "behind") root.classList.add("bd-on");  // Behind Anki keeps the clear page
     root.style.removeProperty("--bd-card-scale");
   }
 
@@ -853,15 +894,13 @@ window.backdrop = (() => {
     if (!shown() && !solo()) return;
     const isStockOver = !cfg.plate && !document.querySelector(".overview-center-container, .stats-container, #overview, #overview-wrapper");
     root.classList.toggle("bd-stock-over", isStockOver);
-    const pside = root.classList.contains("bd-pside");
-    root.classList.remove("bd-on", "bd-pside");
+    root.classList.remove("bd-on");
     const box = !cfg.plate && document.querySelector(".stats-container, .white-box, .congrats-card");
     const rgb = (box && rgbOf(getComputedStyle(box).backgroundColor))
       || rgbOf(getComputedStyle(document.body).backgroundColor)
       || rgbOf(getComputedStyle(root).backgroundColor)
       || (night() ? "44, 44, 44" : "255, 255, 255");
     root.classList.add("bd-on");
-    if (pside) root.classList.add("bd-pside");
     root.style.setProperty("--bd-plate-rgb", rgb);
     style(cfg.strength);
   }
@@ -948,9 +987,10 @@ window.backdrop = (() => {
       const vw = window.innerWidth || 1280;
       const vh = window.innerHeight || 800;
       let raw = 1;
-      if (root.classList.contains("bd-side")) {
+      if (root.classList.contains("bd-side") || root.classList.contains("bd-browser-open")) {
         const sideW = Math.max(18, Math.min(65, Math.round(typeof cfg.side_width === "number" ? cfg.side_width : 38)));
-        const panelPad = (root.classList.contains("bd-side-left") && cfg.panel && vw > 620) ? 290 : 0;
+        const leftPane = root.classList.contains("bd-side-left") || root.classList.contains("bd-browser-left");
+        const panelPad = (cfg.panel && ((leftPane && vw > 620) || (!leftPane && root.classList.contains("bd-browser-open") && vw >= 820))) ? 290 : 0;
         const availW = Math.max(320, vw * (1 - sideW / 100) - panelPad);
         raw = Math.min(availW / 860, vh / 740);
       } else {
@@ -1501,6 +1541,7 @@ window.backdrop = (() => {
     shuffle: '<path d="M16 3h5v5 M4 20L21 3 M21 16v5h-5 M15 15l6 6 M4 4l5 5"/>',
     repeat: '<path d="M17 2l4 4-4 4 M3 11V10a4 4 0 0 1 4-4h14 M7 22l-4-4 4-4 M21 13v1a4 4 0 0 1-4 4H3"/>',
     spotify: '<circle cx="12" cy="12" r="9"/><path d="M7.8 9.8c2.9-.8 6.1-.6 8.6.7 M8.4 13c2.3-.6 4.9-.4 7 .6 M9.1 16c1.7-.4 3.6-.3 5.2.4"/>',
+    globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18 M12 3a14 14 0 0 1 0 18 M12 3a14 14 0 0 0 0 18"/>',
   };
   const svg = (name) => `<svg viewBox="0 0 24 24" aria-hidden="true">${ICON[name]}</svg>`;
 
@@ -1541,15 +1582,18 @@ window.backdrop = (() => {
       splitHandle.id = "bd-split-handle";
       splitHandle.title = "Drag to resize split pane";
       splitHandle.addEventListener("pointerdown", (e) => {
-        if (e.button !== 0 || !root.classList.contains("bd-side")) return;
+        if (e.button !== 0 || (!root.classList.contains("bd-side") && !root.classList.contains("bd-browser-open"))) return;
         e.preventDefault();
         try { splitHandle.setPointerCapture(e.pointerId); } catch (_) {}
         root.classList.add("bd-resizing");
+        if (paneOpen()) sendPlayer({ act: "pane_resizing", on: true });
         let curW = Math.max(18, Math.min(65, Math.round(typeof cfg?.side_width === "number" ? cfg.side_width : 38)));
         const move = (ev) => {
           const vw = Math.max(320, window.innerWidth || 1280);
-          const onLeft = root.classList.contains("bd-side-left");
-          curW = Math.max(18, Math.min(65, Math.round(((onLeft ? ev.clientX : vw - ev.clientX) / vw) * 100)));
+          const onLeft = root.classList.contains("bd-side-left") || root.classList.contains("bd-browser-left");
+          const rightShift = (!onLeft && root.classList.contains("bd-browser-open") && cfg && cfg.panel && vw >= 820) ? 290 : 0;
+          const dist = onLeft ? ev.clientX : (vw - rightShift - ev.clientX);
+          curW = Math.max(18, Math.min(65, Math.round((dist / vw) * 100)));
           if (cfg) cfg.side_width = curW;
           root.style.setProperty("--bd-side-w", curW + "vw");
           layoutSlots();
@@ -1561,6 +1605,7 @@ window.backdrop = (() => {
           splitHandle.removeEventListener("pointerup", up);
           splitHandle.removeEventListener("pointercancel", up);
           root.classList.remove("bd-resizing");
+          if (paneOpen()) sendPlayer({ act: "pane_resizing", on: false });
           set({ side_width: curW });
         };
         splitHandle.addEventListener("pointermove", move);
@@ -1779,11 +1824,17 @@ window.backdrop = (() => {
     panel = document.createElement("div");
     panel.id = "bd-panel";
     panel.innerHTML = `
-      <button class="bd-tab" data-act="toggle" aria-label="Show backdrop video controls" title="Backdrop video">${svg("film")}</button>
+      <div class="bd-dock" role="group" aria-label="Backdrop and Side Browser">
+        <button type="button" class="bd-tab bd-tab-backdrop" data-act="toggle" aria-label="Show backdrop video controls" title="Backdrop Video controls">${svg("film")}</button>
+        <button type="button" class="bd-tab bd-tab-browser" data-act="toggle-browser" aria-label="Toggle Side Browser" title="Side Browser">${svg("globe")}</button>
+      </div>
       <div class="bd-box" role="region" aria-label="Backdrop video">
         <div class="bd-head">
           <div class="bd-head-title"><span>Backdrop Video</span><span class="bd-now"></span></div>
-          <button class="bd-icon" data-act="toggle" aria-label="Hide controls" title="Hide">${svg("close")}</button>
+          <div class="bd-head-btns">
+            <button type="button" class="bd-icon bd-head-browser" data-act="toggle-browser" aria-label="Toggle Side Browser" title="Side Browser">${svg("globe")}</button>
+            <button type="button" class="bd-icon" data-act="toggle" aria-label="Hide controls" title="Hide">${svg("close")}</button>
+          </div>
         </div>
         <div class="bd-buttons">
           <button class="bd-icon" data-act="pause"></button>
@@ -1796,7 +1847,6 @@ window.backdrop = (() => {
           <button type="button" class="bd-nav-btn" role="tab" data-act="switch-tab" data-tab="controls">Controls</button>
           <button type="button" class="bd-nav-btn" role="tab" data-act="switch-tab" data-tab="library">Library</button>
         </div>
-        <div class="bd-save-pop" hidden></div>
         <div class="bd-pane" data-pane="controls">
           <div class="bd-card bd-slots-card">
             <div class="bd-card-head">
@@ -1814,7 +1864,7 @@ window.backdrop = (() => {
                 <button type="button" class="bd-primary-btn" data-act="browse">${svg("search")}<span>Browse Videos</span></button>
                 <button type="button" class="bd-sec-btn bd-spotify-btn" data-act="spotify" aria-label="Connect Spotify" title="Connect Spotify">${svg("spotify")}</button>
               </div>
-              <label class="bd-check bd-solo-check" title="Show the narrow study card on a plain background (sized by Auto-scale / Card size) when no video or Glass mode is on">
+              <label class="bd-check bd-solo-check" title="Show the narrow study card on a plain background (sized by Auto-scale / Card size) when no video is on">
                 <input type="checkbox" data-key="resize_cards"><span>Card window when nothing plays</span>
               </label>
             </div>
@@ -1829,17 +1879,6 @@ window.backdrop = (() => {
                 <label class="bd-slider" title="How much of Anki's background shows over the show behind it (0 = fully clear)"><span class="bd-slider-head"><span>Background</span><span class="bd-val" data-val="glass_bg"></span></span><input type="range" min="0" max="100" data-key="glass_bg"></label>
                 <label class="bd-slider" title="How solid the card is"><span class="bd-slider-head"><span>Study card</span><span class="bd-val" data-val="plate_opacity"></span></span><input type="range" min="0" max="100" data-key="plate_opacity"></label>
               </div>
-              <div class="bd-adv-sep"></div>
-              <div class="bd-pills bd-mode-pills" role="group" aria-label="View layout">
-                <button type="button" class="bd-mode-pill" data-layout="backdrop" title="Blurred video behind your cards">Backdrop</button>
-                <button type="button" class="bd-mode-pill" data-layout="side" title="Cards on one side; your video, or a web page for looking things up, on the other">Side by side</button>
-              </div>
-              <div class="bd-side-only" hidden>
-                <div class="bd-pills bd-side-pos-pills" role="group" aria-label="Split side">
-                  <button type="button" class="bd-mode-pill" data-side-pos="left" title="Show video pane on the left, cards on the right">Video left</button>
-                  <button type="button" class="bd-mode-pill" data-side-pos="right" title="Show video pane on the right, cards on the left">Video right</button>
-                </div>
-              </div>
               <div class="bd-backdrop-only">
                 <label class="bd-slider"><span class="bd-slider-head"><span>Backdrop</span><span class="bd-val" data-val="strength"></span></span><input type="range" min="0" max="100" data-key="strength"></label>
                 <label class="bd-slider"><span class="bd-slider-head"><span>Study card</span><span class="bd-val" data-val="plate_opacity"></span></span><input type="range" min="0" max="100" data-key="plate_opacity"></label>
@@ -1849,6 +1888,15 @@ window.backdrop = (() => {
                 <label class="bd-check" title="Fill the whole background edge-to-edge (trims a little top/bottom or sides when the window shape differs from the video)">
                   <input type="checkbox" data-key="fill_screen"><span>Fill screen (no borders)</span>
                 </label>
+              </div>
+              <label class="bd-check bd-dock-video-check" title="Show your Backdrop video in a clear column beside your cards instead of blurred behind them">
+                <input type="checkbox" data-key="side_by_side"><span>Dock video to side</span>
+              </label>
+              <div class="bd-side-only" hidden>
+                <div class="bd-pills bd-side-pos-pills" role="group" aria-label="Video side">
+                  <button type="button" class="bd-mode-pill" data-side-pos="left" title="Show video on the left, cards on the right">Left</button>
+                  <button type="button" class="bd-mode-pill" data-side-pos="right" title="Show video on the right, cards on the left">Right</button>
+                </div>
               </div>
               <label class="bd-check" title="Proportionally scale review cards up as the window gets larger (stays at 100% on smaller windows)">
                 <input type="checkbox" data-key="auto_scale"><span>Auto-scale card with window</span>
@@ -1901,7 +1949,7 @@ window.backdrop = (() => {
               <button type="button" class="bd-add" data-act="add" title="Add alongside current video (up to 4)" hidden>+</button>
             </form>
           </div>
-          <div class="bd-card bd-folders"></div>
+          <div class="bd-card bd-favorites"></div>
           <div class="bd-card bd-recent"></div>
         </div>
         <div class="bd-hint">Hold / 2× P to peek</div>
@@ -1985,51 +2033,23 @@ window.backdrop = (() => {
         return;
       }
       if (act === "remove-slot") return set({ remove_url: el.dataset.slotUrl });
-      if (act === "open-save") {
+      if (act === "toggle-fav") {
         const u = el.dataset.saveUrl, t = el.dataset.saveTitle || "";
-        savingItem = (savingItem && savingItem.url === u) ? null : { url: u, title: t };
-        addingFolder = false;
+        if (!u) return;
+        cfg.favorites = cfg.favorites || [];
+        const has = cfg.favorites.some((it) => it.url === u);
+        if (has) {
+          cfg.favorites = cfg.favorites.filter((it) => it.url !== u);
+          selectedUrls.delete(u);
+        } else {
+          cfg.favorites.unshift({ url: u, title: t });
+        }
         update(true);
-        const inp = panel.querySelector(".bd-save-pop input");
-        if (inp) inp.focus();
-        return;
-      }
-      if (act === "close-save") {
-        savingItem = null;
-        update(true);
-        return;
-      }
-      if (act === "save-to-folder") {
-        const folder = el.dataset.folderName;
-        if (savingItem && folder) saveToFolderLocal(folder, savingItem.url, savingItem.title);
-        return;
-      }
-      if (act === "toggle-new-folder") {
-        addingFolder = !addingFolder;
-        savingItem = null;
-        confirmDeleteFolder = null;
-        update(true);
-        const inp = panel.querySelector(".bd-new-folder-form input");
-        if (inp) inp.focus();
-        return;
-      }
-      if (act === "open-folder") {
-        const name = el.dataset.folderName;
-        openFolder = (openFolder === name) ? null : name;
-        confirmDeleteFolder = null;
-        update(true);
-        if (openFolder) askLive(true);
-        return;
+        return set({ toggle_favorite: { url: u, title: t } });
       }
       if (act === "toggle-select") {
         selectMode = !selectMode;
-        confirmDeleteFolder = null;
-        if (!selectMode) {
-          selectedUrls.clear();
-        } else if (!openFolder) {
-          const first = (cfg.folders || []).find((f) => (f.items || []).length > 0) || (cfg.folders || [])[0];
-          if (first) openFolder = first.name;
-        }
+        if (!selectMode) selectedUrls.clear();
         update(true);
         return;
       }
@@ -2077,33 +2097,21 @@ window.backdrop = (() => {
         update(true);
         return;
       }
-      if (act === "rename-item") {
-        renaming = { folder: el.dataset.folderName, url: el.dataset.saveUrl };
+      if (act === "rename-fav") {
+        renaming = el.dataset.saveUrl;
         update(true);
         return;
       }
-      if (act === "unsave-item") {
-        const folder = el.dataset.folderName, u = el.dataset.saveUrl;
-        const f = (cfg.folders || []).find((x) => x.name === folder);
-        if (f) f.items = (f.items || []).filter((it) => it.url !== u);
+      if (act === "remove-fav") {
+        const u = el.dataset.saveUrl;
+        cfg.favorites = (cfg.favorites || []).filter((it) => it.url !== u);
         selectedUrls.delete(u);
         update(true);
-        return set({ unsave_item: { folder, url: u } });
+        return set({ remove_favorite: u });
       }
-      if (act === "delete-folder") {
-        const folder = el.dataset.folderName;
-        const f = (cfg.folders || []).find((x) => x.name === folder);
-        const nonEmpty = f && (f.items || []).length > 0;
-        if (nonEmpty && confirmDeleteFolder !== folder) {
-          confirmDeleteFolder = folder;
-          update(true);
-          return;
-        }
-        confirmDeleteFolder = null;
-        if (openFolder === folder) openFolder = null;
-        cfg.folders = (cfg.folders || []).filter((x) => x.name !== folder);
-        update(true);
-        return set({ delete_folder: folder });
+      if (act === "toggle-browser") {
+        sendPlayer({ act: "pane_toggle" });
+        return;
       }
       if (act === "forget-recent") {
         const u = el.dataset.recentUrl;
@@ -2128,28 +2136,15 @@ window.backdrop = (() => {
         }
         return set({ url: el.dataset.url });
       }
-      if (el.dataset.layout) {
-        const side = el.dataset.layout === "side";
-        cfg.side_by_side = side;
-        if (side && selectedUrls.size > 3) {
-          const kept = Array.from(selectedUrls).slice(0, 3);
-          selectedUrls.clear();
-          kept.forEach((u) => selectedUrls.add(u));
-        }
-        root.classList.toggle("bd-side", !!(side && cfg.on && slots.length));
-        root.classList.toggle("bd-side-left", !!(side && cfg.side_position === "left" && cfg.on && slots.length));
-        readPlate();
-        layoutSlots();
-        updateCardScale();
-        update();
-        return set({ side_by_side: side });
-      }
       if (el.dataset.sidePos) {
         const pos = el.dataset.sidePos === "left" ? "left" : "right";
         cfg.side_position = pos;
-        root.classList.toggle("bd-side-left", !!(cfg.side_by_side && pos === "left" && cfg.on && slots.length));
+        const docked = videoDocked();
+        root.classList.toggle("bd-side-left", !!(docked && pos === "left"));
+        root.classList.toggle("bd-browser-left", !!(paneOpen() && pos === "left"));
         layoutSlots();
         updateCardScale();
+        reportRect();
         update();
         return set({ side_position: pos });
       }
@@ -2301,6 +2296,27 @@ window.backdrop = (() => {
         rc.blur();
       });
     }
+    const sbs = panel.querySelector("input[data-key=side_by_side]");
+    if (sbs) {
+      sbs.addEventListener("change", () => {
+        const side = sbs.checked;
+        cfg.side_by_side = side;
+        if (side && selectedUrls.size > 3) {
+          const kept = Array.from(selectedUrls).slice(0, 3);
+          selectedUrls.clear();
+          kept.forEach((u) => selectedUrls.add(u));
+        }
+        const docked = videoDocked();
+        root.classList.toggle("bd-side", docked);
+        root.classList.toggle("bd-side-left", !!(docked && cfg.side_position === "left"));
+        readPlate();
+        layoutSlots();
+        updateCardScale();
+        update();
+        set({ side_by_side: side });
+        sbs.blur();
+      });
+    }
     const as = panel.querySelector("input[data-key=auto_scale]");
     if (as) {
       as.addEventListener("change", () => {
@@ -2319,37 +2335,6 @@ window.backdrop = (() => {
       input.blur();
     });
     input.addEventListener("keydown", (e) => { if (e.key === "Escape") input.blur(); });
-    panel.addEventListener("submit", (e) => {
-      if (e.target.classList.contains("bd-save-form")) {
-        e.preventDefault();
-        const inp = e.target.querySelector("input");
-        const name = (inp && inp.value || "").trim().slice(0, 40);
-        if (name && savingItem) saveToFolderLocal(name, savingItem.url, savingItem.title);
-        if (inp) inp.blur();
-      } else if (e.target.classList.contains("bd-new-folder-form")) {
-        e.preventDefault();
-        const inp = e.target.querySelector("input");
-        const name = (inp && inp.value || "").trim().slice(0, 40);
-        if (name) {
-          cfg.folders = cfg.folders || [];
-          const existing = cfg.folders.find((f) => f.name.toLowerCase() === name.toLowerCase());
-          if (!existing) cfg.folders.push({ name, items: [] });
-          openFolder = existing ? existing.name : name;
-          addingFolder = false;
-          update(true);
-          set({ create_folder: name });
-        }
-        if (inp) inp.blur();
-      }
-    });
-    panel.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && (e.target.closest(".bd-save-pop") || e.target.closest(".bd-new-folder-form"))) {
-        e.target.blur();
-        savingItem = null;
-        addingFolder = false;
-        update(true);
-      }
-    });
     if (cfg.panel) send("backdrop:clip");
   }
 
@@ -2568,159 +2553,39 @@ window.backdrop = (() => {
     }
   });
 
-  function saveToFolderLocal(folderName, url, title) {
-    cfg.folders = cfg.folders || [];
-    let target = cfg.folders.find((f) => f.name.toLowerCase() === folderName.toLowerCase());
-    if (!target) {
-      target = { name: folderName, items: [] };
-      cfg.folders.push(target);
-    }
-    if (!target.items.some((it) => it.url === url)) {
-      target.items.unshift({ url, title: title || "" });
-    }
-    openFolder = target.name;
-    savingItem = null;
-    update(true);
-    set({ save_item: { folder: target.name, url, title: title || "" } });
-  }
-
   function isSavedUrl(url) {
-    return (cfg && cfg.folders || []).some((f) => (f.items || []).some((it) => it.url === url));
+    return (cfg && cfg.favorites || []).some((it) => it.url === url);
   }
 
-  function renderSavePop(force) {
-    const pop = panel.querySelector(".bd-save-pop");
-    if (!pop) return;
-    if (!force && pop.contains(document.activeElement)) return;
-    pop.textContent = "";
-    if (!savingItem) {
-      pop.hidden = true;
-      return;
-    }
-    pop.hidden = false;
-    const head = document.createElement("div");
-    head.className = "bd-save-head";
-    const lbl = document.createElement("span");
-    lbl.textContent = "Save to folder";
-    const close = document.createElement("button");
-    close.type = "button";
-    close.className = "bd-recent-del";
-    close.dataset.act = "close-save";
-    close.textContent = "×";
-    close.title = "Cancel";
-    head.append(lbl, close);
-    pop.appendChild(head);
-    const folders = cfg.folders || [];
-    if (folders.length) {
-      const pills = document.createElement("div");
-      pills.className = "bd-folder-pills";
-      for (const f of folders) {
-        const has = (f.items || []).some((it) => it.url === savingItem.url);
-        const p = document.createElement("button");
-        p.type = "button";
-        p.className = "bd-folder-pill" + (has ? " bd-active" : "");
-        p.dataset.act = "save-to-folder";
-        p.dataset.folderName = f.name;
-        p.textContent = (has ? "✓ " : "") + f.name;
-        pills.appendChild(p);
-      }
-      pop.appendChild(pills);
-    }
-    const f = document.createElement("form");
-    f.className = "bd-save-form";
-    const inp = document.createElement("input");
-    inp.type = "text";
-    inp.maxLength = 40;
-    inp.placeholder = "New folder name…";
-    inp.setAttribute("aria-label", "New folder name");
-    const btn = document.createElement("button");
-    btn.type = "submit";
-    btn.textContent = "Save";
-    f.append(inp, btn);
-    pop.appendChild(f);
-  }
-
-  function renderFolders(activeSet, force) {
-    const box = panel.querySelector(".bd-folders");
+  function renderFavorites(activeSet, force) {
+    const box = panel.querySelector(".bd-favorites");
     if (!box) return;
     if (!force && box.contains(document.activeElement)) return;
     box.textContent = "";
-    const folders = cfg.folders || [];
-    const totalItems = folders.reduce((n, f) => n + (f.items || []).length, 0);
-    if (totalItems === 0 && selectMode) {
+    const items = (cfg && cfg.favorites) || [];
+    if (items.length < 2 && selectMode) {
       selectMode = false;
       selectedUrls.clear();
     }
-    if (openFolder && !folders.some((f) => f.name === openFolder)) openFolder = null;
 
     const head = document.createElement("div");
     head.className = "bd-sec-head";
     const lbl = document.createElement("span");
     lbl.className = "bd-label";
-    lbl.textContent = "Saved";
+    lbl.textContent = items.length ? `Favorites (${items.length})` : "Favorites";
     const actions = document.createElement("div");
     actions.className = "bd-sec-actions";
-    if (totalItems > 0) {
+    if (items.length >= 2) {
       const selBtn = document.createElement("button");
       selBtn.type = "button";
       selBtn.className = "bd-sec-btn" + (selectMode ? " bd-active" : "");
       selBtn.dataset.act = "toggle-select";
       selBtn.textContent = selectMode ? "Done" : "Select";
-      selBtn.title = `Select up to ${maxSlots()} saved videos to play together`;
+      selBtn.title = `Select up to ${maxSlots()} favorites to play together`;
       actions.appendChild(selBtn);
     }
-    const newBtn = document.createElement("button");
-    newBtn.type = "button";
-    newBtn.className = "bd-sec-btn" + (addingFolder ? " bd-active" : "");
-    newBtn.dataset.act = "toggle-new-folder";
-    newBtn.textContent = "+";
-    newBtn.title = "New folder";
-    actions.appendChild(newBtn);
     head.append(lbl, actions);
     box.appendChild(head);
-
-    if (addingFolder) {
-      const nf = document.createElement("form");
-      nf.className = "bd-new-folder-form";
-      const inp = document.createElement("input");
-      inp.type = "text";
-      inp.maxLength = 40;
-      inp.placeholder = "Folder name…";
-      inp.setAttribute("aria-label", "Folder name");
-      const btn = document.createElement("button");
-      btn.type = "submit";
-      btn.textContent = "Add";
-      nf.append(inp, btn);
-      box.appendChild(nf);
-    }
-
-    if (folders.length) {
-      const pills = document.createElement("div");
-      pills.className = "bd-folder-pills";
-      for (const f of folders) {
-        const p = document.createElement("button");
-        p.type = "button";
-        p.className = "bd-folder-pill" + (openFolder === f.name ? " bd-active" : "");
-        p.dataset.act = "open-folder";
-        p.dataset.folderName = f.name;
-        const count = (f.items || []).length;
-        p.textContent = `${f.name} (${count})`;
-        const liveN = (f.items || []).filter((it) => cfg.live_status && cfg.live_status[it.url] === "live").length;
-        if (liveN) {
-          const d = document.createElement("span");
-          d.className = "bd-live-dot bd-is-live";
-          p.prepend(d);
-          p.title = `${liveN} live now`;
-        }
-        pills.appendChild(p);
-      }
-      box.appendChild(pills);
-    } else if (!addingFolder) {
-      const emptyHint = document.createElement("div");
-      emptyHint.className = "bd-folder-empty";
-      emptyHint.textContent = "Click ★ on any video or + above to organize folders.";
-      box.appendChild(emptyHint);
-    }
 
     if (selectMode) {
       const bar = document.createElement("div");
@@ -2743,99 +2608,87 @@ window.backdrop = (() => {
       box.appendChild(bar);
     }
 
-    const active = folders.find((f) => f.name === openFolder);
-    if (!active) return;
-    const body = document.createElement("div");
-    body.className = "bd-folder-body";
-    const items = active.items || [];
     if (!items.length) {
-      const empty = document.createElement("div");
-      empty.className = "bd-folder-empty";
-      empty.textContent = "No saved videos yet";
-      body.appendChild(empty);
-    } else {
-      for (const it of items) {
-        if (selectMode) {
-          const picked = selectedUrls.has(it.url);
-          const row = document.createElement("button");
-          row.type = "button";
-          row.className = "bd-item bd-selectable" + (picked ? " bd-selected" : "");
-          row.dataset.act = "toggle-select-item";
-          row.dataset.saveUrl = it.url;
-          row.disabled = !picked && selectedUrls.size >= maxSlots();
-          row.title = it.title || it.url;
-          row.textContent = (picked ? "☑ " : "☐ ") + (it.title || shortLink(it.url));
-          body.appendChild(row);
-        } else {
-          const row = document.createElement("div");
-          row.className = "bd-recent-row";
-          const b = document.createElement("button");
-          b.type = "button";
-          b.className = "bd-item";
-          b.dataset.url = it.url;
-          b.textContent = it.title || shortLink(it.url);
-          b.title = (it.title || it.url) + "\nClick to play · Right-click or Shift+click to open in Browse";
-          const fdot = liveDot(it.url);
-          if (fdot) b.prepend(fdot);
-          row.appendChild(b);
-          addOrSwapButton(row, it.url, it.title);
-          if (renaming && renaming.url === it.url && renaming.folder === active.name) {
-            // Inline rename: Enter saves, Esc cancels.
-            const inp = document.createElement("input");
-            inp.type = "text";
-            inp.className = "bd-rename-input";
-            inp.value = it.title || "";
-            inp.placeholder = shortLink(it.url);
-            inp.maxLength = 120;
-            inp.setAttribute("aria-label", "New name");
-            inp.addEventListener("keydown", (e) => {
-              e.stopPropagation();
-              if (e.key === "Escape") { renaming = null; update(true); }
-              if (e.key === "Enter") {
-                const title = inp.value.trim();
-                if (title) {
-                  it.title = title;
-                  set({ rename_item: { folder: active.name, url: it.url, title } });
-                }
-                renaming = null;
-                update(true);
+      const emptyHint = document.createElement("div");
+      emptyHint.className = "bd-folder-empty";
+      emptyHint.textContent = "Click ★ on any playing or recent video to favorite it.";
+      box.appendChild(emptyHint);
+      return;
+    }
+
+    const body = document.createElement("div");
+    body.className = "bd-fav-body";
+    for (const it of items) {
+      if (selectMode) {
+        const picked = selectedUrls.has(it.url);
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "bd-item bd-selectable" + (picked ? " bd-selected" : "");
+        row.dataset.act = "toggle-select-item";
+        row.dataset.saveUrl = it.url;
+        row.disabled = !picked && selectedUrls.size >= maxSlots();
+        row.title = it.title || it.url;
+        row.textContent = (picked ? "☑ " : "☐ ") + (it.title || shortLink(it.url));
+        body.appendChild(row);
+      } else {
+        const row = document.createElement("div");
+        row.className = "bd-recent-row";
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "bd-item";
+        b.dataset.url = it.url;
+        b.textContent = it.title || shortLink(it.url);
+        b.title = (it.title || it.url) + "\nClick to play · Right-click to queue or open in Browse";
+        const fdot = liveDot(it.url);
+        if (fdot) b.prepend(fdot);
+        row.appendChild(b);
+        addOrSwapButton(row, it.url, it.title);
+        if (renaming && renaming === it.url) {
+          const inp = document.createElement("input");
+          inp.type = "text";
+          inp.className = "bd-rename-input";
+          inp.value = it.title || "";
+          inp.placeholder = shortLink(it.url);
+          inp.maxLength = 120;
+          inp.setAttribute("aria-label", "New name");
+          inp.addEventListener("keydown", (e) => {
+            e.stopPropagation();
+            if (e.key === "Escape") { renaming = null; update(true); }
+            if (e.key === "Enter") {
+              const title = inp.value.trim();
+              if (title) {
+                it.title = title;
+                set({ rename_favorite: { url: it.url, title } });
               }
-            });
-            inp.addEventListener("blur", () => { if (renaming) { renaming = null; setTimeout(() => update(true), 0); } });
-            b.replaceWith(inp);
-            setTimeout(() => { inp.focus(); inp.select(); }, 0);
-          } else {
-            const ren = document.createElement("button");
-            ren.type = "button";
-            ren.className = "bd-recent-del";
-            ren.dataset.act = "rename-item";
-            ren.dataset.folderName = active.name;
-            ren.dataset.saveUrl = it.url;
-            ren.title = "Rename";
-            ren.setAttribute("aria-label", "Rename");
-            ren.textContent = "✎";
-            row.appendChild(ren);
-          }
-          const del = document.createElement("button");
-          del.type = "button";
-          del.className = "bd-recent-del";
-          del.dataset.act = "unsave-item";
-          del.dataset.folderName = active.name;
-          del.dataset.saveUrl = it.url;
-          del.title = "Remove from folder";
-          del.textContent = "×";
-          row.appendChild(del);
-          body.appendChild(row);
+              renaming = null;
+              update(true);
+            }
+          });
+          inp.addEventListener("blur", () => { if (renaming) { renaming = null; setTimeout(() => update(true), 0); } });
+          b.replaceWith(inp);
+          setTimeout(() => { inp.focus(); inp.select(); }, 0);
+        } else {
+          const ren = document.createElement("button");
+          ren.type = "button";
+          ren.className = "bd-recent-del";
+          ren.dataset.act = "rename-fav";
+          ren.dataset.saveUrl = it.url;
+          ren.title = "Rename";
+          ren.setAttribute("aria-label", "Rename");
+          ren.textContent = "✎";
+          row.appendChild(ren);
         }
+        const del = document.createElement("button");
+        del.type = "button";
+        del.className = "bd-recent-del";
+        del.dataset.act = "remove-fav";
+        del.dataset.saveUrl = it.url;
+        del.title = "Remove from Favorites";
+        del.textContent = "×";
+        row.appendChild(del);
+        body.appendChild(row);
       }
     }
-    const delF = document.createElement("button");
-    delF.type = "button";
-    delF.className = "bd-del-folder" + (confirmDeleteFolder === active.name ? " bd-danger" : "");
-    delF.dataset.act = "delete-folder";
-    delF.dataset.folderName = active.name;
-    delF.textContent = confirmDeleteFolder === active.name ? `Confirm delete "${active.name}"?` : "Delete folder";
-    body.appendChild(delF);
     box.appendChild(body);
   }
 
@@ -2883,21 +2736,19 @@ window.backdrop = (() => {
     if (!card) return;
     let row = card.querySelector(".bd-player-row");
     const p = (cfg && cfg.player) || {};
-    const want = p.mode ? "open-" + p.mode : p.offer ? "offer" : "";
+    const want = p.mode === "behind" ? "open-behind" : p.offer ? "offer" : "";
     const slotsBox = card.querySelector(".bd-slots");
-    if (slotsBox) slotsBox.hidden = !!p.mode;
+    if (slotsBox) slotsBox.hidden = p.mode === "behind";
     if (!want) { if (row) row.remove(); return; }
     if (!row || row.dataset.kind !== want) {
       if (row) row.remove();
       row = document.createElement("div");
       row.className = "bd-player-row";
       row.dataset.kind = want;
-      if (p.mode) {
-        // Beside the card the page is Anki's own engine: ↗ hands a page it can't play to your browser.
-        const ext = p.mode === "side" ? `<button type="button" class="bd-icon bd-pl-ext" data-pl="external" title="Open this page in your browser (for videos that won't play here)" aria-label="Open in your browser">↗</button>` : "";
+      if (p.mode === "behind") {
         row.innerHTML = `<span class="bd-player-title"></span>
-          <button type="button" class="bd-icon" data-pl="pause"></button>${ext}
-          <button type="button" class="bd-icon" data-pl="close" title="Close the page" aria-label="Close the page">${svg("x")}</button>`;
+          <button type="button" class="bd-icon" data-pl="pause"></button>
+          <button type="button" class="bd-icon" data-pl="close" title="Close Behind Anki" aria-label="Close Behind Anki">${svg("x")}</button>`;
       } else {
         row.innerHTML = `<span class="bd-player-note">This won't play inside Anki.</span>
           <button type="button" class="bd-primary-btn" data-pl="behind">Play behind Anki</button>`;
@@ -2910,7 +2761,7 @@ window.backdrop = (() => {
       });
       card.insertBefore(row, slotsBox);
     }
-    if (p.mode) {
+    if (p.mode === "behind") {
       const pb = row.querySelector("[data-pl=pause]");
       pb.innerHTML = svg(p.paused ? "play" : "pause");
       pb.title = p.paused ? "Play" : "Pause";
@@ -2924,9 +2775,18 @@ window.backdrop = (() => {
     syncPause();
     if (cfg && cfg.panel) setTimeout(() => askLive(false), 0);  // after the lists below are drawn
     panel.classList.toggle("bd-dark", night());
+    const isBrowser = paneOpen();
+    const sc = (cfg && cfg.pane && cfg.pane.shortcut) || "";
+    const brTip = (isBrowser ? "Hide Side Browser" : "Open Side Browser") + (sc ? ` (${sc})` : "");
+    for (const bBtn of panel.querySelectorAll("[data-act=toggle-browser]")) {
+      bBtn.classList.toggle("bd-active", isBrowser);
+      bBtn.setAttribute("aria-pressed", isBrowser ? "true" : "false");
+      bBtn.title = brTip;
+      bBtn.setAttribute("aria-label", brTip);
+    }
     const nowEl = panel.querySelector(".bd-now");
     if (!cfg.on) {
-      nowEl.textContent = pmode() === "behind" ? "Behind Anki" : pmode() === "side" ? "Side by side" : "Off";
+      nowEl.textContent = pmode() === "behind" ? "Behind Anki" : "Off";
     } else if (slots.length > 1) {
       nowEl.textContent = (cfg.paused ? "Paused · " : "") + slots.length + " playing";
     } else {
@@ -2977,18 +2837,18 @@ window.backdrop = (() => {
     syncCardScaleUI();
     syncAdv();
     updateSeek();
+    const sbs = panel.querySelector("input[data-key=side_by_side]");
+    if (sbs) sbs.checked = !!(cfg && cfg.side_by_side);
     const isSide = !!(cfg && cfg.side_by_side);
     const sidePos = cfg && cfg.side_position === "left" ? "left" : "right";
-    for (const el of panel.querySelectorAll(".bd-backdrop-only")) el.hidden = isSide;
+    for (const el of panel.querySelectorAll(".bd-backdrop-only")) el.hidden = isSide && !paneOpen();
     for (const el of panel.querySelectorAll(".bd-side-only")) el.hidden = !isSide;
     const q = cfg.quality || "auto";
     const f = cfg.fps || "auto";
     for (const pill of panel.querySelectorAll(".bd-pill, .bd-mode-pill")) {
-      const active = pill.dataset.layout
-        ? pill.dataset.layout === (isSide ? "side" : "backdrop")
-        : (pill.dataset.sidePos
-          ? pill.dataset.sidePos === sidePos
-          : (pill.dataset.fps ? pill.dataset.fps === f : pill.dataset.quality === q));
+      const active = pill.dataset.sidePos
+        ? pill.dataset.sidePos === sidePos
+        : (pill.dataset.fps ? pill.dataset.fps === f : pill.dataset.quality === q);
       pill.classList.toggle("bd-active", active);
       pill.setAttribute("aria-pressed", active ? "true" : "false");
     }
@@ -3223,10 +3083,10 @@ window.backdrop = (() => {
               const starBtn = document.createElement("button");
               starBtn.type = "button";
               starBtn.className = "bd-slot-btn bd-star" + (isSavedUrl(s.url) ? " bd-saved" : "");
-              starBtn.dataset.act = "open-save";
+              starBtn.dataset.act = "toggle-fav";
               starBtn.dataset.saveUrl = s.url;
               starBtn.dataset.saveTitle = s.title || "";
-              starBtn.title = "Save to folder";
+              starBtn.title = isSavedUrl(s.url) ? "Remove from Favorites" : "Add to Favorites";
               starBtn.textContent = "★";
               top.append(openBtn, starBtn, holdBtn, rmBtn);
             }
@@ -3304,8 +3164,7 @@ window.backdrop = (() => {
     renderUpNext();
     updateSeek();
     const activeSet = new Set(slots.map((s) => s.url));
-    renderSavePop(force);
-    renderFolders(activeSet, force);
+    renderFavorites(activeSet, force);
     const recent = panel.querySelector(".bd-recent");
     recent.textContent = "";
     const others = (cfg.recent || []).filter((r) => !activeSet.has(r.url)).slice(0, 5);
@@ -3334,10 +3193,10 @@ window.backdrop = (() => {
       const star = document.createElement("button");
       star.type = "button";
       star.className = "bd-recent-del bd-star" + (isSavedUrl(r.url) ? " bd-saved" : "");
-      star.dataset.act = "open-save";
+      star.dataset.act = "toggle-fav";
       star.dataset.saveUrl = r.url;
       star.dataset.saveTitle = r.title || "";
-      star.title = "Save to folder";
+      star.title = isSavedUrl(r.url) ? "Remove from Favorites" : "Add to Favorites";
       star.textContent = "★";
       const del = document.createElement("button");
       del.type = "button";
@@ -3369,15 +3228,12 @@ window.backdrop = (() => {
     if (!forceNow && Date.now() - liveAskedAt < 60000) return;
     liveAskedAt = Date.now();
     const urls = [];
-    // Open folder items first (what you're looking at), then Recent, then closed folders (Python skips cached ones).
-    for (const b of panel.querySelectorAll(".bd-folder-body .bd-item")) {
-      if (b.dataset.url && !urls.includes(b.dataset.url)) urls.push(b.dataset.url);
+    // Favorites first, then Recent (Python skips cached ones).
+    for (const it of cfg.favorites || []) {
+      if (it.url && !urls.includes(it.url)) urls.push(it.url);
     }
     for (const b of panel.querySelectorAll(".bd-recent .bd-item")) {
       if (b.dataset.url && !urls.includes(b.dataset.url)) urls.push(b.dataset.url);
-    }
-    for (const f of cfg.folders || []) {
-      for (const it of f.items || []) if (it.url && !urls.includes(it.url)) urls.push(it.url);
     }
     if (urls.length) send("backdrop:livecheck:" + JSON.stringify(urls.slice(0, 120)));
   }
@@ -3890,9 +3746,6 @@ window.backdrop = (() => {
     if (!cfg) return;
     cfg.panel = false;
     advOpen = false;
-    savingItem = null;
-    addingFolder = false;
-    confirmDeleteFolder = null;
     root.classList.remove("bd-panel-open");
     syncAdv();
     updateCardScale();
@@ -4094,6 +3947,7 @@ window.backdrop = (() => {
     breakTiles(active);
     layoutSlots();
     updateCardScale();
+    if (active !== was) reportRect(true);
     if (!breakPill) return;
     const txt = breakPill.querySelector(".bd-break-text");
     if (!active) {
@@ -4204,5 +4058,5 @@ window.backdrop = (() => {
     if (canSlotSeek(s) !== wasSeekable) update(true);
   }
 
-  return { start, style, setVolume, duck, offer, peek, peekKey, liveStatus, spotifyState, closePanel, updateBreak, repeat, playerInfo, togglePanel: () => panel && panel.querySelector(".bd-tab").click() };
+  return { start, style, setVolume, duck, offer, peek, peekKey, liveStatus, spotifyState, closePanel, updateBreak, repeat, playerInfo, paneInfo, togglePanel: () => panel && panel.querySelector(".bd-tab-backdrop").click(), toggleBrowser: () => sendPlayer({ act: "pane_toggle" }) };
 })();

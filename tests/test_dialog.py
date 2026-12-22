@@ -28,18 +28,12 @@ b.mw = mw
 b.tooltip = lambda *a, **k: None
 b.open_dialog()
 d = b._dialog
-assert d.browse_btn is not None and d.folder_combo is not None and d.folder_list is not None
-d.save_link.setText("https://youtu.be/M7lc1UVf-VE")
-d._save_pasted_link()
-assert any(f["name"] == "Saved" and f["items"][0]["url"] == "https://youtu.be/M7lc1UVf-VE" for f in cfg["folders"]), cfg
-d.folder_list.setCurrentRow(0)
-d.play_selected()
-assert cfg["on"] is True and cfg["url"] == "https://youtu.be/M7lc1UVf-VE", cfg
-assert d.auto_scale.isChecked() is True
-assert d.fill_screen.isChecked() is True
-assert d.card_scale_box.isHidden() is True
-assert d.card_scale.value() == 100 and d.card_scale_reset.isEnabled() is False
-assert d.side_position.currentData() == "right"
+# Compact 3-tab Settings dialog: no duplicate sidebar sliders, no Saved Folders / Pre-find Videos clutter.
+assert d.tabs.count() == 3
+assert [d.tabs.tabText(i).replace("&&", "&") for i in range(3)] == ["Playback", "Side Browser", "Shortcuts & About"]
+assert not hasattr(d, "browse_btn") and not hasattr(d, "folder_combo") and not hasattr(d, "folder_list")
+assert not hasattr(d, "strength") and not hasattr(d, "plate_opacity") and not hasattr(d, "volume") and not hasattr(d, "quality")
+# Tab 1 (Playback): end_mode, peek_key, mini bar + corner, Spotify toggle + queue, yt-dlp helper.
 assert d.peek_key.currentData() == "P"
 assert d.show_spotify_button.isChecked() is True
 d.show_spotify_button.setChecked(False)
@@ -56,26 +50,38 @@ d.show_mini_bar.setChecked(False)
 assert cfg["show_mini_bar"] is False and any('"show_mini_bar": false' in e for e in evals) and d.mini_position.isEnabled() is False
 d.show_mini_bar.setChecked(True)
 assert cfg["show_mini_bar"] is True and d.mini_position.isEnabled() is True
-d.strength.setValue(80); d.plate_opacity.setValue(45); d.true_transparency.setChecked(True); d.fill_screen.setChecked(False); d.auto_scale.setChecked(False); d.volume.setValue(10); d.quality.setCurrentIndex(d.quality.findData("720"))
-assert d.card_scale_box.isHidden() is False
-d.card_scale.setValue(140)
-assert cfg["card_scale"] == 140 and d.card_scale_lbl.text() == "140%" and d.card_scale_reset.isEnabled() is True
-assert any('"card_scale": 140' in e for e in evals)
-d.card_scale_reset.click()
-assert cfg["card_scale"] == 100 and d.card_scale.value() == 100 and d.card_scale_lbl.text() == "100%" and d.card_scale_reset.isEnabled() is False
-d.side_position.setCurrentIndex(d.side_position.findData("left"))
+d.end_mode.setCurrentIndex(d.end_mode.findData("saved"))
+assert cfg["end_mode"] == "saved"
+d.end_mode.setCurrentIndex(d.end_mode.findData("upnext"))
 d.peek_key.setCurrentIndex(d.peek_key.findData("O"))
-d.turn_off()
-assert cfg["on"] is False and cfg["strength"] == 80 and cfg["plate_opacity"] == 45 and cfg["true_transparency"] is True and cfg["fill_screen"] is False and cfg["auto_scale"] is False and cfg["volume"] == 10 and cfg["quality"] == "720", cfg
-assert cfg["side_position"] == "left" and cfg["peek_key"] == "O", cfg
-assert any('"auto_scale": false' in e for e in evals) and any('"fill_screen": false' in e for e in evals) and any('"side_position": "left"' in e for e in evals) and any('"peek_key": "O"' in e for e in evals)
-d.fill_screen.setChecked(True)
-d.auto_scale.setChecked(True)
-assert d.card_scale_box.isHidden() is True
-d.side_position.setCurrentIndex(d.side_position.findData("right"))
+assert cfg["peek_key"] == "O" and any('"peek_key": "O"' in e for e in evals)
 d.peek_key.setCurrentIndex(d.peek_key.findData("P"))
-assert cfg["fill_screen"] is True and cfg["auto_scale"] is True and cfg["side_position"] == "right" and cfg["peek_key"] == "P"
-assert any(f["name"] == "Saved" for f in cfg["folders"]), cfg  # turning off never deletes folders
+assert cfg["peek_key"] == "P"
+# Tab 2 (Side Browser): Home page presets + custom URL, side position, stay_signed_in.
+assert d.side_position.currentData() == "right"
+assert d.side_home_preset.currentData() == "https://www.google.com/"
+assert d.side_home_custom.isHidden() is True
+d.side_home_preset.setCurrentIndex(d.side_home_preset.findData("https://chatgpt.com/"))
+assert cfg["side_browser_home"] == "https://chatgpt.com/" and d.side_home_custom.isHidden() is True
+d.side_home_preset.setCurrentIndex(d.side_home_preset.findData("__custom__"))
+assert d.side_home_custom.isHidden() is False
+d.side_home_custom.setText("amboss.com")
+d._on_side_home_custom()
+assert cfg["side_browser_home"] == "https://amboss.com", cfg
+d.side_home_preset.setCurrentIndex(d.side_home_preset.findData("https://www.google.com/"))
+assert cfg["side_browser_home"] == "https://www.google.com/"
+d.side_position.setCurrentIndex(d.side_position.findData("left"))
+assert cfg["side_position"] == "left" and any('"side_position": "left"' in e for e in evals)
+d.side_position.setCurrentIndex(d.side_position.findData("right"))
+assert cfg["side_position"] == "right"
+# Footer Turn Off button and Favorites preserved on turn_off.
+b.add_favorite("https://youtu.be/M7lc1UVf-VE", "Demo")
+cfg.update(on=True, url="https://youtu.be/M7lc1UVf-VE")
+d.sync_from_config()
+assert d.off.isEnabled() is True
+d.turn_off()
+assert cfg["on"] is False and d.off.isEnabled() is False
+assert any(it["url"] == "https://youtu.be/M7lc1UVf-VE" for it in cfg["favorites"]), cfg
 assert d.helper_btn is not None and "yt-dlp" in d.helper_btn.text()
 assert d.more_btn is not None and "More Add-ons" in d.more_btn.text()
 assert d.donate_btn is not None and "Donate" in d.donate_btn.text()
@@ -87,7 +93,6 @@ assert opened_links == ["https://ko-fi.com/wheresmydong"], opened_links
 assert [name for name, _, _ in b.OTHER_ADDONS] == ["Loadout", "Read Aloud", "Anki Atlas"]
 assert all(u.startswith("https://ankiweb.net/shared/info/") for _, u, _ in b.OTHER_ADDONS)
 b._open_link = _orig_open_link
-assert any("backdrop.start" in e for e in evals) and any('"strength": 80' in e for e in evals) and any('"true_transparency": true' in e for e in evals)
 d.close(); app.processEvents()
 assert b._dialog is None
 b.open_browse()
@@ -96,8 +101,11 @@ br = b._browse
 assert br._tabs.count() == 1 and not br._play_btn.isHidden() and br._add_btn.isHidden() and br._replace_btn.isHidden()
 br._open_tab("https://www.twitch.tv/test_stream", switch=True)
 assert br._tabs.count() == 2
-assert br._save_current_to("Streams") is True
-assert any(f["name"] == "Streams" and any(it["url"] == "https://www.twitch.tv/test_stream" for it in f["items"]) for f in cfg["folders"]), cfg
+assert br._toggle_favorite() is True
+assert any(it["url"] == "https://www.twitch.tv/test_stream" for it in cfg["favorites"]), cfg
+assert "Favorited" in br._save_btn.text()
+assert br._toggle_favorite() is False
+assert all(it["url"] != "https://www.twitch.tv/test_stream" for it in cfg["favorites"]), cfg
 br._close_tab(1)
 assert br._tabs.count() == 1
 br._close_tab(0)
@@ -236,13 +244,9 @@ finally:
         b._spotify_queue_dialog.reject(); app.processEvents()
 cfg.update(stay_signed_in=False, on=False)
 _sh.rmtree(base, ignore_errors=True)
-# Glass mode is gone (the browser player replaces it); the renamed Clear card box and the card window are in Settings.
+# Glass mode and live sidebar duplicates are gone from Settings; Shortcuts & About has both shortcuts.
 assert not hasattr(d, "glass") and not hasattr(d, "glass_bg")
-assert d.true_transparency.text() == "Clear card (no blur)", d.true_transparency.text()
-assert d.resize_cards.text() == "Card window when nothing plays", d.resize_cards.text()
-assert "browser beside your cards" in d.side_by_side.toolTip(), d.side_by_side.toolTip()
-d.resize_cards.setChecked(True)
-assert cfg["resize_cards"] is True and "glass" not in cfg, cfg
-d.resize_cards.setChecked(False)
-assert cfg["resize_cards"] is False, cfg
+assert not hasattr(d, "true_transparency") and not hasattr(d, "resize_cards") and not hasattr(d, "side_by_side")
+assert hasattr(d, "dialog_shortcut") and hasattr(d, "side_browser_shortcut")
+assert "glass" not in cfg, cfg
 print("dialog ok", aqt.qt.QT_VERSION_STR if hasattr(aqt.qt, "QT_VERSION_STR") else "")

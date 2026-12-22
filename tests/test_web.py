@@ -438,7 +438,7 @@ assert extra_res["recentCountBefore"] == 1 and extra_res["recentCountAfter"] == 
 assert any(c == 'backdrop:set:{"forget_recent":"u_old"}' for c in extra_res["cmds"]), extra_res
 assert extra_res["offRecentCount"] == 2, extra_res
 
-# 8. Saved folders: star save into new folder, folder pills, multi-select up to 4 across folders, unsave, and 2-step folder delete.
+# 8. Flat Favorites: 1-click star toggle, multi-select up to 4, remove favorite, and Recent + button.
 folder_res = run_html(
     f"<!doctype html><html><head><style>{CSS}</style><script>{JS}</script></head>"
     "<body><div id='qa'>Card</div></body></html>",
@@ -450,64 +450,53 @@ folder_res = run_html(
         url:"https://e.test/1", urls:["https://e.test/1"], muted:[], streams:[s("https://e.test/1", "Vid 1")],
         strength:50, plate_opacity:70, true_transparency:false, volume:50, quality:"auto", paused:true, title:"Vid 1",
         recent:[{url:"https://e.test/1", title:"Vid 1"}],
-        folders:[
-          {name:"Study", items:[
-            {url:"https://e.test/2", title:"Vid 2"},
-            {url:"https://e.test/3", title:"Vid 3"},
-            {url:"https://e.test/4", title:"Vid 4"},
-            {url:"https://e.test/5", title:"Vid 5"},
-            {url:"https://e.test/6", title:"Vid 6"},
-          ]}
+        favorites:[
+          {url:"https://e.test/2", title:"Vid 2"},
+          {url:"https://e.test/3", title:"Vid 3"},
+          {url:"https://e.test/4", title:"Vid 4"},
+          {url:"https://e.test/5", title:"Vid 5"},
+          {url:"https://e.test/6", title:"Vid 6"},
         ]});
-      // Save active stream into a brand new folder "Lofi" via star button + inline form.
-      document.querySelector("#bd-panel .bd-slot-row [data-act='open-save']").click();
-      const saveInp = document.querySelector("#bd-panel .bd-save-form input");
-      saveInp.value = "Lofi";
-      document.querySelector("#bd-panel .bd-save-form").dispatchEvent(new Event("submit", {bubbles:true, cancelable:true}));
+      // 1-click star on active stream adds it to Favorites immediately (no folder popup!).
+      document.querySelector("#bd-panel .bd-slot-row [data-act='toggle-fav']").click();
       const starSaved = document.querySelector("#bd-panel .bd-slot-row .bd-star").classList.contains("bd-saved");
-      const pillTexts = Array.from(document.querySelectorAll("#bd-panel .bd-folder-pill")).map((p) => p.textContent);
-      // Enter Select mode, select 1 from Lofi + 3 from Study, verify 5th item is disabled (cap 4), then Play selected.
+      const favCountAfterStar = document.querySelectorAll("#bd-panel .bd-fav-body .bd-item").length;
+      // Enter Select mode, pick 4 favorites, verify 5th is disabled (cap 4), then Play selected.
       document.querySelector("#bd-panel [data-act='toggle-select']").click();
       document.querySelector("#bd-panel [data-act='toggle-select-item'][data-save-url='https://e.test/1']").click();
-      document.querySelector("#bd-panel .bd-folder-pill[data-folder-name='Study']").click();
       document.querySelector("#bd-panel [data-act='toggle-select-item'][data-save-url='https://e.test/2']").click();
       document.querySelector("#bd-panel [data-act='toggle-select-item'][data-save-url='https://e.test/3']").click();
       document.querySelector("#bd-panel [data-act='toggle-select-item'][data-save-url='https://e.test/4']").click();
       const fifthDisabled = document.querySelector("#bd-panel [data-act='toggle-select-item'][data-save-url='https://e.test/5']").disabled;
       const playSelLabel = document.querySelector("#bd-panel [data-act='play-selected']").textContent;
       document.querySelector("#bd-panel [data-act='play-selected']").click();
-      // Delete non-empty folder requires confirmation click.
-      const del1 = document.querySelector("#bd-panel [data-act='delete-folder']");
-      del1.click();
-      const confirmTxt = document.querySelector("#bd-panel [data-act='delete-folder']").textContent;
-      document.querySelector("#bd-panel [data-act='delete-folder']").click();
-      const pillsAfterDel = Array.from(document.querySelectorAll("#bd-panel .bd-folder-pill")).map((p) => p.textContent);
+      // Remove a favorite directly with ×.
+      document.querySelector("#bd-panel [data-act='remove-fav'][data-save-url='https://e.test/6']").click();
+      const favCountAfterRem = document.querySelectorAll("#bd-panel .bd-fav-body .bd-item").length;
       // Recent row has a + button to play alongside when another stream is playing.
       backdrop.start({on:true, plate:true, lite:false, picture:true, panel:true,
         url:"https://e.test/1", urls:["https://e.test/1"], muted:[], streams:[s("https://e.test/1", "Vid 1")],
         strength:50, plate_opacity:70, true_transparency:false, volume:50, quality:"auto", paused:true, title:"Vid 1",
         recent:[{url:"https://e.test/1", title:"Vid 1"}, {url:"https://e.test/rec2", title:"Recent 2"}],
-        folders:[{name:"Lofi", items:[{url:"https://e.test/1", title:"Vid 1"}]}]});
+        favorites:[{url:"https://e.test/1", title:"Vid 1"}]});
       const recAddBtn = document.querySelector("#bd-panel .bd-recent [data-act='add-saved']");
       const hasRecAdd = !!recAddBtn;
       if (recAddBtn) recAddBtn.click();
-      // Closing the last playing stream (on:false) preserves Saved folders intact.
+      // Closing the last playing stream (on:false) preserves Favorites intact.
       backdrop.start({on:false, plate:true, lite:false, picture:true, panel:true,
         url:"", urls:[], muted:[], streams:[], strength:50, plate_opacity:70, true_transparency:false,
         volume:50, quality:"auto", paused:false, title:"", recent:[{url:"https://e.test/1", title:"Vid 1"}],
-        folders:[{name:"Lofi", items:[{url:"https://e.test/1", title:"Vid 1"}]}]});
-      const pillsAfterClose = Array.from(document.querySelectorAll("#bd-panel .bd-folder-pill")).map((p) => p.textContent);
-      return {cmds, starSaved, pillTexts, fifthDisabled, playSelLabel, confirmTxt, pillsAfterDel, hasRecAdd, pillsAfterClose};
+        favorites:[{url:"https://e.test/1", title:"Vid 1"}]});
+      const favsAfterClose = Array.from(document.querySelectorAll("#bd-panel .bd-fav-body .bd-item")).map((b) => b.textContent);
+      return {cmds, starSaved, favCountAfterStar, fifthDisabled, playSelLabel, favCountAfterRem, hasRecAdd, favsAfterClose};
     })()""",
 )
-assert folder_res["starSaved"] is True, folder_res
-assert "Study (5)" in folder_res["pillTexts"] and "Lofi (1)" in folder_res["pillTexts"], folder_res
+assert folder_res["starSaved"] is True and folder_res["favCountAfterStar"] == 6, folder_res
 assert folder_res["fifthDisabled"] is True and folder_res["playSelLabel"] == "Play selected (4/4)", folder_res
 assert any(c == 'backdrop:set:{"play_urls":["https://e.test/1","https://e.test/2","https://e.test/3","https://e.test/4"]}' for c in folder_res["cmds"]), folder_res
-assert "Confirm delete" in folder_res["confirmTxt"] and folder_res["pillsAfterDel"] == ["Lofi (1)"], folder_res
-assert any(c == 'backdrop:set:{"delete_folder":"Study"}' for c in folder_res["cmds"]), folder_res
+assert folder_res["favCountAfterRem"] == 5 and any(c == 'backdrop:set:{"remove_favorite":"https://e.test/6"}' for c in folder_res["cmds"]), folder_res
 assert folder_res["hasRecAdd"] is True and any(c == 'backdrop:set:{"add_url":"https://e.test/rec2"}' for c in folder_res["cmds"]), folder_res
-assert folder_res["pillsAfterClose"] == ["Lofi (1)"], folder_res
+assert folder_res["favsAfterClose"] == ["Vid 1"], folder_res
 
 # 9. Full-stack Python <-> Chromium round-trip audit (real backdrop_video.on_js_message -> refresh -> backdrop.start).
 import types as _types
@@ -557,38 +546,34 @@ run_html(
 )
 _rt_exec(_bv.start_js(_bv.state(True)))
 
-# Step A: Open panel, create empty folder "Favorites", play a video, save it into "Watch Later", then close video with X.
-_rt_exec("document.querySelector('#bd-panel .bd-tab').click();")
-_rt_flush()
-_rt_exec("document.querySelector('#bd-panel [data-act=toggle-new-folder]').click();")
-_rt_exec("(() => { const f = document.querySelector('#bd-panel .bd-new-folder-form'); f.querySelector('input').value = 'Favorites'; f.dispatchEvent(new Event('submit', {bubbles:true, cancelable:true})); })()")
+# Step A: Open panel, play a video, 1-click star it into Favorites, then close video with X -> Favorites preserved.
+_rt_exec("document.querySelector('#bd-panel .bd-tab-backdrop').click();")
 _rt_flush()
 _rt_exec("(() => { const f = document.querySelector('#bd-panel .bd-link'); f.querySelector('input').value = 'https://e.test/v1.webm'; f.dispatchEvent(new Event('submit', {bubbles:true, cancelable:true})); })()")
 _rt_flush()
-_rt_exec("document.querySelector('#bd-panel .bd-slot-row [data-act=open-save]').click();")
-_rt_exec("(() => { const f = document.querySelector('#bd-panel .bd-save-form'); f.querySelector('input').value = 'Watch Later'; f.dispatchEvent(new Event('submit', {bubbles:true, cancelable:true})); })()")
+_rt_exec("document.querySelector('#bd-panel .bd-slot-row [data-act=toggle-fav]').click();")
 _rt_flush()
 # Now click X on the currently playing video (the exact user-reported scenario!).
 _rt_exec("document.querySelector('#bd-panel [data-act=remove-slot]').click();")
 _rt_flush()
-rt_after_close = _rt_exec("Array.from(document.querySelectorAll('#bd-panel .bd-folder-pill')).map(p => p.textContent)")
-assert rt_after_close == ["Favorites (0)", "Watch Later (1)"], (rt_after_close, _cfg.get("folders"))
-assert [f["name"] for f in _cfg["folders"]] == ["Favorites", "Watch Later"], _cfg["folders"]
+rt_after_close = _rt_exec("Array.from(document.querySelectorAll('#bd-panel .bd-fav-body .bd-item')).map(b => b.dataset.url)")
+assert rt_after_close == ["https://e.test/v1.webm"], (rt_after_close, _cfg.get("favorites"))
+assert [it["url"] for it in _cfg["favorites"]] == ["https://e.test/v1.webm"], _cfg["favorites"]
 
-# Step B: Play a 2nd video, then click + on Recent v1 to play alongside -> 2 slots playing, folders intact.
+# Step B: Play a 2nd video, then click + on Recent v1 to play alongside -> 2 slots playing, Favorites intact.
 _rt_exec("(() => { const f = document.querySelector('#bd-panel .bd-link'); f.querySelector('input').value = 'https://e.test/v2.webm'; f.dispatchEvent(new Event('submit', {bubbles:true, cancelable:true})); })()")
 _rt_flush()
 _rt_exec("document.querySelector('#bd-panel .bd-recent [data-act=add-saved]').click();")
 _rt_flush()
 assert len(_cfg["urls"]) == 2 and _rt_exec("document.querySelectorAll('#bd-layer .bd-slot').length") == 2, _cfg
-assert [f["name"] for f in _cfg["folders"]] == ["Favorites", "Watch Later"], _cfg["folders"]
+assert [it["url"] for it in _cfg["favorites"]] == ["https://e.test/v1.webm"], _cfg["favorites"]
 
-# Step C: Close both playing videos one by one -> folders STILL intact, then delete Recent item with X -> gone from config & DOM.
+# Step C: Close both playing videos one by one -> Favorites STILL intact, then delete Recent item with X -> gone from config & DOM.
 _rt_exec("document.querySelector('#bd-panel [data-act=remove-slot]').click();")
 _rt_flush()
 _rt_exec("document.querySelector('#bd-panel [data-act=remove-slot]').click();")
 _rt_flush()
-assert _cfg["on"] is False and [f["name"] for f in _cfg["folders"]] == ["Favorites", "Watch Later"], _cfg
+assert _cfg["on"] is False and [it["url"] for it in _cfg["favorites"]] == ["https://e.test/v1.webm"], _cfg
 _rt_exec("document.querySelector('#bd-panel [data-act=forget-recent]').click();")
 _rt_flush()
 assert len(_cfg["recent"]) == 1 and _rt_exec("document.querySelectorAll('#bd-panel .bd-recent .bd-recent-row').length") == 1, _cfg
@@ -627,7 +612,7 @@ slot_seek_res = _rt_exec("""(() => {
   row2.querySelector(".bd-slot-name").click();
   const row2Open = document.querySelector("#bd-panel .bd-slot-row[data-slot-url='https://youtu.be/aaaaaaaaaa2']");
   const isOpen = row2Open.classList.contains("bd-seek-open");
-  const hasStarWhileOpen = !!row2Open.querySelector("[data-act='open-save']");
+  const hasStarWhileOpen = !!row2Open.querySelector("[data-act='toggle-fav']");
   // Click +10s twice, then -10s once (100 -> 110 -> 120 -> 110).
   row2Open.querySelector("[data-act='skip-slot'][data-delta='10']").click();
   row2Open.querySelector("[data-act='skip-slot'][data-delta='10']").click();
@@ -656,7 +641,7 @@ restored_star = _rt_exec("""(() => {
   const row2 = document.querySelector("#bd-panel .bd-slot-row[data-slot-url='https://youtu.be/aaaaaaaaaa2']");
   row2.querySelector(".bd-seek-close").click();
   const row2Closed = document.querySelector("#bd-panel .bd-slot-row[data-slot-url='https://youtu.be/aaaaaaaaaa2']");
-  return !row2Closed.classList.contains("bd-seek-open") && !!row2Closed.querySelector("[data-act='open-save']");
+  return !row2Closed.classList.contains("bd-seek-open") && !!row2Closed.querySelector("[data-act='toggle-fav']");
 })()""")
 assert restored_star is True
 
@@ -712,18 +697,19 @@ assert fps_res["titled"] is True, fps_res
 assert fps_res["n"] == 6 and fps_res["before"] == ["30"] and fps_res["after"] == ["24"], fps_res
 assert fps_res["sent"] == ['backdrop:set:{"fps":"24"}'], fps_res
 
-# Audit fixes in the panel: folder buttons count live links, closed folders are asked about, unknown length hides the slider,
+# Audit fixes in the panel: Favorites live dots show, Favorites are asked about on open, unknown length hides the slider,
 # and a backdrop website that grabs the keyboard hands it back to the card.
 audit = _rt_exec("""(() => {
-  window._cfg.folders = [{name: "Streams", items: [{url: "https://streams.example/x", title: "X"}, {url: "https://streams.example/y", title: "Y"}]}];
+  window._cfg.favorites = [{url: "https://streams.example/x", title: "X"}, {url: "https://streams.example/y", title: "Y"}];
   window._cfg.live_status = {"https://streams.example/x": "live", "https://streams.example/y": "offline"};
   window._cfg.fps = "auto";
   backdrop.start(window._cfg);
-  const pill = [...document.querySelectorAll("#bd-panel .bd-folder-pill")].find((p) => p.dataset.folderName === "Streams");
-  return {pillDot: !!(pill && pill.querySelector(".bd-live-dot.bd-is-live")), pillTitle: pill && pill.title};
+  const lib = document.querySelector("#bd-panel [data-tab=library]"); lib && lib.click();
+  const favX = document.querySelector("#bd-panel .bd-fav-body .bd-item[data-url='https://streams.example/x']");
+  return {favDot: !!(favX && favX.querySelector(".bd-live-dot.bd-is-live"))};
 })()""")
-assert audit == {"pillDot": True, "pillTitle": "1 live now"}, audit
-asked = _rt_exec("""(() => { window._sent = []; document.querySelector("#bd-panel .bd-tab").click(); document.querySelector("#bd-panel .bd-tab").click();
+assert audit == {"favDot": True}, audit
+asked = _rt_exec("""(() => { window._sent = []; document.querySelector("#bd-panel .bd-tab-backdrop").click(); document.querySelector("#bd-panel .bd-tab-backdrop").click();
   const m = window._sent.find((x) => x.startsWith("backdrop:livecheck:")); return m ? JSON.parse(m.slice(19)) : null; })()""")
 assert asked and "https://streams.example/y" in asked, asked
 noslider = _rt_exec("""(() => {
@@ -828,7 +814,7 @@ feat = _rt_exec("""(() => {
   const c = Object.assign({}, window._cfg, {on: true, paused: false, held: [], muted: [], volume: 80, volumes: {"https://albums.example/s2": 50},
     streams: [1, 2, 3, 4].map(vid), urls, url: urls[0],
     recent: [{url: "https://other.example/x", title: "Other"}],
-    folders: [{name: "Streams", items: [{url: "https://other.example/y", title: "Y"}]}], break_info: {active: false}});
+    favorites: [{url: "https://other.example/y", title: "Y"}], break_info: {active: false}});
   backdrop.start(c);
   const ctl = document.querySelector("#bd-panel [data-tab=controls]"); ctl && ctl.click();
   const vids = [...document.querySelectorAll("#bd-layer video")];
@@ -842,11 +828,9 @@ feat = _rt_exec("""(() => {
   const ask = (document.querySelector("#bd-panel .bd-replace-ask span") || {}).textContent;
   const replaceBtns = document.querySelectorAll("#bd-panel [data-act='replace-slot']").length;
   document.querySelector("#bd-panel [data-act='replace-slot'][data-slot-url='https://albums.example/s3']").click();
-  // Rename a saved link inline.
+  // Rename a favorite link inline.
   lib && lib.click();
-  const pill = [...document.querySelectorAll("#bd-panel .bd-folder-pill")].find((p) => p.dataset.folderName === "Streams");
-  pill && pill.click();
-  document.querySelector("#bd-panel [data-act='rename-item']").click();
+  document.querySelector("#bd-panel [data-act='rename-fav']").click();
   const inp = document.querySelector("#bd-panel .bd-rename-input");
   inp.value = "Renamed";
   inp.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", bubbles: true}));
@@ -877,7 +861,7 @@ feat = _rt_exec("""(() => {
   ptr(hits[0], "pointerdown", mid(hits[0]));
   ptr(hits[0], "pointermove", mid(hits[3]));
   const lit = [...hits].map((h) => h.classList.contains("bd-drop"));
-  const ghost = vids[0].parentElement.classList.contains("bd-lifted") && /scale\(0\.42\)/.test(vids[0].parentElement.style.transform) &&
+  const ghost = vids[0].parentElement.classList.contains("bd-lifted") && /scale\\(0\\.42\\)/.test(vids[0].parentElement.style.transform) &&
     getComputedStyle(vids[0].parentElement).pointerEvents === "none";
   ptr(hits[0], "pointerup", mid(hits[3]));
   const posNow = vids.map((v) => v.parentElement.dataset.pos).join(",");
@@ -888,13 +872,13 @@ feat = _rt_exec("""(() => {
   const tilesGone = document.querySelectorAll("#bd-layer .bd-hit").length;
   window.pycmd = old;
   const sets = sent.filter((m) => m.startsWith("backdrop:set:")).map((m) => JSON.parse(m.slice(13)));
-  return {sliders, vol2, ask, replaceBtns, swap: sets.find((x) => x.replace), rename: sets.find((x) => x.rename_item),
+  return {sliders, vol2, ask, replaceBtns, swap: sets.find((x) => x.replace), rename: sets.find((x) => x.rename_favorite),
           pillText, picked, len: (sets.find((x) => "break_minutes" in x) || {}).break_minutes, zoomOk, othersStopped, unzoomed,
           lit, litAfter, posNow, order: (sets.find((x) => x.order) || {}).order, overText, tilesGone};
 })()""")
 assert feat == {"sliders": 4, "vol2": 0.4, "ask": "Replace which stream with “Other”?", "replaceBtns": 4,
                 "swap": {"replace": {"old": "https://albums.example/s3", "new": "https://other.example/x"}},
-                "rename": {"rename_item": {"folder": "Streams", "url": "https://other.example/y", "title": "Renamed"}},
+                "rename": {"rename_favorite": {"url": "https://other.example/y", "title": "Renamed"}},
                 "pillText": "3:50 left", "picked": "10:00 left|10|100%", "len": 10, "zoomOk": True, "othersStopped": True, "unzoomed": True,
                 "lit": [False, False, False, True], "litAfter": False, "posNow": "4,2,3,1",
                 "order": ["https://albums.example/s4", "https://albums.example/s2", "https://albums.example/s3", "https://albums.example/s1"],
@@ -1120,7 +1104,7 @@ side_res = _rt_exec("""(() => {
     side_by_side: false, side_width: 40, strength: 30, streams: [yt, v], urls: [yt.url, v.url], url: yt.url, break_info: {active: false}}));
   for (const el of document.querySelectorAll("#bd-layer .bd-slot > *")) el.style.transition = "none";
   const bdOnlyBefore = document.querySelector("#bd-panel .bd-backdrop-only").hidden;
-  document.querySelector("#bd-panel [data-layout='side']").click();
+  document.querySelector("#bd-panel input[data-key='side_by_side']").click();
   const sideOn = document.documentElement.classList.contains("bd-side");
   const bdOnlySide = document.querySelector("#bd-panel .bd-backdrop-only").hidden;
   const bodyW = Math.round(document.body.getBoundingClientRect().width);
@@ -1159,7 +1143,7 @@ side_res = _rt_exec("""(() => {
   backdrop.peek(false);
   const backSideW = Math.round(document.getElementById("bd-layer").getBoundingClientRect().width);
   // Switch back to Backdrop mode.
-  document.querySelector("#bd-panel [data-layout='backdrop']").click();
+  document.querySelector("#bd-panel input[data-key='side_by_side']").click();
   const sideOff = !document.documentElement.classList.contains("bd-side");
   // Simulate video "ended" near EOF (115s of 120s): must advance album rather than repeating the same track.
   const vidEl = document.querySelector("#bd-layer video");
@@ -1193,10 +1177,10 @@ ux_res = _rt_exec("""(() => {
   const prevPycmd = window.pycmd;
   window.pycmd = (m) => { cmds.push(m); };
   const live1 = {url: "https://streams.example/live1", kind: "video", src: "", start: 0, live: true, vod: false, title: "Live Stream One"};
-  const folders30 = [{name: "Many", items: Array.from({length: 30}, (_, i) => ({url: "https://streams.example/ch" + i, title: "Channel " + i}))}];
+  const favs30 = Array.from({length: 30}, (_, i) => ({url: "https://streams.example/ch" + i, title: "Channel " + i}));
   // 1. Single live stream: has inline Mute + Volume slider synced with Display & Sound Volume, auto-unmutes when dragged > 0, and has ↗ button.
   backdrop.start(Object.assign({}, window._cfg, {on: true, panel: true, side_by_side: false, volume: 60, muted: [live1.url],
-    streams: [live1], urls: [live1.url], url: live1.url, folders: folders30, recent: [{url: "https://streams.example/rec1", title: "Rec 1"}]}));
+    streams: [live1], urls: [live1.url], url: live1.url, favorites: favs30, recent: [{url: "https://streams.example/rec1", title: "Rec 1"}]}));
   const ctl = document.querySelector("#bd-panel [data-tab=controls]"); ctl && ctl.click();
   const row = document.querySelector("#bd-panel .bd-slot-row");
   const singleHasVol = !!row.querySelector(".bd-slot-vol");
@@ -1215,21 +1199,20 @@ ux_res = _rt_exec("""(() => {
   backdrop.start(Object.assign({}, window._cfg, {on: true, panel: true, side_by_side: false, volume: 75, muted: [],
     streams: [vod1, live1, {url: "https://streams.example/s3", kind: "video", src: "", start: 0, live: true, title: "S3"},
               {url: "https://streams.example/s4", kind: "video", src: "", start: 0, live: true, title: "S4"}],
-    urls: [vod1.url, live1.url, "https://streams.example/s3", "https://streams.example/s4"], url: vod1.url, folders: folders30}));
+    urls: [vod1.url, live1.url, "https://streams.example/s3", "https://streams.example/s4"], url: vod1.url, favorites: favs30}));
   const openBtns4 = document.querySelectorAll("#bd-panel .bd-slot-row [data-act='browse-url']").length;
   const vodRow = document.querySelector("#bd-panel .bd-slot-row[data-slot-url='https://vimeo.com/v99']");
   vodRow.querySelector(".bd-seekable").click();
   const vodRowOpen = document.querySelector("#bd-panel .bd-slot-row[data-slot-url='https://vimeo.com/v99']");
   const seekCtrlSameRow = !!vodRowOpen.querySelector(".bd-seek-ctrl .bd-slot-range") && vodRowOpen.querySelectorAll(".bd-seek-ctrl .bd-skip-btn").length === 2;
   const volKeptWhileSeek = !!vodRowOpen.querySelector(".bd-slot-vol") && !!vodRowOpen.querySelector("[data-act='mute-slot']");
-  // 3. Opening a folder of 30 saved links sends all 30 prioritized first; Shift+click and right-click send browse_url without playing.
-  const lib = document.querySelector("#bd-panel [data-tab=library]"); lib && lib.click();
+  // 3. Opening Library tab with 30 favorites sends all 30 prioritized first; Shift+click and right-click send browse_url without playing.
   cmds.length = 0;
-  document.querySelector("#bd-panel .bd-folder-pill[data-folder-name='Many']").click();
+  const lib = document.querySelector("#bd-panel [data-tab=library]"); lib && lib.click();
   const liveMsg = cmds.filter((m) => m.startsWith("backdrop:livecheck:")).pop();
   const liveAsked = liveMsg ? JSON.parse(liveMsg.slice(19)) : [];
   cmds.length = 0;
-  const item0 = document.querySelector("#bd-panel .bd-folder-body .bd-item");
+  const item0 = document.querySelector("#bd-panel .bd-fav-body .bd-item");
   item0.dispatchEvent(new MouseEvent("click", {bubbles: true, shiftKey: true}));
   // Right-click: a small menu (Play next / Add to queue / Open in Browse), nothing plays by itself.
   item0.dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, cancelable: true, clientX: 50, clientY: 50}));
@@ -2142,22 +2125,21 @@ assert r_sp["miniPosRight"]["hasClass"] is False and r_sp["miniPosRight"]["barRi
 assert r_sp["miniDarkPauseSvg"] == {"fill": "none", "stroke": "rgb(249, 250, 251)"}, r_sp
 view_sp.close()
 
-# Browser player. Behind Anki: the page goes clear with a tint at the Background setting, no video layer, the card keeps
-# its plate; the panel shows the show (pause, close) and the Background + Study card sliders; peek hides the tint and
-# tells Anki to let clicks through. Beside the card: a bar and a clear area where the browser shows; the card side keeps
-# its colour. A link that won't play in Anki gets "Play behind Anki". Card window when nothing plays.
+# Behind Anki + Independent Side Browser + 2-button edge dock + simultaneous layouts.
 r_gl = run_html(reviewer_html, """(() => {
   window._g = []; window.pycmd = (m) => window._g.push(m);
-  const pl = (mode, extra) => Object.assign({mode, available:true, browser:"Google Chrome", title:"", url:"", paused:false, offer:null, mac:true}, extra || {});
+  const pl = (mode, extra) => Object.assign({mode, available:true, browser:"Google Chrome", title:"", url:"", paused:false, offer:null}, extra || {});
+  const pn = (open, extra) => Object.assign({open:!!open, alive:!!open, url:"", title:"", home:"https://www.google.com/", top_inset:0, shortcut:"Ctrl+Shift+S"}, extra || {});
   const base = {plate:true, lite:false, picture:true, panel:false, auto_scale:false, card_scale:100, url:"", urls:[], streams:[],
-    strength:50, plate_opacity:70, true_transparency:false, volume:50, quality:"auto", paused:false, title:"", recent:[], folders:[],
-    side_width:40, side_position:"right", player:pl(null)};
+    strength:50, plate_opacity:70, true_transparency:false, volume:50, quality:"auto", paused:false, title:"", recent:[], favorites:[],
+    side_width:40, side_position:"right", player:pl(null), pane:pn(false)};
   const sent = () => window._g.filter((m) => m.startsWith("backdrop:player:")).map((m) => JSON.parse(m.slice(16)));
   backdrop.start({...base, panel:true, player:pl("behind", {title:"Episode 1"}), glass_bg:40});
   const root = document.documentElement, tint = document.getElementById("bd-glass");
   const panel = document.getElementById("bd-panel");
   const out = {
-    classes: ["bd-on", "bd-behind", "bd-plate", "bd-pside", "bd-side"].filter((c) => root.classList.contains(c)),
+    classes: ["bd-on", "bd-behind", "bd-plate", "bd-browser-open", "bd-side"].filter((c) => root.classList.contains(c)),
+    dockTabs: panel.querySelectorAll(".bd-dock .bd-tab").length,
     tint: tint ? getComputedStyle(tint).backgroundColor : null,
     layer: !!document.getElementById("bd-layer"),
     bodyBg: getComputedStyle(document.body).backgroundColor,
@@ -2173,7 +2155,7 @@ r_gl = run_html(reviewer_html, """(() => {
     rowTitle: (panel.querySelector(".bd-player-row .bd-player-title") || {}).textContent,
     slotsHidden: panel.querySelector(".bd-slots").hidden,
     emptyHidden: panel.querySelector(".bd-empty-play").hidden,
-    videoOnlyShown: [".bd-mode-pills", ".bd-backdrop-only", ".bd-quality"].filter((q) => getComputedStyle(panel.querySelector(q)).display !== "none"),
+    videoOnlyShown: [".bd-dock-video-check", ".bd-backdrop-only", ".bd-quality"].filter((q) => getComputedStyle(panel.querySelector(q)).display !== "none"),
     rect: sent().filter((m) => m.act === "rect").pop(),
     size: [innerWidth, innerHeight],
   };
@@ -2181,7 +2163,7 @@ r_gl = run_html(reviewer_html, """(() => {
   bgRange.value = "80"; bgRange.dispatchEvent(new Event("input")); bgRange.dispatchEvent(new Event("change"));
   out.tintAfterSlide = getComputedStyle(tint).backgroundColor;
   out.cmdsAfterSlide = window._g.slice();
-  document.getElementById("bd-glass").style.transition = "none";  // read the end state, not the fade
+  document.getElementById("bd-glass").style.transition = "none";
   window._g.length = 0;
   backdrop.peekKey(true);
   out.peekTint = getComputedStyle(document.getElementById("bd-glass")).opacity;
@@ -2192,27 +2174,25 @@ r_gl = run_html(reviewer_html, """(() => {
   panel.querySelector(".bd-player-row [data-pl=pause]").click();
   panel.querySelector(".bd-player-row [data-pl=close]").click();
   out.rowSent = sent().map((m) => m.act);
-  // Python never sends both, but the page keeps the browser and Backdrop's own video apart anyway.
   backdrop.start({...base, on:true, player:pl("behind"), url:"https://example.com/v.webm", kind:"video", src:"", start:0});
   out.layerWithBoth = !!document.getElementById("bd-layer");
-  // Clear card: blur and shadow fade with Study card, but the card's thin edge stays.
   backdrop.start({...base, player:pl("behind"), glass_bg:0, true_transparency:true, plate_opacity:10});
   out.clearEdge = root.style.getPropertyValue("--bd-plate-border");
-  // Beside the card.
+
+  // Independent Side Browser ALONE (Backdrop OFF): bd-browser-open WITHOUT bd-on, card narrowed, normal theme kept.
   window._g.length = 0;
-  backdrop.start({...base, player:pl("side", {url:"https://duckduckgo.com/", title:"DuckDuckGo"})});
+  backdrop.start({...base, pane:pn(true, {url:"https://www.google.com/", title:"Google"})});
   const pane = document.getElementById("bd-pane");
   const hole = pane && pane.querySelector(".bd-phole");
   const hb = hole && hole.getBoundingClientRect();
-  const cardBg = document.getElementById("bd-glass");
   out.side = {
-    classes: ["bd-on", "bd-behind", "bd-pside", "bd-side"].filter((c) => root.classList.contains(c)),
+    classes: ["bd-on", "bd-behind", "bd-browser-open", "bd-side"].filter((c) => root.classList.contains(c)),
     addr: pane && pane.querySelector(".bd-paddr").value,
     hole: hb && [Math.round(hb.left), Math.round(hb.top), Math.round(hb.right)],
-    rect: sent().filter((m) => m.act === "rect").pop(),
-    htmlBg: getComputedStyle(root).backgroundColor, bodyBg: getComputedStyle(document.body).backgroundColor,
-    cardBgRight: cardBg && Math.round(cardBg.getBoundingClientRect().right),
-    cardBgColor: cardBg && getComputedStyle(cardBg).backgroundColor,
+    paneRect: sent().filter((m) => m.act === "pane_rect").pop(),
+    bodyW: Math.round(document.body.getBoundingClientRect().width),
+    dockRight: Math.round(innerWidth - panel.getBoundingClientRect().right),
+    browserTabActive: panel.querySelector(".bd-tab-browser").classList.contains("bd-active"),
     handle: getComputedStyle(document.getElementById("bd-split-handle")).display,
     layer: !!document.getElementById("bd-layer"),
   };
@@ -2220,14 +2200,57 @@ r_gl = run_html(reviewer_html, """(() => {
   const addr = pane.querySelector(".bd-paddr");
   addr.value = "loop of henle";
   addr.dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", bubbles:true}));
-  hole.dispatchEvent(new MouseEvent("mousedown", {button:0, clientX:hb.left + 50, clientY:hb.top + 60, bubbles:true}));
-  pane.querySelector("[data-pact=back]").click();
-  out.paneSent = sent().map((m) => m.act === "go" ? "go:" + m.text : m.act === "click" ? "click:" + m.x + "," + m.y : m.act);
-  backdrop.playerInfo({url:"https://www.google.com/search?q=loop+of+henle", title:"loop of henle - Google"});
+  pane.querySelector("[data-pact=pane_back]").click();
+  pane.querySelector("[data-pact=pane_home]").click();
+  pane.querySelector("[data-pact=pane_external]").click();
+  pane.querySelector("[data-pact=pane_close]").click();
+  panel.querySelector(".bd-tab-browser").click();
+  out.paneSent = sent().map((m) => m.act === "pane_go" ? "pane_go:" + m.text : m.act);
+  backdrop.paneInfo({url:"https://www.google.com/search?q=loop+of+henle", title:"loop of henle - Google"});
   out.addrAfter = addr.value;
-  backdrop.start({...base, panel:true, player:pl("side")});
+
+  // Backdrop video + Independent Side Browser SIMULTANEOUSLY:
+  // #bd-layer shrinks to card half (W * 0.6), #bd-pane sits on right, mini bar shifts clear of Side Browser,
+  // and docked video (side_by_side:true) temporarily yields to Side Browser!
+  window._g.length = 0;
+  backdrop.start({...base, on:true, side_by_side:true, show_mini_bar:true, mini_position:"right",
+    url:"https://example.com/v.webm", urls:["https://example.com/v.webm"],
+    streams:[{url:"https://example.com/v.webm", kind:"video", src:"", start:0, live:false, title:"Show"}],
+    pane:pn(true, {url:"https://www.google.com/", title:"Google"})});
+  const lrBoth = document.getElementById("bd-layer").getBoundingClientRect();
+  const miniBoth = document.getElementById("bd-mini").getBoundingClientRect();
+  out.bothVideoAndBrowser = {
+    on: root.classList.contains("bd-on"),
+    browserOpen: root.classList.contains("bd-browser-open"),
+    videoDockedYielded: !root.classList.contains("bd-side"),
+    layerLeft: Math.round(lrBoth.left),
+    layerW: Math.round(lrBoth.width),
+    miniRightGap: Math.round(innerWidth - miniBoth.right),
+    bdOnlyVisible: !panel.querySelector(".bd-backdrop-only").hidden,
+  };
+  // Break Zone while both are open: Side Browser hides cleanly and backdrop video expands to full width!
+  backdrop.updateBreak({active:true, elapsed:0, minutes:0});
+  out.breakWithBrowser = {
+    paneDisp: getComputedStyle(document.getElementById("bd-pane")).display,
+    layerW: Math.round(document.getElementById("bd-layer").getBoundingClientRect().width),
+  };
+  backdrop.updateBreak({active:false});
+
+  // Behind Anki + Independent Side Browser SIMULTANEOUSLY:
+  // reportRect sends BOTH pane_rect (right 40%) AND behind rect (left card 60%)!
+  window._g.length = 0;
+  backdrop.start({...base, player:pl("behind", {title:"Episode 2"}), pane:pn(true, {url:"https://www.google.com/"})});
+  out.bothBehindAndBrowser = {
+    behindRect: sent().filter((m) => m.act === "rect").pop(),
+    paneRect: sent().filter((m) => m.act === "pane_rect").pop(),
+    glassRight: Math.round(innerWidth - document.getElementById("bd-glass").getBoundingClientRect().right),
+  };
+
+  // Side Browser + open Backdrop panel on wide screen: panel at right edge, Side Browser shifts over by 290px.
+  backdrop.start({...base, panel:true, pane:pn(true, {url:"https://www.google.com/"})});
   const hb2 = document.querySelector("#bd-pane .bd-phole").getBoundingClientRect();
   out.sidePanelRight = Math.round(innerWidth - hb2.right);
+
   // A link that won't play inside Anki: offered for the browser behind Anki.
   window._g.length = 0;
   backdrop.start({...base, panel:true, on:true, url:"https://www.netflix.com/watch/1", player:pl(null, {offer:"https://www.netflix.com/watch/1"})});
@@ -2251,21 +2274,21 @@ r_gl = run_html(reviewer_html, """(() => {
     resize: root.classList.contains("bd-resize"), zoom: getComputedStyle(document.getElementById("qa")).zoom};
   window._g.length = 0;
   backdrop.start({...base, on:false, resize_cards:false, card_scale:150});
-  out.videoOnlyAfter = [".bd-mode-pills", ".bd-backdrop-only", ".bd-quality"].filter((q) => getComputedStyle(panel.querySelector(q)).display !== "none").length;
+  out.videoOnlyAfter = [".bd-dock-video-check", ".bd-backdrop-only", ".bd-quality"].filter((q) => getComputedStyle(panel.querySelector(q)).display !== "none").length;
   out.off = {scaled: root.classList.contains("bd-scaled"), zoom: getComputedStyle(document.getElementById("qa")).zoom,
     solo: root.classList.contains("bd-solo"), desk: !!document.getElementById("bd-glass"), on: root.classList.contains("bd-on"),
     pane: !!document.getElementById("bd-pane"), row: !!panel.querySelector(".bd-player-row"), sent: sent().length};
   return out;
 })()""")
 W, H = r_gl["size"]
-assert r_gl["classes"] == ["bd-on", "bd-behind", "bd-plate"] and r_gl["layer"] is False, r_gl
+assert r_gl["classes"] == ["bd-on", "bd-behind", "bd-plate"] and r_gl["layer"] is False and r_gl["dockTabs"] == 2, r_gl
 assert r_gl["tint"] == "rgba(44, 44, 44, 0.4)" and r_gl["bodyBg"] == "rgba(0, 0, 0, 0)" and r_gl["qaBorder"] == "solid", r_gl
 assert r_gl["behindOnlyHidden"] is False and r_gl["behindSliders"] == ["glass_bg=40", "plate_opacity=70"] and r_gl["glassLeft"] is False, r_gl
 assert r_gl["clearLabel"] == "Clear card (no blur)" and r_gl["resizeLabel"] == "Card window when nothing plays", r_gl
 assert r_gl["soloInEmptyBox"] is True and r_gl["soloInAdvanced"] is False, r_gl
 assert r_gl["headLabel"] == "Behind Anki" and r_gl["rowTitle"] == "Episode 1", r_gl
 assert r_gl["slotsHidden"] is True and r_gl["emptyHidden"] is True, r_gl
-assert r_gl["videoOnlyShown"] == [".bd-mode-pills"], r_gl
+assert r_gl["videoOnlyShown"] == [], r_gl
 assert r_gl["rect"] == {"act": "rect", "x": 0, "y": 0, "w": W, "h": H}, r_gl
 assert r_gl["tintAfterSlide"] == "rgba(44, 44, 44, 0.8)" and 'backdrop:set:{"glass_bg":80}' in r_gl["cmdsAfterSlide"], r_gl
 assert r_gl["peekClass"] is True and r_gl["peekTint"] == "0" and r_gl["peekSent"] == [True, False], r_gl
@@ -2273,13 +2296,19 @@ assert r_gl["rowSent"] == ["pause", "close"], r_gl
 assert r_gl["layerWithBoth"] is False, r_gl
 assert r_gl["clearEdge"] == "rgba(255, 255, 255, 0.300)", r_gl
 sd = r_gl["side"]
-assert sd["classes"] == ["bd-on", "bd-pside", "bd-side"] and sd["layer"] is False and sd["addr"] == "https://duckduckgo.com/", sd
+assert sd["classes"] == ["bd-browser-open"] and sd["layer"] is False and sd["addr"] == "https://www.google.com/", sd
 assert abs(sd["hole"][0] - W * 0.6) <= 2 and sd["hole"][1] == 34 and sd["hole"][2] == W, sd
-assert sd["rect"] == {"act": "rect", "x": sd["hole"][0], "y": 34, "w": W - sd["hole"][0], "h": H - 34}, sd
-assert sd["htmlBg"] == "rgba(0, 0, 0, 0)" and sd["bodyBg"] == "rgba(0, 0, 0, 0)", sd
-assert abs(sd["cardBgRight"] - W * 0.6) <= 2 and sd["cardBgColor"].startswith("rgb(") and sd["handle"] == "block", sd
-assert r_gl["paneSent"] == ["go:loop of henle", "back"], r_gl  # the page beside the card takes its own clicks
+assert sd["paneRect"] == {"act": "pane_rect", "x": sd["hole"][0], "y": 34, "w": W - sd["hole"][0], "h": H - 34}, sd
+assert abs(sd["bodyW"] - W * 0.6) <= 2 and abs(sd["dockRight"] - W * 0.4) <= 2 and sd["browserTabActive"] is True and sd["handle"] == "block", sd
+assert r_gl["paneSent"] == ["pane_go:loop of henle", "pane_back", "pane_home", "pane_external", "pane_close", "pane_toggle"], r_gl
 assert r_gl["addrAfter"] == "https://www.google.com/search?q=loop+of+henle", r_gl
+bb = r_gl["bothVideoAndBrowser"]
+assert bb["on"] is True and bb["browserOpen"] is True and bb["videoDockedYielded"] is True and bb["bdOnlyVisible"] is True, bb
+assert bb["layerLeft"] == 0 and abs(bb["layerW"] - W * 0.6) <= 2 and bb["miniRightGap"] >= W * 0.4 + 12, bb
+assert r_gl["breakWithBrowser"]["paneDisp"] == "none" and r_gl["breakWithBrowser"]["layerW"] == W, r_gl["breakWithBrowser"]
+bh = r_gl["bothBehindAndBrowser"]
+assert bh["behindRect"]["x"] == 0 and abs(bh["behindRect"]["w"] - W * 0.6) <= 2 and abs(bh["paneRect"]["x"] - W * 0.6) <= 2, bh
+assert abs(bh["glassRight"] - W * 0.4) <= 2, bh
 assert r_gl["sidePanelRight"] == 290, r_gl
 assert r_gl["offerPane"] is False and r_gl["offerBtn"] == "Play behind Anki", r_gl
 assert r_gl["offerSent"] == [{"act": "behind", "url": "https://www.netflix.com/watch/1"}], r_gl

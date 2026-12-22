@@ -1,12 +1,14 @@
-**Turn Anki into a calm, customizable study space** — play ambient videos, lo-fi / study-with-me streams, or your live Spotify album backdrop softly behind your cards (or neatly side-by-side) without covering text with floating picture-in-picture windows.
+**Turn Anki into a calm, customizable study space** — play ambient videos, lo-fi / study-with-me streams, or your live Spotify album backdrop softly behind your cards, AND open an independent **Side Browser** right inside Anki's window without covering text with floating picture-in-picture windows.
 
 <img src="https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/1-card-backdrop.png" width="640" alt="Frosted-glass Anki study card over an ambient blurred backdrop">
 
 ## Study Your Way
 
-- **Frosted-glass Backdrop or Side-by-Side Split View:** Keep cards centered on an adjustable frosted-glass plate (**Backdrop blur**, **Study card opacity**, and **True transparency** — compatible with stock Anki, Onigiri, Synapse, AMBOSS, and AnKing note types, including the `W` popup). Or switch to **Side by side** (right or left, drag the divider to resize) to place up to **3** crisp videos beside your cards.
-- **Smart Framing & Card Scaling:** **Fill screen** fills single-video Backdrop edge-to-edge without black bars while keeping vertical videos/Shorts, multi-view, and Side-by-side uncropped. Study cards scale up proportionally on larger screens (up to `1.45×`), or toggle **Auto-scale** off for a manual **Card size slider (`70%`–`180%`)**.
-- **Multi-View (up to 4 in Backdrop, up to 3 in Side-by-Side):** Stack relaxing scenes, study-with-me rooms, or streams in a centered layout with individual mute, save, swap (`⇄`), and per-stream volume sliders.
+- **Frosted-glass / Glass Backdrop or Docked Video:** Keep cards centered on an adjustable **Glass** / frosted plate (**Backdrop blur**, **Study card opacity**, and **True transparency** — compatible with stock Anki, Onigiri, Synapse, AMBOSS, and AnKing note types, including the `W` popup). Or dock up to **3** crisp videos beside your cards (**Dock video to side**, left or right, drag the divider to resize).
+- **Independent Side Browser (`Ctrl+Shift+S` / `Cmd+Shift+S`):** Click the globe button on the right-edge dock to open a built-in side browser **inside Anki's own window** (works in Full Screen and stays completely independent of your video or Spotify). Comes with presets for Google, DuckDuckGo, ChatGPT, Claude, OpenEvidence, or any custom start URL; toggling hides/shows instantly without reloading, and `×` closes and unloads it.
+- **Smart Framing & Card Scaling (even with no video):** **Fill screen** fills single-video Backdrop edge-to-edge without black bars while keeping vertical videos/Shorts, multi-view, and docked side video uncropped. Study cards scale up proportionally on larger screens (up to `1.45×`), or toggle **Auto-scale** off for a manual **Card size slider (`70%`–`180%`)** — works even when no video is playing.
+- **Multi-View (up to 4 in Backdrop, up to 3 Docked):** Stack relaxing scenes, study-with-me rooms, or streams in a centered layout with individual mute, favorite (`★`), swap (`⇄`), and per-stream volume sliders.
+- **Behind Anki for Protected Sites (macOS):** For streams that Anki's built-in engine can't decode directly, Backdrop can place a browser window smoothly behind a see-through Anki — and it works side-by-side with the Side Browser.
 
 ## Spotify Integration
 
@@ -15,7 +17,7 @@
 
 ## Built for Uninterrupted Flow
 
-- **Compact Corner Mini Scrubber & Queue Bar:** A sleek floating bar (`Bottom right` or `Bottom left` in Settings; toggleable anytime) shows the active title, Play/Pause, `-10s` / `+10s`, scrub slider, Prev/Next, and a **▲** Up Next queue drawer with triple-line (`≡`) drag-to-reorder handles for your queued links and YouTube/Spotify web playlists (plus optional Spotify Web API PKCE live queue sync).
+- **Compact Corner Mini Scrubber & Queue Bar:** A sleek floating bar (`Bottom right` or `Bottom left` in Settings; toggleable anytime) shows the active title, Play/Pause, `-10s` / `+10s`, scrub slider with live **time labels & hover preview bubble**, **Repeat (`off / all / one`)**, **Shuffle**, smart **Prev** (restarts track after 3 s) / **Next**, and a **▲** Up Next queue drawer with triple-line (`≡`) drag-to-reorder handles (plus optional Spotify Web API PKCE live queue sync).
 - **Auto-Ducks for Study Audio:** Automatically lowers backdrop/Spotify volume while card audio, `{{tts}}`, or Read Aloud speaks, then smoothly restores it.
 - **Break Zone & Peek Anytime:** Click **Break** to pause card/Pomodoro timers and watch cleanly without inflating review stats (count up or set a 5–30 min timer; focus any grid video on click or drag to swap). Need a quick look while reviewing? Hold or double-tap **P** (customizable in Settings) to clear the card and peek anytime.
 - **Keyboard-Safe Controls:** The collapsible right-edge quick panel auto-minimizes when you return to cards and never steals focus from `Space` or `1`–`4`.
@@ -24,17 +26,17 @@
 
 ## Works Almost Everywhere + Built-in Organizer
 
-- **Saved Folders & Smart Up Next:** Organize favorites into folder pills (`★` anywhere, inline `✎` rename, multi-select to launch multiple videos together, right-click for **Play next** / **Add to queue**). Playlists and mixes support `‹ Track/Video X of N ›`, **⤨ Shuffle**, and a rolling 15-video anti-loop memory across restarts.
+- **Flat `★` Favorites & Smart Up Next:** Star any playing video, recent link, or page into one clean **Favorites** list (right-click for **Play next** / **Add to queue**; existing folders migrate automatically). Playlists and mixes support `‹ Track/Video X of N ›`, **⤨ Shuffle**, and a rolling 15-video anti-loop memory across restarts.
 - **Streams & Sites:** Plays YouTube, YouTube Live, Spotify, Twitch, Kick, Bilibili (including multi-part `?p=N` & `b23.tv`), `.mp4`/`.webm`/HLS feeds, embedded HTML web videos, and `yt-dlp`-supported sites (no distracting live chat). Includes live-now green/red status dots on saved streams and per-video `0.5×`–`2×` playback speed.
 - **Built-in Browse Window with Privacy Shield (`🔍`):** Tabbed browser with quick-links bar, pop-up/ad-domain shield, drive-by download blocking, isolated ephemeral sessions by default, or optional locked **Stay signed in** mode (`0700`/`0600` local-only storage) for personalized YouTube Up Next & web logins. Nothing is downloaded to disk during normal streaming.
 
 ## Getting started
 
-1. Open **Tools → Backdrop Video…** (**Ctrl+Shift+B** / **Cmd+Shift+B**) or click the small right-edge tab while studying.
-2. Paste any video/stream link, use **Browse (`🔍`)** to pick a scene, or click the **Spotify** button to mirror your music.
-3. Tune **Backdrop blur**, **Study card opacity**, **Volume**, and corner scrubber placement to taste.
+1. Open **Tools → Backdrop Video…** (**Ctrl+Shift+B** / **Cmd+Shift+B**) or click the two-button right-edge dock (film icon = Backdrop, globe icon = Side Browser / **Ctrl+Shift+S**).
+2. Paste any video/stream link, use **Browse (`🔍`)** to pick a scene, click **Spotify** to mirror your music, or pop open the **Side Browser** for quick lookups while reviewing.
+3. Tune **Backdrop blur**, **Study card opacity**, **Glass / True transparency**, **Volume**, and **Side Browser** defaults across the compact 3-tab Settings window.
 
-<img src="https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/3-settings-dialog.png" width="640" alt="Tools → Backdrop Video… settings and Saved Folders organizer">
+<img src="https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/3-settings-dialog.png" width="640" alt="Tools → Backdrop Video… compact 3-tab Settings window (Playback, Side Browser, Shortcuts & About)">
 
 ## Good to know
 

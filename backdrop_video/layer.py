@@ -10,7 +10,7 @@ import json
 
 from aqt import mw
 
-HOME_URL = "https://duckduckgo.com/"
+HOME_URL = "https://www.google.com/"
 _KEY = "__bdkey:"
 
 # Runs in every page and every frame (other sites' players inside a page included).
@@ -22,7 +22,8 @@ FRAME_SCRIPT = r"""(() => {
   const key = (kind, e) => {
     if (e.metaKey || e.ctrlKey || e.altKey || typing(e.target)) return;
     const esc = e.key === "Escape" && kind === "down" && !document.fullscreenElement;
-    if (!esc && (e.key || "").toUpperCase() !== (window.__bdPeek || "P")) return;
+    const pk = typeof window.__bdPeek === "string" ? window.__bdPeek : "P";
+    if (!esc && (!pk || (e.key || "").toUpperCase() !== pk)) return;
     console.log("__bdkey:" + kind);
   };
   addEventListener("keydown", (e) => { if (!e.repeat) key("down", e); }, true);
@@ -113,6 +114,10 @@ def _view_class():
                 timer.start(0)
             return super().event(ev)
 
+        def showEvent(self, ev):  # noqa: N802 - Qt's name
+            super().showEvent(ev)
+            self._restack()
+
         def set_mode(self, mode: str) -> None:
             self.mode = mode
             self._restack()
@@ -188,14 +193,18 @@ def new_layer(parent, profile, on_event):
     return _Layer(parent, profile, on_event)
 
 
-def set_pass_clicks(on: bool) -> None:
-    """While you peek behind the card: clicks go through Anki's card page to the layer under it."""
-    from aqt.qt import Qt, QWidget
-    web = getattr(mw, "web", None)
-    if web is None:
+def set_widget_pass_clicks(widget, on: bool) -> None:
+    """Temporarily pass mouse events through a layer (e.g. while dragging the split divider across it)."""
+    if widget is None:
         return
-    for w in [web, *web.findChildren(QWidget)]:
+    from aqt.qt import Qt, QWidget
+    for w in [widget, *widget.findChildren(QWidget)]:
         try:
             w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, bool(on))
         except Exception:
             pass
+
+
+def set_pass_clicks(on: bool) -> None:
+    """While you peek behind the card: clicks go through Anki's card page to the layer under it."""
+    set_widget_pass_clicks(getattr(mw, "web", None), on)

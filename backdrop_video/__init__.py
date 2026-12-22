@@ -34,8 +34,14 @@ SIDE_MIN_WIDTH = 18
 CARD_SCALE_MIN = 70
 CARD_SCALE_MAX = 180
 CARD_SCALE_DEFAULT = 100
-MAX_FOLDERS = 30
-MAX_FOLDER_ITEMS = 50
+MAX_FAVORITES = 100
+SIDE_BROWSER_HOMES = [
+    ("Google (default)", "https://www.google.com/"),
+    ("DuckDuckGo", "https://duckduckgo.com/"),
+    ("ChatGPT", "https://chatgpt.com/"),
+    ("Claude", "https://claude.ai/"),
+    ("OpenEvidence", "https://www.openevidence.com/"),
+]
 OTHER_ADDONS = [
     ("Loadout", "https://ankiweb.net/shared/info/566866599", "Sync add-ons and settings across computers"),
     ("Read Aloud", "https://ankiweb.net/shared/info/1227298382", "Highlight card text and press V to hear it"),
@@ -45,11 +51,13 @@ DONATE_URL = "https://ko-fi.com/wheresmydong"  # Support link shown in Settings
 DEFAULTS = {"url": "", "urls": [], "muted": [], "on": False, "strength": 30, "plate_opacity": 70,
             "true_transparency": False, "auto_scale": True, "fill_screen": True, "card_scale": CARD_SCALE_DEFAULT,
             "side_by_side": False, "side_position": "right",
-            "side_width": 38, "peek_key": "P", "dialog_shortcut": "Ctrl+Shift+B", "volume": 50, "time": 0,
+            "side_width": 38, "side_browser_home": "https://www.google.com/",
+            "side_browser_shortcut": "Ctrl+Shift+S",
+            "peek_key": "P", "dialog_shortcut": "Ctrl+Shift+B", "volume": 50, "time": 0,
             "paused": False, "picture": True, "panel": False, "quality": "auto", "multi_fps": "auto",
             "suppress_ytdlp_prompt": False, "spotify_connected": False, "spotify_client_id": "",
             "show_spotify_button": True, "show_mini_bar": True, "mini_position": "right",
-            "title": "", "recent": [], "folders": [], "album_pos": {},
+            "title": "", "recent": [], "favorites": [], "album_pos": {},
             "held": [], "volumes": {}, "speeds": {}, "quick_links": [], "break_minutes": 0, "stay_signed_in": False,
             "convert_links": [],  # YouTube links that play only on YouTube: next time they go straight to the converter
             "end_mode": "upnext", "queue": [], "shuffle": {}, "yt_recent": [],
@@ -95,22 +103,35 @@ def _norm_peek_key(v) -> str:
     return "P"
 
 
-def _norm_shortcut(v) -> str:
+def _norm_shortcut(v, default: str = "Ctrl+Shift+B") -> str:
     if not isinstance(v, str):
-        return "Ctrl+Shift+B"
+        return default
     s = v.strip()
     if s == "":
         return ""
-    return s if len(s) <= 40 else "Ctrl+Shift+B"
+    return s if len(s) <= 40 else default
+
+
+def _norm_side_home(v) -> str:
+    if not isinstance(v, str):
+        return layer.HOME_URL
+    s = v.strip()
+    if not s or len(s) > 2000:
+        return layer.HOME_URL
+    if re.match(r"^https?://", s, re.I):
+        return s
+    if " " not in s and re.match(r"^[\w-]+(\.[\w-]+)+(:\d+)?(/.*)?$", s):
+        return "https://" + s
+    return layer.HOME_URL
 
 
 def _norm_side_pos(v) -> str:
     return "left" if v == "left" else "right"
-# When a video ends: YouTube's own next video, the next of your queued and saved links, or the same video again.
+# When a video ends: YouTube's own next video, the next of your queued and favorite links, or the same video again.
 # "upnext" (the default) plays the creator's own end-screen video first: YouTube's autoplay follows your whole watch
 # history (a calming video can lead to a lecture), the creator's picks keep the mood. "youtube" is autoplay only.
 END_MODES = [("Creator's picks, then YouTube's", "upnext"), ("YouTube's Up next", "youtube"),
-             ("My queue && saved links", "saved")]
+             ("My queue && favorites", "saved")]
 REPEAT_MODES = ("off", "all", "one", "shuffle")
 UP_NEXT_MODES = ("upnext", "youtube")
 VALID_END_MODES = {v for _, v in END_MODES}
@@ -255,6 +276,27 @@ def conf() -> dict:
         c["end_mode"] = "upnext"
         if "repeat" not in saved:
             c["repeat"] = "one"
+    # Lossless migration from older Saved Folders into flat Favorites (handles Anki's merged config.json where
+    # favorites defaults to [] even when meta.json still holds legacy folders).
+    if not saved.get("favorites") and isinstance(saved.get("folders"), list):
+        migrated, seen = [], set()
+        for f in saved.get("folders") or []:
+            if not isinstance(f, dict):
+                continue
+            for it in (f.get("items") or []):
+                if not isinstance(it, dict):
+                    continue
+                u = it.get("url", "").strip() if isinstance(it.get("url"), str) else ""
+                if not u or len(u) > 2000 or u in seen:
+                    continue
+                seen.add(u)
+                t = it.get("title", "").strip()[:300] if isinstance(it.get("title"), str) else ""
+                migrated.append({"url": u, "title": t})
+                if len(migrated) >= MAX_FAVORITES:
+                    break
+            if len(migrated) >= MAX_FAVORITES:
+                break
+        c["favorites"] = migrated
     return c
 
 
@@ -299,19 +341,19 @@ def _glass_bg(c: dict) -> int:
     return max(0, min(100, int(v))) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else 0
 
 
-# ---- Pages with Backdrop: Side by side = a page beside the card, drawn inside Anki's window (layer.py, any
-# computer); Behind Anki = a show in a real browser window right behind a see-through Anki (player.py, Mac) for
-# what Anki's own engine can't play (copy-protected streaming, H.264-only sites, sign-in web players).
+# ---- Pages with Backdrop (two completely independent layers) ---------------------------------------------------
+# 1. Behind Anki (_pl, player.py, Mac): a real browser window right behind a see-through Anki for copy-protected /
+#    H.264-only sites that Anki's engine can't play. Shares Backdrop's pause, volume, peek, and Break Zone.
+# 2. Side Browser (_pane, layer.py, any OS): an independent web page beside the card for looking things up while
+#    studying. Separate power, pause, and volume from Backdrop; works alongside Backdrop video and Behind Anki.
 _pl = None  # player.Player: the browser window behind Anki
-_pane = None  # layer.Layer: the page beside the card
-_pl_mode = None  # what is shown: "behind" or "side"
+_pl_mode = None  # "behind" while Behind Anki is active, else None
 _pl_behind = None  # the link playing behind Anki (kept in memory only)
-_pl_goal = None  # the last address Anki sent the page to (pages you open inside it are left alone)
-_pl_rect = None  # where the page wants it: (x, y, w, h) in page pixels
+_pl_goal = None  # the last address Anki sent Behind Anki to
+_pl_rect = None  # where Behind Anki goes: (x, y, w, h) in page pixels (full window, or card half when Side Browser is open)
 _pl_offer = None  # a link that won't play inside Anki, offered for "Play behind Anki"
 _pl_broken = False  # the browser player failed: it stays off until Anki restarts
-_pane_broken = False  # the page beside the card failed: Side by side falls back to Backdrop's own video pane
-_pl_peek = False  # peeking at the show: clicks go through Anki to it
+_pl_peek = False  # peeking at the show behind Anki: clicks go through Anki to it
 _pl_paused = False
 _pl_closing = False  # Anki is closing the browser window itself (not the user)
 _pl_browser = (0.0, None)  # (when looked up, (name, program) or None)
@@ -319,7 +361,13 @@ _pl_place_due = False
 _pl_filter = None
 _pl_reorder_at = 0.0  # when the show was last put back right behind Anki (at most every 2 s)
 _pl_last = None  # the browser process of the window closed last (a new one waits until it has quit)
-_pl_away = False  # the page waits because you left the study screens
+_pl_away = False  # Behind Anki waits because you left the study screens
+
+_pane = None  # layer.Layer: the independent Side Browser beside the card (stays alive when hidden via edge tab)
+_pane_open = False  # whether the Side Browser is currently shown (starts closed on Anki launch)
+_pane_rect = None  # where the Side Browser sits: (x, y, w, h) in page pixels
+_pane_broken = False  # Side Browser failed: stays off until Anki restarts
+_pane_signed_in = None  # stay_signed_in flag when _pane was created
 
 
 def _player_browser():
@@ -340,39 +388,49 @@ def _web_link(url) -> bool:
     return isinstance(url, str) and url.startswith(("http://", "https://"))
 
 
-def _player_want(c: dict):
-    """(mode, address) the page should show now, or (None, None)."""
+def _behind_want(c: dict):
+    """URL for Behind Anki if active, else None."""
     if getattr(mw, "col", None) is None:
-        return None, None
-    if c.get("side_by_side") and not _pane_broken:
-        playing = c.get("url") if c.get("on") else None
-        if playing and playing not in (_pl_offer, _pl_behind):
-            # Backdrop plays it itself (any site, converted if need be): its own video sits beside the card.
-            # Anki's page engine can't play most sites' video (no H.264), so their pages wouldn't.
-            return None, None
-        # Nothing playing: a page for looking things up. A link Backdrop can't play: its page, in case it plays here.
-        return "side", (playing if _web_link(playing) else layer.HOME_URL)
+        return None
     if _pl_behind and c.get("on") and c.get("url") == _pl_behind and player_available():
-        return "behind", _pl_behind
-    return None, None
-
-
-def _page_obj():
-    """What shows the page now: the layer beside the card or the browser window behind Anki."""
-    if _pl_mode == "side":
-        return _pane if _pane is not None and not _pane.closed else None
-    if _pl_mode == "behind":
-        return _pl if _pl is not None and not _pl.closed else None
+        return _pl_behind
     return None
+
+
+def _pane_want() -> bool:
+    """True while the independent Side Browser should be open on screen."""
+    return bool(getattr(mw, "col", None) is not None and _pane_open and not _pane_broken)
+
+
+def _player_want(c: dict):
+    """Back-compat wrapper: ("behind", url) when Behind Anki is active, else (None, None)."""
+    url = _behind_want(c)
+    return ("behind", url) if url else (None, None)
 
 
 def _player_state(c: dict) -> dict:
     found = _player_browser() if player.IS_MAC else None
-    obj = _page_obj()
-    info = dict(obj.info) if obj is not None else {"url": "", "title": ""}
-    return {"mode": _pl_mode, "available": bool(found and not _pl_broken), "browser": found[0] if found else "",
+    behind = _behind_want(c) is not None
+    info = dict(_pl.info) if (behind and _pl is not None and not _pl.closed) else {"url": "", "title": ""}
+    return {"mode": "behind" if behind else None, "available": bool(found and not _pl_broken),
+            "browser": found[0] if found else "",
             "title": info.get("title") or "", "url": info.get("url") or "", "paused": _pl_paused,
-            "offer": _pl_offer if _pl_offer and c.get("url") == _pl_offer and not _pl_mode else None}
+            "offer": _pl_offer if _pl_offer and c.get("url") == _pl_offer and not behind else None}
+
+
+def _pane_state(c: dict) -> dict:
+    alive = _pane is not None and not _pane.closed
+    info = dict(_pane.info) if alive else {"url": "", "title": ""}
+    open_now = bool(_pane_open and not _pane_broken)
+    return {
+        "open": open_now,
+        "alive": alive,
+        "url": info.get("url") or "",
+        "title": info.get("title") or "",
+        "home": _norm_side_home(c.get("side_browser_home")),
+        "top_inset": _top_inset() if open_now else 0,
+        "shortcut": _norm_shortcut(c.get("side_browser_shortcut"), "Ctrl+Shift+S"),
+    }
 
 
 def _player_post(fn, *args) -> None:
@@ -380,65 +438,76 @@ def _player_post(fn, *args) -> None:
 
 
 def _player_failed(e, side: bool = False) -> None:
-    global _pl_broken, _pane_broken
+    global _pl_broken, _pane_broken, _pane_open
     if side:
         _pane_broken = True
-        print(f"Backdrop: the page beside the card failed and is off until Anki restarts: {e!r}")
+        _pane_open = False
+        print(f"Backdrop: Side Browser failed and is off until Anki restarts: {e!r}")
+        _close_pane()
     else:
         _pl_broken = True
         print(f"Backdrop: the browser player failed and is off until Anki restarts: {e!r}")
-    _close_player()
-    tooltip("Backdrop couldn't show that page here." if side else
+        _close_browser()
+    tooltip("Backdrop couldn't open the Side Browser here." if side else
             "Backdrop couldn't use the browser player on this computer.", period=5000)
 
 
 def _sync_player() -> None:
-    """Show, point or close the page to match the settings. Called after every refresh and page change (never on
-    a timer)."""
+    """Sync Behind Anki and the independent Side Browser separately to match current state."""
     global _pl_mode, _pl_away
-    mode, url = _player_want(conf())
-    if mode != "behind" and _pl is not None:
-        _close_browser()
-    if mode != "side" and _pane is not None:
-        _close_pane()
-    if not mode:
+    c = conf()
+    on_screen = mw.state in ("review", "overview")
+
+    # 1. Behind Anki (independent of Side Browser)
+    behind_url = _behind_want(c)
+    if behind_url:
+        _sync_browser(behind_url, on_screen)
+        if _pl is not None and not _pl.closed and (not on_screen) != _pl_away:
+            _pl_away = not on_screen
+            if not _pl_paused:
+                _pl.media(pause=_pl_away)
+    else:
+        if _pl is not None:
+            _close_browser()
         _pl_mode = None
         _pl_away = False
-        return
-    on_screen = mw.state in ("review", "overview")
-    if mode == "side":
-        _sync_pane(url, on_screen)
-    else:
-        _sync_browser(url, on_screen)
-    if _page_obj() is not None and (not on_screen) != _pl_away:
-        # Off the study screens Anki covers the page: its video waits there, as Backdrop's own video does,
-        # and goes on when you're back (unless you paused it).
-        _pl_away = not on_screen
-        if not _pl_paused:
-            _page_obj().media(pause=_pl_away)
+
+    # 2. Side Browser (independent of Backdrop / Behind Anki; hides during Break Zone and off study screens)
+    _sync_pane(c, on_screen and not _break_mode)
 
 
-def _sync_pane(url: str, on_screen: bool) -> None:
-    global _pane, _pl_mode, _pl_goal, _pl_paused
+def _sync_pane(c: dict, can_show: bool) -> None:
+    global _pane, _pane_signed_in
     try:
+        want = _pane_want()
+        if not want:
+            if _pane is not None and not _pane.closed:
+                _pane.hide()  # instant hide: keeps page alive in memory until × close
+            return
+        signed_in = bool(c.get("stay_signed_in"))
+        if _pane is not None and not _pane.closed and _pane_signed_in is not None and _pane_signed_in != signed_in:
+            # Stay signed in changed: rebuild the view on the matching profile at its current address.
+            cur_url = _pane.info.get("url") or _norm_side_home(c.get("side_browser_home"))
+            _close_pane()
+            if not _web_link(cur_url):
+                cur_url = _norm_side_home(c.get("side_browser_home"))
+        else:
+            cur_url = _norm_side_home(c.get("side_browser_home"))
         if _pane is None or _pane.closed:
-            if not on_screen:
-                return  # opens when you're back on a card or deck screen
+            if not can_show:
+                return  # creates when you're on a study screen
             _pane = layer.new_layer(mw.web.parentWidget(), _browse_profile(), None)
+            _pane_signed_in = signed_in
             me = _pane
-            # Only the page that is open now speaks: a closed one's late messages are ignored.
             _pane.on_event = lambda kind, data, me=me: _on_pane_event(kind, data) if me is _pane else None
-            _pl_paused = False
-            _pane.media(volume=_player_vol(), peek=_norm_peek_key(conf().get("peek_key", "P")) or "P")
+            # Only pass peek key so Esc / peek key outside text boxes returns focus to the card (never touch volume/pause).
+            _pane.media(peek=_norm_peek_key(c.get("peek_key", "P")))
             _pane.set_mode("side")
-            _pane.navigate(url)
-            _pl_goal = url
+            _pane.navigate(cur_url)
             _watch_window()
-        elif url != _pl_goal:
-            _pane.navigate(url)
-            _pl_goal = url
-        _pl_mode = "side"
-        _pane.setVisible(on_screen and _pl_rect is not None)
+        else:
+            _pane.media(peek=_norm_peek_key(c.get("peek_key", "P")))
+        _pane.setVisible(bool(can_show and _pane_rect is not None))
         _place_player()
     except Exception as e:  # noqa: BLE001
         _player_failed(e, side=True)
@@ -463,7 +532,7 @@ def _sync_browser(url: str, on_screen: bool) -> None:
             _pl.on_event = lambda kind, data, me=me: _on_player_event(kind, data) if me is _pl else None
             _pl.peek_key = _norm_peek_key(conf().get("peek_key", "P")) or "P"
             _pl_paused = False
-            _pl_mode = "behind"  # where it goes: right behind the whole page
+            _pl_mode = "behind"
             _pl.start(url, _player_bounds() or _player_guess())
             _pl_goal = url
             _watch_window()
@@ -480,9 +549,12 @@ def _sync_browser(url: str, on_screen: bool) -> None:
 
 
 def _close_browser(wait: bool = False) -> None:
-    global _pl, _pl_peek, _pl_closing, _pl_last
+    global _pl, _pl_mode, _pl_goal, _pl_rect, _pl_peek, _pl_closing, _pl_last, _pl_away
     p, _pl = _pl, None
+    _pl_mode = _pl_goal = None
+    _pl_rect = None
     _pl_peek = False
+    _pl_away = False
     if p is not None and p.proc is not None:
         _pl_last = p.proc
     if p is not None and not p.closed:
@@ -498,8 +570,10 @@ def _close_browser(wait: bool = False) -> None:
 
 
 def _close_pane() -> None:
-    global _pane
+    global _pane, _pane_rect, _pane_signed_in
     p, _pane = _pane, None
+    _pane_rect = None
+    _pane_signed_in = None
     if p is not None:
         try:
             p.close_layer()
@@ -508,22 +582,51 @@ def _close_pane() -> None:
 
 
 def _close_player(wait: bool = False) -> None:
-    global _pl_mode, _pl_goal, _pl_rect, _pl_away
+    global _pane_open
+    _pane_open = False
     _close_browser(wait=wait)
     _close_pane()
-    _pl_mode = _pl_goal = None
-    _pl_rect = None
-    _pl_away = False
+
+
+def toggle_side_browser(open_state: bool = None) -> None:
+    """Instant hide/show toggle for the independent Side Browser (keeps page alive while hidden)."""
+    global _pane_open
+    if _pane_broken:
+        tooltip("Side Browser stopped working earlier — restart Anki to use it again.", period=4000)
+        return
+    if mw.state not in ("review", "overview"):
+        if open_state is not False:
+            tooltip("Open a deck or start studying to use the Side Browser.", period=3500)
+        return
+    want = (not _pane_open) if open_state is None else bool(open_state)
+    if want == _pane_open:
+        return
+    _pane_open = want
+    if not _pane_open and _pane is not None and not _pane.closed:
+        _pane.hide()
+        if hasattr(getattr(mw, "web", None), "setFocus"):
+            mw.web.setFocus()
+    refresh()
+
+
+def close_side_browser() -> None:
+    """Close and unload the Side Browser (frees RAM, stops audio, next open starts at Home)."""
+    global _pane_open
+    _pane_open = False
+    _close_pane()
+    if hasattr(getattr(mw, "web", None), "setFocus"):
+        mw.web.setFocus()
+    refresh()
 
 
 def _page_gone(mode) -> None:
-    """The page went away by itself (window closed, crashed): its mode ends with it."""
-    global _pl_behind
+    """Behind Anki or Side Browser went away by itself (window closed, crashed): end only that one."""
+    global _pl_behind, _pane_open
     if mode == "behind":
         _pl_behind = None
         save(on=False)
     elif mode == "side":
-        save(side_by_side=False)
+        _pane_open = False
     refresh()
 
 
@@ -531,11 +634,11 @@ def _on_pane_event(kind: str, data) -> None:
     if _pane is None:
         return
     if kind == "crashed":
-        _close_player()
-        tooltip("The page beside the card stopped working, so Backdrop closed it.", period=4000)
+        _close_pane()
+        tooltip("The Side Browser stopped working and was closed.", period=4000)
         _page_gone("side")
     elif kind == "info" and mw.state in ("review", "overview"):
-        mw.web.eval("window.backdrop && backdrop.playerInfo(%s)" % json.dumps(data).replace("</", "<\\/"))
+        mw.web.eval("window.backdrop && backdrop.paneInfo(%s)" % json.dumps(data).replace("</", "<\\/"))
     elif kind == "key" and data == "down":
         mw.web.setFocus()  # Esc or P in the page: the keys go back to the card
 
@@ -544,10 +647,9 @@ def _on_player_event(kind: str, data) -> None:
     global _pl_closing
     p = _pl
     if kind == "closed":
-        if p is not None and p.closed:  # you closed its window (or it crashed): the mode ends with it
-            mode = _pl_mode
-            _close_player()
-            _page_gone(mode)
+        if p is not None and p.closed:  # you closed its window (or it crashed): Behind Anki ends, Side Browser stays
+            _close_browser()
+            _page_gone("behind")
         _pl_closing = False
         return
     if p is None:
@@ -573,11 +675,11 @@ def _on_player_event(kind: str, data) -> None:
 
 
 def _player_pause(paused: bool) -> None:
+    """Pause/resume Behind Anki only (never touches the independent Side Browser)."""
     global _pl_paused
-    obj = _page_obj()
-    if obj is not None and bool(paused) != _pl_paused:
+    if _pl is not None and not _pl.closed and bool(paused) != _pl_paused:
         _pl_paused = bool(paused)
-        obj.media(pause=_pl_paused)
+        _pl.media(pause=_pl_paused)
 
 
 def _player_title(info) -> None:
@@ -600,14 +702,14 @@ def _player_vol() -> float:
 
 
 def _player_volume() -> None:
-    obj = _page_obj()
-    if obj is not None:
-        obj.media(volume=_player_vol())
+    """Set Behind Anki volume only (never touches the independent Side Browser)."""
+    if _pl is not None and not _pl.closed:
+        _pl.media(volume=_player_vol())
 
 
 def _top_inset() -> float:
     """How far a toolbar floating over the top of the page reaches down it (Onigiri draws Anki's top bar over
-    the page), in page pixels: the page beside the card starts below it."""
+    the page), in page pixels: the Side Browser starts below it."""
     try:
         from aqt.qt import QPoint
         tb = getattr(mw, "toolbarWeb", None)
@@ -629,7 +731,7 @@ def _player_guess() -> dict:
 
 
 def _player_bounds():
-    """The browser window's place on screen, right behind the page (None until the page says where it is)."""
+    """Behind Anki's place on screen (full page, or the card half when Side Browser is open)."""
     if _pl_rect is None or getattr(mw, "web", None) is None:
         return None
     from aqt.qt import QPoint
@@ -643,12 +745,12 @@ def _player_bounds():
 
 
 def _pane_geometry():
-    """The page beside the card, inside Anki's window (where the page's pane wants it)."""
-    if _pl_rect is None:
+    """The Side Browser's geometry inside Anki's window (where #bd-pane .bd-phole sits)."""
+    if _pane_rect is None or getattr(mw, "web", None) is None:
         return None
     from aqt.qt import QRect
     g = mw.web.geometry()
-    x, y, w, h = _pl_rect
+    x, y, w, h = _pane_rect
     zf = mw.web.zoomFactor() or 1.0
     return QRect(round(g.x() + x * zf), round(g.y() + y * zf), round(w * zf), round(h * zf))
 
@@ -656,7 +758,7 @@ def _pane_geometry():
 def _place_player() -> None:
     global _pl_place_due
     _pl_place_due = False
-    if _pane is not None and not _pane.closed:
+    if _pane is not None and not _pane.closed and _pane_open and not _break_mode:
         r = _pane_geometry()
         if r is not None:
             if r != _pane.geometry():
@@ -758,13 +860,9 @@ def _watch_window() -> None:
 
 
 def _offer_behind(url: str, msg: str) -> None:
-    """A link that won't play inside Anki: offer the browser player (or say how to get one)."""
+    """A link that won't play inside Anki: offer Behind Anki (never hijacks the independent Side Browser)."""
     global _pl_offer
-    if conf().get("side_by_side") and _web_link(url) and not _pane_broken:
-        _pl_offer = url  # its page opens beside the card (↗ there hands it to your browser)
-        tooltip(msg + " Its page opens beside the card instead.", period=6000)
-        refresh()
-    elif player_available():
+    if player_available():
         _pl_offer = url
         tooltip(msg + " Use <b>Play behind Anki</b> in Backdrop's panel to watch it in your browser instead.",
                 period=7000)
@@ -776,13 +874,13 @@ def _offer_behind(url: str, msg: str) -> None:
 
 
 def play_behind(url: str) -> None:
-    """Play a link in the browser behind Anki (and remember it in Recent like any link)."""
+    """Play a link in the browser behind Anki (leaves the independent Side Browser untouched)."""
     global _pl_behind, _pl_offer
     if not _web_link(url) or not player_available():
         return
     url = url.strip()
     if conf().get("side_by_side"):
-        save(side_by_side=False)
+        save(side_by_side=False)  # Behind Anki plays behind the card, not docked as a side video
     if conf().get("url") != url or not conf().get("on"):
         play_url(url)
     _pl_behind = url
@@ -790,25 +888,68 @@ def play_behind(url: str) -> None:
     refresh()
 
 
-def _player_go(text: str) -> None:
-    """The search box above the page beside the card: a link opens, anything else is searched."""
-    from urllib.parse import quote_plus
+def _pane_search_url(query: str) -> str:
+    home = _norm_side_home(conf().get("side_browser_home")).lower()
+    if "duckduckgo.com" in home:
+        return "https://duckduckgo.com/?q=" + quote_plus(query)
+    return "https://www.google.com/search?q=" + quote_plus(query)
+
+
+def _pane_go(text: str) -> None:
+    """The address/search bar in the Side Browser: a link opens, anything else searches Google (or DuckDuckGo)."""
     t = (text or "").strip()
-    obj = _page_obj()
-    if not t or obj is None:
+    if not t or _pane is None or _pane.closed:
         return
     if re.match(r"^https?://", t, re.I):
         url = t
     elif " " not in t and re.match(r"^[\w-]+(\.[\w-]+)+(:\d+)?(/.*)?$", t):
         url = "https://" + t
     else:
-        url = "https://duckduckgo.com/?q=" + quote_plus(t)
-    obj.navigate(url)
+        url = _pane_search_url(t)
+    _pane.navigate(url)
 
 
 def _player_cmd(msg: dict) -> None:
-    global _pl_rect, _pl_peek, _pl_behind
+    global _pl_rect, _pane_rect, _pl_peek, _pl_behind
     act = msg.get("act")
+    # ---- Independent Side Browser actions ----
+    if act == "pane_toggle":
+        open_val = msg.get("open")
+        toggle_side_browser(open_val if isinstance(open_val, bool) else None)
+        return
+    if act == "pane_close":
+        close_side_browser()
+        return
+    if act == "pane_resizing":
+        if _pane is not None and not _pane.closed:
+            layer.set_widget_pass_clicks(_pane, bool(msg.get("on")))
+        return
+    if act == "pane_rect":
+        try:
+            r = tuple(float(msg[k]) for k in ("x", "y", "w", "h"))
+        except (KeyError, TypeError, ValueError):
+            return
+        if all(math.isfinite(v) for v in r) and r[2] > 20 and r[3] > 20:
+            _pane_rect = r
+            _place_soon()
+        return
+    if act in ("pane_back", "pane_forward", "pane_home", "pane_go", "pane_external"):
+        if _pane is None or _pane.closed:
+            return
+        if act in ("pane_back", "pane_forward"):
+            _pane.history(-1 if act == "pane_back" else 1)
+        elif act == "pane_home":
+            _pane.navigate(_norm_side_home(conf().get("side_browser_home")))
+        elif act == "pane_go":
+            _pane_go(msg.get("text"))
+        elif act == "pane_external":
+            from aqt.qt import QDesktopServices, QUrl
+            at = (_pane.info.get("url") or _norm_side_home(conf().get("side_browser_home"))).strip()
+            if _web_link(at):
+                QDesktopServices.openUrl(QUrl(at))
+        return
+
+    # ---- Behind Anki actions ----
     if act == "rect":
         try:
             r = tuple(float(msg[k]) for k in ("x", "y", "w", "h"))
@@ -828,29 +969,15 @@ def _player_cmd(msg: dict) -> None:
         _pl_peek = bool(msg.get("on")) and _pl_mode == "behind" and _pl is not None
         seethrough.ignore_mouse(_pl_peek)
         return
-    obj = _page_obj()
-    if obj is None:
+    if _pl is None or _pl.closed:
         return
     if act == "close":
-        if _pl_mode == "side":
-            apply({"side_by_side": False})
-        else:
-            _pl_behind = None
-            apply({"on": False})
-    elif act in ("back", "forward"):
-        obj.history(-1 if act == "back" else 1)
-    elif act == "go":
-        _player_go(msg.get("text"))
+        _pl_behind = None
+        apply({"on": False})
     elif act == "pause":
-        save(paused=not _pl_paused)  # one pause for Backdrop and the page
+        save(paused=not _pl_paused)
         _player_pause(not _pl_paused)
         refresh()
-    elif act == "external" and _pl_mode == "side":
-        # A page Anki's engine can't play (copy-protected or H.264-only video): your own browser opens it.
-        from aqt.qt import QDesktopServices, QUrl
-        at = (obj.info.get("url") or _pl_goal or "").strip()
-        if _web_link(at):
-            QDesktopServices.openUrl(QUrl(at))
 
 
 _signin_profile = None
@@ -1218,31 +1345,20 @@ def active_urls(c: dict = None) -> list:
     return out
 
 
-def _sanitize_folders(raw) -> list:
+def _sanitize_favorites(raw) -> list:
     if not isinstance(raw, list):
         return []
-    out, seen_names = [], set()
-    for f in raw:
-        if not isinstance(f, dict):
+    out, seen_urls = [], set()
+    for it in raw:
+        if not isinstance(it, dict):
             continue
-        name = (f.get("name") or "").strip()[:40] if isinstance(f.get("name"), str) else ""
-        if not name or name.lower() in seen_names:
+        u = it.get("url", "").strip() if isinstance(it.get("url"), str) else ""
+        if not u or len(u) > 2000 or u in seen_urls:
             continue
-        seen_names.add(name.lower())
-        items, seen_urls = [], set()
-        for it in (f.get("items") or []):
-            if not isinstance(it, dict):
-                continue
-            u = it.get("url", "").strip() if isinstance(it.get("url"), str) else ""
-            if not u or len(u) > 2000 or u in seen_urls:
-                continue
-            seen_urls.add(u)
-            t = it.get("title", "").strip()[:300] if isinstance(it.get("title"), str) else ""
-            items.append({"url": u, "title": t})
-            if len(items) >= MAX_FOLDER_ITEMS:
-                break
-        out.append({"name": name, "items": items})
-        if len(out) >= MAX_FOLDERS:
+        seen_urls.add(u)
+        t = it.get("title", "").strip()[:300] if isinstance(it.get("title"), str) else ""
+        out.append({"url": u, "title": t})
+        if len(out) >= MAX_FAVORITES:
             break
     return out
 
@@ -1257,10 +1373,9 @@ def _recent_title(c: dict, url: str) -> str:
     for r in c.get("recent") or []:
         if r.get("url") == url and r.get("title"):
             return r.get("title", "")
-    for f in _sanitize_folders(c.get("folders")):
-        for it in f["items"]:
-            if it["url"] == url and it["title"]:
-                return it["title"]
+    for it in _sanitize_favorites(c.get("favorites")):
+        if it["url"] == url and it["title"]:
+            return it["title"]
     return ""
 
 
@@ -1278,140 +1393,74 @@ def _remember_recent(c: dict, url: str, title: str = "") -> list:
     return ([{"url": url, "title": title}] + rest)[:5]
 
 
-def create_folder(name: str) -> bool:
-    name = (name or "").strip()[:40] if isinstance(name, str) else ""
-    if not name:
+def is_favorite(url: str, c: dict = None) -> bool:
+    u = (url or "").strip() if isinstance(url, str) else ""
+    if not u:
         return False
-    c = conf()
-    folders = _sanitize_folders(c.get("folders"))
-    if any(f["name"].lower() == name.lower() for f in folders) or len(folders) >= MAX_FOLDERS:
-        return False
-    folders.append({"name": name, "items": []})
-    save(folders=folders)
-    return True
+    return any(it["url"] == u for it in _sanitize_favorites((c or conf()).get("favorites")))
 
 
-def delete_folder(name: str) -> bool:
-    name = (name or "").strip() if isinstance(name, str) else ""
-    if not name:
-        return False
-    c = conf()
-    folders = _sanitize_folders(c.get("folders"))
-    kept = [f for f in folders if f["name"].lower() != name.lower()]
-    if len(kept) == len(folders):
-        return False
-    save(folders=kept)
-    return True
-
-
-def rename_folder(old_name: str, new_name: str) -> bool:
-    old_name = (old_name or "").strip() if isinstance(old_name, str) else ""
-    new_name = (new_name or "").strip()[:40] if isinstance(new_name, str) else ""
-    if not old_name or not new_name:
-        return False
-    c = conf()
-    folders = _sanitize_folders(c.get("folders"))
-    target = next((f for f in folders if f["name"].lower() == old_name.lower()), None)
-    if target is None:
-        return False
-    if any(f is not target and f["name"].lower() == new_name.lower() for f in folders):
-        return False
-    target["name"] = new_name
-    save(folders=folders)
-    return True
-
-
-def move_folder_item(src_folder: str, dst_folder: str, url: str) -> bool:
-    src_folder = (src_folder or "").strip() if isinstance(src_folder, str) else ""
-    dst_folder = (dst_folder or "").strip()[:40] if isinstance(dst_folder, str) else ""
+def add_favorite(url: str, title: str = "") -> bool:
     url = (url or "").strip() if isinstance(url, str) else ""
-    if not src_folder or not dst_folder or not url or src_folder.lower() == dst_folder.lower():
+    if not url or len(url) > 2000:
         return False
     c = conf()
-    folders = _sanitize_folders(c.get("folders"))
-    src = next((f for f in folders if f["name"].lower() == src_folder.lower()), None)
-    if src is None:
-        return False
-    item = next((it for it in src["items"] if it["url"] == url), None)
-    if item is None:
-        return False
-    dst = next((f for f in folders if f["name"].lower() == dst_folder.lower()), None)
-    if dst is None:
-        if len(folders) >= MAX_FOLDERS:
-            return False
-        dst = {"name": dst_folder, "items": []}
-        folders.append(dst)
-    if not any(it["url"] == url for it in dst["items"]):
-        if len(dst["items"]) >= MAX_FOLDER_ITEMS:
-            return False
-        dst["items"].insert(0, item)
-    src["items"] = [it for it in src["items"] if it["url"] != url]
-    save(folders=folders)
-    return True
-
-
-def save_to_folder(folder_name: str, url: str, title: str = "") -> bool:
-    folder_name = (folder_name or "").strip()[:40] if isinstance(folder_name, str) else ""
-    url = (url or "").strip() if isinstance(url, str) else ""
-    if not folder_name or not url or len(url) > 2000:
-        return False
-    c = conf()
-    folders = _sanitize_folders(c.get("folders"))
+    favs = _sanitize_favorites(c.get("favorites"))
     title = (title.strip()[:300] if isinstance(title, str) else "") or _recent_title(c, url)
-    target = next((f for f in folders if f["name"].lower() == folder_name.lower()), None)
-    if target is None:
-        if len(folders) >= MAX_FOLDERS:
-            return False
-        target = {"name": folder_name, "items": []}
-        folders.append(target)
-    existing = next((it for it in target["items"] if it["url"] == url), None)
+    existing = next((it for it in favs if it["url"] == url), None)
     if existing is not None:
         if title and not existing["title"]:
             existing["title"] = title
-    else:
-        if len(target["items"]) >= MAX_FOLDER_ITEMS:
-            return False
-        target["items"].insert(0, {"url": url, "title": title})
-    save(folders=folders)
+            save(favorites=favs)
+            return True
+        return False
+    if len(favs) >= MAX_FAVORITES:
+        return False
+    favs.insert(0, {"url": url, "title": title})
+    save(favorites=favs)
     return True
 
 
-def rename_saved(folder_name: str, url: str, title: str) -> bool:
-    """Give a saved link your own name; the same link in Recent and Now Playing shows it too."""
-    folder_name = (folder_name or "").strip() if isinstance(folder_name, str) else ""
+def remove_favorite(url: str) -> bool:
     url = (url or "").strip() if isinstance(url, str) else ""
-    title = " ".join(title.split())[:120] if isinstance(title, str) else ""
-    if not folder_name or not url or not title:
+    if not url:
         return False
     c = conf()
-    folders = _sanitize_folders(c.get("folders"))
-    f = next((f for f in folders if f["name"].lower() == folder_name.lower()), None)
-    it = next((it for it in f["items"] if it["url"] == url), None) if f else None
+    favs = _sanitize_favorites(c.get("favorites"))
+    kept = [it for it in favs if it["url"] != url]
+    if len(kept) == len(favs):
+        return False
+    save(favorites=kept)
+    return True
+
+
+def toggle_favorite(url: str, title: str = "") -> bool:
+    """Toggle a link in Favorites; returns True if now favorited, False if removed."""
+    url = (url or "").strip() if isinstance(url, str) else ""
+    if not url or len(url) > 2000:
+        return False
+    if is_favorite(url):
+        remove_favorite(url)
+        return False
+    add_favorite(url, title)
+    return True
+
+
+def rename_favorite(url: str, title: str) -> bool:
+    """Give a favorite link your own name; the same link in Recent and Now Playing shows it too."""
+    url = (url or "").strip() if isinstance(url, str) else ""
+    title = " ".join(title.split())[:120] if isinstance(title, str) else ""
+    if not url or not title:
+        return False
+    c = conf()
+    favs = _sanitize_favorites(c.get("favorites"))
+    it = next((x for x in favs if x["url"] == url), None)
     if it is None:
         return False
     it["title"] = title
     recent = [{**r, "title": title} if r.get("url") == url else r for r in c.get("recent") or []]
-    save(folders=folders, recent=recent, **({"title": title} if c.get("url") == url else {}))
+    save(favorites=favs, recent=recent, **({"title": title} if c.get("url") == url else {}))
     return True
-
-
-def remove_from_folder(folder_name: str, url: str) -> bool:
-    folder_name = (folder_name or "").strip() if isinstance(folder_name, str) else ""
-    url = (url or "").strip() if isinstance(url, str) else ""
-    if not folder_name or not url:
-        return False
-    c = conf()
-    folders = _sanitize_folders(c.get("folders"))
-    changed = False
-    for f in folders:
-        if f["name"].lower() == folder_name.lower():
-            before = len(f["items"])
-            f["items"] = [it for it in f["items"] if it["url"] != url]
-            changed = len(f["items"]) != before
-            break
-    if changed:
-        save(folders=folders)
-    return changed
 
 
 def _norm_url(url: str) -> str:
@@ -1553,12 +1602,12 @@ def _repeat_mode(c: dict, url: str) -> str:
 
 
 def _random_saved(c: dict, url: str) -> dict:
-    """Shuffle for a single video: a random link from the folder it's saved in (else Recent), not one played lately."""
+    """Shuffle for a single video: a random link from Favorites (else Recent), not one played lately."""
     import random
     playing = set(active_urls(c))
     lately = {u for u, _ in _play_history[-10:]}
-    pools = [f["items"] for f in _sanitize_folders(c.get("folders")) if any(it["url"] == url for it in f["items"])]
-    pools.append([r for r in (c.get("recent") or []) if isinstance(r, dict) and isinstance(r.get("url"), str)])
+    favs = _sanitize_favorites(c.get("favorites"))
+    pools = ([favs] if favs else []) + [[r for r in (c.get("recent") or []) if isinstance(r, dict) and isinstance(r.get("url"), str)]]
     for items in pools:
         fresh = [it for it in items if it["url"] != url and it["url"] not in playing and it["url"] not in lately]
         cands = fresh or [it for it in items if it["url"] != url and it["url"] not in playing]
@@ -1569,10 +1618,10 @@ def _random_saved(c: dict, url: str) -> dict:
 
 
 def _next_saved(c: dict, url: str) -> dict:
-    """The link after this one in the folder it's saved in (else in Recent), skipping ones already playing."""
+    """The link after this one in Favorites (else in Recent), skipping ones already playing."""
     playing = set(active_urls(c))
-    lists = [f["items"] for f in _sanitize_folders(c.get("folders")) if any(it["url"] == url for it in f["items"])]
-    lists.append([r for r in (c.get("recent") or []) if isinstance(r, dict) and isinstance(r.get("url"), str)])
+    favs = _sanitize_favorites(c.get("favorites"))
+    lists = ([favs] if favs else []) + [[r for r in (c.get("recent") or []) if isinstance(r, dict) and isinstance(r.get("url"), str)]]
     for items in lists:
         urls = [it["url"] for it in items]
         if url not in urls:
@@ -1860,7 +1909,7 @@ def state(plate: bool) -> dict:
     s["card_scale"] = _norm_card_scale(c.get("card_scale", CARD_SCALE_DEFAULT))
     s["side_position"] = _norm_side_pos(c.get("side_position"))
     s["peek_key"] = _norm_peek_key(c.get("peek_key", "P"))
-    s["folders"] = _sanitize_folders(c.get("folders"))
+    s["favorites"] = _sanitize_favorites(c.get("favorites"))
     s["urls"] = urls
     s["muted"] = [u for u in (c.get("muted") or []) if isinstance(u, str) and u in urls]
     s["held"] = [u for u in (c.get("held") or []) if isinstance(u, str) and u in urls]  # videos paused on their own
@@ -1876,10 +1925,11 @@ def state(plate: bool) -> dict:
         c["quality"], max(1, len(urls)), multi_fps=_fps_choice(c),
         fps_list=live.active_fps(urls) if c["on"] else None,
     )
-    mode, _addr = _player_want(c)
-    s.update(on=bool(c["on"] and urls and not mode), plate=plate, lite=software_rendering(), streams=[])
-    s["player"] = {**_player_state(c), "mode": mode, "top_inset": _top_inset() if mode == "side" else 0}
-    if mode:
+    behind_url = _behind_want(c)
+    s.update(on=bool(c["on"] and urls and not behind_url), plate=plate, lite=software_rendering(), streams=[])
+    s["player"] = _player_state(c)
+    s["pane"] = _pane_state(c)
+    if behind_url:
         s["picture"] = True  # "Hide picture (keep sound)" belongs to Backdrop's own video
     s["glass_bg"] = _glass_bg(c)
     s["resize_cards"] = bool(c.get("resize_cards"))
@@ -3102,6 +3152,7 @@ def open_spotify_queue_setup() -> None:
     global _spotify_queue_dialog
     if _spotify_queue_dialog is not None:
         try:
+            seethrough.allow_on_fullscreen_space(_spotify_queue_dialog)
             _spotify_queue_dialog.raise_()
             _spotify_queue_dialog.activateWindow()
             return
@@ -3109,6 +3160,7 @@ def open_spotify_queue_setup() -> None:
             _spotify_queue_dialog = None
     _spotify_queue_dialog = SpotifyQueueSetupDialog(mw)
     _spotify_queue_dialog.show()
+    seethrough.allow_on_fullscreen_space(_spotify_queue_dialog)
     _spotify_queue_dialog.raise_()
     _spotify_queue_dialog.activateWindow()
 
@@ -3425,15 +3477,14 @@ def set_title(title: str, url: str = None) -> None:
     c = conf()
     target = url or c["url"]
     changes = {"recent": [{**r, "title": title} if r.get("url") == target else r for r in c["recent"]]}
-    folders = _sanitize_folders(c.get("folders"))
-    folder_changed = False
-    for f in folders:
-        for it in f["items"]:
-            if it["url"] == target and it["title"] != title:
-                it["title"] = title
-                folder_changed = True
-    if folder_changed:
-        changes["folders"] = folders
+    favs = _sanitize_favorites(c.get("favorites"))
+    fav_changed = False
+    for it in favs:
+        if it["url"] == target and it["title"] != title:
+            it["title"] = title
+            fav_changed = True
+    if fav_changed:
+        changes["favorites"] = favs
     if target == c["url"]:
         changes["title"] = title
     save(**changes)
@@ -3495,9 +3546,9 @@ def check_frame(url: str) -> None:
 
 
 def _saved_links(c: dict) -> set:
-    """Links in the Recent list and folders: the only ones whose live status is looked up."""
+    """Links in Recent and Favorites: the only ones whose live status is looked up."""
     links = {r.get("url") for r in c.get("recent") or [] if isinstance(r, dict)}
-    links |= {it["url"] for f in _sanitize_folders(c.get("folders")) for it in f["items"]}
+    links |= {it["url"] for it in _sanitize_favorites(c.get("favorites"))}
     return {u for u in links if isinstance(u, str)}
 
 
@@ -3898,30 +3949,23 @@ def apply(changes: dict) -> None:
         if not c.get("on") and (c.get("url") or "").strip() == forgot_recent:
             forget_changes.update(url="", urls=[], title="")
         save(**forget_changes)
-    folder_changed = False
-    if isinstance(changes.get("create_folder"), str):
-        folder_changed = create_folder(changes["create_folder"]) or folder_changed
-    if isinstance(changes.get("delete_folder"), str):
-        folder_changed = delete_folder(changes["delete_folder"]) or folder_changed
-    save_item = changes.get("save_item")
-    if isinstance(save_item, dict):
-        folder_changed = save_to_folder(
-            save_item.get("folder", ""), save_item.get("url", ""), save_item.get("title", "")
-        ) or folder_changed
-    rename_item = changes.get("rename_item")
-    if isinstance(rename_item, dict):
-        folder_changed = rename_saved(
-            rename_item.get("folder", ""), rename_item.get("url", ""), rename_item.get("title", "")
-        ) or folder_changed
-    unsave_item = changes.get("unsave_item")
-    if isinstance(unsave_item, dict):
-        folder_changed = remove_from_folder(
-            unsave_item.get("folder", ""), unsave_item.get("url", "")
-        ) or folder_changed
+    fav_changed = False
+    tog_fav = changes.get("toggle_favorite")
+    if isinstance(tog_fav, dict):
+        u_fav = (tog_fav.get("url") or "").strip() if isinstance(tog_fav.get("url"), str) else ""
+        if u_fav:
+            toggle_favorite(u_fav, tog_fav.get("title", "") if isinstance(tog_fav.get("title"), str) else "")
+            fav_changed = True
+    rem_fav = changes.get("remove_favorite")
+    if isinstance(rem_fav, str) and rem_fav.strip():
+        fav_changed = remove_favorite(rem_fav) or fav_changed
+    ren_fav = changes.get("rename_favorite")
+    if isinstance(ren_fav, dict):
+        fav_changed = rename_favorite(ren_fav.get("url", ""), ren_fav.get("title", "")) or fav_changed
     flags = {k: v for k, v in changes.items()
              if k in ("on", "paused", "picture", "panel", "true_transparency", "auto_scale",
                       "fill_screen", "side_by_side", "show_spotify_button", "show_mini_bar",
-                      "resize_cards") and isinstance(v, bool)}
+                      "resize_cards", "stay_signed_in") and isinstance(v, bool)}
     if flags.get("on"):
         flags["paused"] = False
     if flags.get("on") is False:
@@ -3950,7 +3994,7 @@ def apply(changes: dict) -> None:
             extra["url"] = kept[0]
             extra["muted"] = [u for u in (c0.get("muted") or []) if u in kept]
             extra["held"] = [u for u in (c0.get("held") or []) if u in kept]
-            tooltip(f"Side by side supports up to {MAX_SIDE_STREAMS} videos — trimmed the extra stream.", period=4000)
+            tooltip(f"Dock video to side supports up to {MAX_SIDE_STREAMS} videos — trimmed the extra stream.", period=4000)
     if isinstance(changes.get("muted"), list):
         active = set(extra.get("urls") or active_urls())
         extra["muted"] = [u for u in changes["muted"] if isinstance(u, str) and u in active][:MAX_STREAMS]
@@ -3972,17 +4016,31 @@ def apply(changes: dict) -> None:
             kept_s = {u: v for u, v in old_s.items() if u not in got_s and isinstance(u, str)}
             extra["speeds"] = dict(list({**kept_s, **got_s}.items())[-50:])
     if "side_position" in changes and isinstance(changes["side_position"], str) and changes["side_position"] in ("left", "right"):
+        if changes["side_position"] != conf().get("side_position"):
+            globals()["_pane_rect"] = None  # wait for JS's updated rect on the new side before showing (no flash)
         extra["side_position"] = changes["side_position"]
+    if "side_browser_home" in changes and isinstance(changes["side_browser_home"], str):
+        extra["side_browser_home"] = _norm_side_home(changes["side_browser_home"])
     if "mini_position" in changes and isinstance(changes["mini_position"], str) and changes["mini_position"] in ("left", "right"):
         extra["mini_position"] = changes["mini_position"]
+    if "end_mode" in changes and isinstance(changes["end_mode"], str) and changes["end_mode"] in VALID_END_MODES:
+        extra["end_mode"] = changes["end_mode"]
     if "peek_key" in changes and isinstance(changes["peek_key"], str):
         extra["peek_key"] = _norm_peek_key(changes["peek_key"])
     if "dialog_shortcut" in changes and isinstance(changes["dialog_shortcut"], str):
-        extra["dialog_shortcut"] = _norm_shortcut(changes["dialog_shortcut"])
+        extra["dialog_shortcut"] = _norm_shortcut(changes["dialog_shortcut"], "Ctrl+Shift+B")
         act = globals().get("action")
         if act is not None and hasattr(act, "setShortcut"):
             try:
                 act.setShortcut(extra["dialog_shortcut"])
+            except Exception:
+                pass
+    if "side_browser_shortcut" in changes and isinstance(changes["side_browser_shortcut"], str):
+        extra["side_browser_shortcut"] = _norm_shortcut(changes["side_browser_shortcut"], "Ctrl+Shift+S")
+        sact = globals().get("side_action")
+        if sact is not None and hasattr(sact, "setShortcut"):
+            try:
+                sact.setShortcut(extra["side_browser_shortcut"])
             except Exception:
                 pass
     if changes.get("break_minutes") in BREAK_MINUTES and not isinstance(changes.get("break_minutes"), bool):
@@ -4003,23 +4061,15 @@ def apply(changes: dict) -> None:
     save(**flags, **numbers, **extra)
     if "volume" in numbers:
         _player_volume()
-    if _dialog is not None:
-        for key in ("true_transparency", "side_by_side", "auto_scale", "fill_screen", "show_spotify_button", "show_mini_bar",
-                    "resize_cards"):
-            if key in flags:
-                cb = getattr(_dialog, key)
-                cb.blockSignals(True)
-                cb.setChecked(bool(conf().get(key)))
-                cb.blockSignals(False)
-        if "auto_scale" in flags or "card_scale" in extra:
-            _dialog._sync_card_scale_ui(conf())
-        if "show_mini_bar" in flags and hasattr(_dialog, "mini_position"):
-            _dialog.mini_position.setEnabled(flags["show_mini_bar"])
+    if _dialog is not None and hasattr(_dialog, "sync_from_config"):
+        _dialog.sync_from_config()
     target_new = url or added_url
-    if (target_new or played_multi or removed_url or forgot_recent or folder_changed
+    if (target_new or played_multi or removed_url or forgot_recent or fav_changed
             or "on" in flags or "side_by_side" in flags or "show_spotify_button" in flags or "show_mini_bar" in flags
-            or "resize_cards" in flags or "glass_bg" in numbers
-            or "urls" in extra or "side_position" in extra or "mini_position" in extra or "peek_key" in extra):
+            or "resize_cards" in flags or "stay_signed_in" in flags or "glass_bg" in numbers
+            or "urls" in extra or "side_position" in extra or "side_browser_home" in extra
+            or "side_browser_shortcut" in extra or "mini_position" in extra or "peek_key" in extra
+            or "end_mode" in extra):
         refresh(ask_live=bool(target_new or played_multi), only_url=None if played_multi else (target_new or None))
     quality = changes.get("quality")
     if isinstance(quality, str) and quality in VALID_QUALITIES:
@@ -4065,6 +4115,8 @@ def on_state_will_change(new_state: str, old_state: str) -> None:
         if getattr(mw, "web", None):
             mw.web.eval("window.backdrop && backdrop.peek(false)")
     if new_state not in ("review", "overview"):
+        if _pane is not None and not _pane.closed:
+            _pane.hide()  # hide immediately on screen leave (zero 1-frame flicker over Deck List)
         _sync_spotify_poller(False)
         _restore_spotify_duck()
     if _break_mode:  # leaving the screen ends the break
@@ -4128,161 +4180,34 @@ def clipboard_link() -> str:
 
 
 class BackdropDialog(QDialog):
+    """Compact 3-tab settings dialog (set-and-forget preferences; live sliders stay in the study sidebar)."""
+
     def __init__(self):
         super().__init__(mw)
-        from aqt.qt import QAbstractItemView, QGroupBox, QListWidget, QWidget
-        self.setWindowTitle("Backdrop Video")
-        self.resize(780, 440)
+        from aqt.qt import QTabWidget, QWidget
+        self.setWindowTitle("Backdrop Video — Settings")
+        self.resize(520, 420)
         self._syncing = False
         c = conf()
 
-        # ---- Left: Browse & Saved Folder Organizer ----
-        lib_box = QGroupBox("Saved Folders && Browse")
-        lib_lay = QVBoxLayout(lib_box)
+        self.tabs = QTabWidget()
 
-        self.browse_btn = QPushButton("Browse / Pre-find Videos…")
-        self.browse_btn.setAutoDefault(False)
-        self.browse_btn.setToolTip("Open the tabbed mini-browser to find, add, or save videos into folders")
-        self.browse_btn.setStyleSheet(
-            "QPushButton { background: #3b82f6; color: #ffffff; font-weight: 600; padding: 6px 12px; border-radius: 6px; }"
+        # ---- Tab 1: Playback ----
+        play_tab = QWidget()
+        play_lay = QVBoxLayout(play_tab)
+        play_form = QFormLayout()
+        play_form.setSpacing(10)
+        play_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+
+        self.end_mode = QComboBox()
+        for label, value in END_MODES:
+            self.end_mode.addItem(label.replace("&&", "&"), value)
+        self.end_mode.setToolTip(
+            "What plays when a video ends. Your queue always plays first.\n"
+            "Creator's picks keep the same mood; YouTube's Up next follows watch history."
         )
-        self.browse_btn.clicked.connect(open_browse)
-        lib_lay.addWidget(self.browse_btn)
+        self.end_mode.currentIndexChanged.connect(lambda _i: self.live(end_mode=self.end_mode.currentData()))
 
-        folder_bar = QHBoxLayout()
-        self.folder_combo = QComboBox()
-        self.folder_combo.currentIndexChanged.connect(self._render_folder_items)
-        self.new_folder_btn = QPushButton("+ New")
-        self.rename_folder_btn = QPushButton("Rename")
-        self.del_folder_btn = QPushButton("Delete")
-        for b in (self.new_folder_btn, self.rename_folder_btn, self.del_folder_btn):
-            b.setAutoDefault(False)
-        self.new_folder_btn.clicked.connect(self._create_folder_prompt)
-        self.rename_folder_btn.clicked.connect(self._rename_folder_prompt)
-        self.del_folder_btn.clicked.connect(self._delete_current_folder)
-        folder_bar.addWidget(self.folder_combo, 1)
-        folder_bar.addWidget(self.new_folder_btn)
-        folder_bar.addWidget(self.rename_folder_btn)
-        folder_bar.addWidget(self.del_folder_btn)
-        lib_lay.addLayout(folder_bar)
-
-        self.folder_list = QListWidget()
-        self.folder_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.folder_list.itemSelectionChanged.connect(self._sync_folder_buttons)
-        self.folder_list.itemDoubleClicked.connect(lambda _it: self.play_selected())
-        lib_lay.addWidget(self.folder_list, 1)
-
-        paste_bar = QHBoxLayout()
-        self.save_link = QLineEdit()
-        self.save_link.setPlaceholderText("Paste a link to save into this folder…")
-        self.save_link.returnPressed.connect(self._save_pasted_link)
-        self.save_link_btn = QPushButton("Save")
-        self.save_link_btn.setAutoDefault(False)
-        self.save_link_btn.clicked.connect(self._save_pasted_link)
-        paste_bar.addWidget(self.save_link, 1)
-        paste_bar.addWidget(self.save_link_btn)
-        lib_lay.addLayout(paste_bar)
-
-        item_bar = QHBoxLayout()
-        self.play_sel_btn = QPushButton("Play Selected")
-        self.add_sel_btn = QPushButton("+ Add")
-        self.move_btn = QPushButton("Move to…")
-        self.rem_btn = QPushButton("Remove")
-        self.ren_item_btn = QPushButton("Rename")
-        self.ren_item_btn.setToolTip("Give the selected saved link your own name")
-        self.ren_item_btn.clicked.connect(self._rename_item_prompt)
-        for b in (self.play_sel_btn, self.add_sel_btn, self.move_btn, self.ren_item_btn, self.rem_btn):
-            b.setAutoDefault(False)
-        self.play_sel_btn.setToolTip("Play selected saved videos together (up to 4 in Backdrop, 3 in Side by side)")
-        self.add_sel_btn.setToolTip("Add selected saved video(s) alongside what is currently playing")
-        self.play_sel_btn.clicked.connect(self.play_selected)
-        self.add_sel_btn.clicked.connect(self.add_selected)
-        self.move_btn.clicked.connect(self._move_selected_menu)
-        self.rem_btn.clicked.connect(self.remove_selected)
-        item_bar.addWidget(self.play_sel_btn)
-        item_bar.addWidget(self.add_sel_btn)
-        item_bar.addStretch()
-        item_bar.addWidget(self.move_btn)
-        item_bar.addWidget(self.ren_item_btn)
-        item_bar.addWidget(self.rem_btn)
-        lib_lay.addLayout(item_bar)
-
-        # ---- Right: Display, Quality & Live Stream Helper ----
-        set_box = QGroupBox("Display && Live Streams")
-        set_lay = QVBoxLayout(set_box)
-
-        self.strength = self.slider(c["strength"], lambda v: self.live(strength=v))
-        self.strength.setAccessibleName("Backdrop strength")
-        self.plate_opacity = self.slider(c["plate_opacity"], lambda v: self.live(plate_opacity=v))
-        self.plate_opacity.setAccessibleName("Study card opacity")
-        self.true_transparency = QCheckBox("Clear card (no blur)")
-        self.true_transparency.setChecked(bool(c.get("true_transparency")))
-        self.true_transparency.setToolTip("Also fade the study card's blur and shadow as you slide Study card down. A thin edge stays.")
-        self.resize_cards = QCheckBox("Card window when nothing plays")
-        self.resize_cards.setChecked(bool(c.get("resize_cards")))
-        self.resize_cards.setToolTip("Show the narrow study card on a plain background (sized by Auto-scale / Card size) when no video or Glass mode is on.")
-        self.resize_cards.toggled.connect(lambda v: self.live(resize_cards=bool(v)))
-        self.true_transparency.toggled.connect(lambda v: self.live(true_transparency=bool(v)))
-        self.fill_screen = QCheckBox("Fill screen (crop to fit)")
-        self.fill_screen.setChecked(bool(c.get("fill_screen", True)))
-        self.fill_screen.setToolTip("Fill the whole background edge-to-edge in Backdrop mode (trims a little top/bottom or sides when the window shape differs from the video). Uncheck for zero crop.")
-        self.fill_screen.toggled.connect(lambda v: self.live(fill_screen=bool(v)))
-        self.side_by_side = QCheckBox("Side by side (split view)")
-        self.side_by_side.setChecked(bool(c.get("side_by_side")))
-        self.side_by_side.setToolTip("Mac with Chrome, Edge or another Chrome-family browser: a browser beside your cards "
-                                     "(your video, or a search for quick look-ups). Otherwise: show up to 3 videos in a resizable pane beside your cards instead of behind them (auto-fits vertical TikTok/Shorts).")
-        self.side_by_side.toggled.connect(self._toggle_side_by_side)
-        self.side_position = QComboBox()
-        self.side_position.addItem("Video on right (default)", "right")
-        self.side_position.addItem("Video on left", "left")
-        self.side_position.setToolTip("Which side shows the video pane in Side by side mode.")
-        self.side_position.currentIndexChanged.connect(lambda _i: self.live(side_position=self.side_position.currentData()))
-        self.auto_scale = QCheckBox("Auto-scale card with window")
-        self.auto_scale.setChecked(bool(c.get("auto_scale", True)))
-        self.auto_scale.setToolTip("Proportionally scale review cards up as the window gets larger (stays at 100% on smaller windows).")
-        self.auto_scale.toggled.connect(self._toggle_auto_scale)
-        self.card_scale_box = QWidget()
-        cs_lay = QHBoxLayout(self.card_scale_box)
-        cs_lay.setContentsMargins(0, 0, 0, 0)
-        cs_lay.addWidget(QLabel("Card size"))
-        self.card_scale = QSlider(Qt.Orientation.Horizontal)
-        self.card_scale.setRange(CARD_SCALE_MIN, CARD_SCALE_MAX)
-        self.card_scale.setSingleStep(5)
-        self.card_scale.setPageStep(10)
-        self.card_scale.setAccessibleName("Card size")
-        self.card_scale.setValue(_norm_card_scale(c.get("card_scale", CARD_SCALE_DEFAULT)))
-        self.card_scale.valueChanged.connect(self._set_card_scale)
-        self.card_scale_lbl = QLabel("100%")
-        self.card_scale_lbl.setMinimumWidth(36)
-        self.card_scale_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.card_scale_reset = QPushButton("Reset")
-        self.card_scale_reset.setAutoDefault(False)
-        self.card_scale_reset.setToolTip("Reset card size to Anki's normal 100%")
-        self.card_scale_reset.clicked.connect(lambda: self._set_card_scale(CARD_SCALE_DEFAULT))
-        cs_lay.addWidget(self.card_scale, 1)
-        cs_lay.addWidget(self.card_scale_lbl)
-        cs_lay.addWidget(self.card_scale_reset)
-        self.show_spotify_button = QCheckBox("Show Spotify button in sidebar")
-        self.show_spotify_button.setChecked(bool(c.get("show_spotify_button", True)))
-        self.show_spotify_button.setToolTip("Show the Spotify quick button in the side controls panel. Uncheck to hide it.")
-        self.show_spotify_button.toggled.connect(lambda v: self.live(show_spotify_button=bool(v)))
-        self.show_mini_bar = QCheckBox("Show mini scrubber bar")
-        self.show_mini_bar.setChecked(bool(c.get("show_mini_bar", True)))
-        self.show_mini_bar.setToolTip("Show the compact scrubber bar and queue popup while studying.")
-        self.mini_position = QComboBox()
-        self.mini_position.addItem("Bottom right", "right")
-        self.mini_position.addItem("Bottom left", "left")
-        mp_idx = self.mini_position.findData(_norm_side_pos(c.get("mini_position")))
-        self.mini_position.setCurrentIndex(max(0, mp_idx))
-        self.mini_position.setToolTip("Corner for the mini scrubber bar and queue popup.")
-        self.mini_position.setEnabled(self.show_mini_bar.isChecked())
-        self.mini_position.currentIndexChanged.connect(lambda _i: self.live(mini_position=self.mini_position.currentData()))
-        self.show_mini_bar.toggled.connect(lambda v: (self.mini_position.setEnabled(bool(v)), self.live(show_mini_bar=bool(v))))
-        self.spotify_queue_btn = QPushButton()
-        self.spotify_queue_btn.setAutoDefault(False)
-        self.spotify_queue_btn.setToolTip("Sync your live Spotify Desktop App & phone Up Next queue into Backdrop Video.")
-        self.spotify_queue_btn.clicked.connect(open_spotify_queue_setup)
-        self._sync_spotify_queue_btn()
         self.peek_key = QComboBox()
         for label, value in PEEK_KEY_CHOICES:
             self.peek_key.addItem(label, value)
@@ -4291,153 +4216,226 @@ class BackdropDialog(QDialog):
             self.peek_key.addItem(cur_pk, cur_pk)
         self.peek_key.setToolTip("Hold (or double-tap) this key while studying to clear the card and peek at the video.")
         self.peek_key.currentIndexChanged.connect(lambda _i: self.live(peek_key=self.peek_key.currentData()))
-        try:
-            from aqt.qt import QKeySequence, QKeySequenceEdit
-        except Exception:
-            QKeySequence = QKeySequenceEdit = None
-        if QKeySequenceEdit is not None:
-            self.dialog_shortcut = QKeySequenceEdit(QKeySequence(_norm_shortcut(c.get("dialog_shortcut"))))
-            if hasattr(self.dialog_shortcut, "setMaximumSequenceLength"):
-                self.dialog_shortcut.setMaximumSequenceLength(1)
-            self.dialog_shortcut.keySequenceChanged.connect(
-                lambda seq: None if self._syncing else apply({"dialog_shortcut": seq.toString()})
-            )
-        else:
-            self.dialog_shortcut = QLineEdit(_norm_shortcut(c.get("dialog_shortcut")))
-            self.dialog_shortcut.editingFinished.connect(
-                lambda: None if self._syncing else apply({"dialog_shortcut": self.dialog_shortcut.text()})
-            )
-        self.dialog_shortcut.setToolTip("Shortcut to open Backdrop Video settings (Tools → Backdrop Video…).")
-        reset_sc = QPushButton("Reset")
-        reset_sc.setAutoDefault(False)
-        reset_sc.setToolTip("Reset shortcut to Ctrl+Shift+B")
-        reset_sc.clicked.connect(lambda: (apply({"dialog_shortcut": "Ctrl+Shift+B"}), self.sync_from_config()))
-        sc_row = QHBoxLayout()
-        sc_row.addWidget(self.dialog_shortcut, 1)
-        sc_row.addWidget(reset_sc)
-        self.volume = self.slider(c["volume"], lambda v: self.live(volume=v))
-        self.volume.setAccessibleName("Volume")
-        self.quality = QComboBox()
-        for label, value in QUALITIES:
-            self.quality.addItem(label, value)
-        self.quality.setCurrentIndex(max(0, self.quality.findData(c["quality"])))
-        self.quality.setToolTip("Highest quality to play. A video never plays above its own quality (Max = its best).")
-        self.quality.currentIndexChanged.connect(self.set_quality)
-        self.fps = QComboBox()
-        for label, value in FPS_CHOICES:
-            self.fps.addItem(label if value in ("auto", "0") else f"{label} fps", value)
-            self.fps.setItemData(self.fps.count() - 1, FPS_HELP[value], Qt.ItemDataRole.ToolTipRole)
-        self.fps.setCurrentIndex(max(0, self.fps.findData(_fps_choice(c))))
-        self.fps.setToolTip("Frame rate for live streams and other converted videos. Lower uses less CPU and battery.")
-        self.fps.currentIndexChanged.connect(lambda _i: set_fps(self.fps.currentData()))
-        self.end_mode = QComboBox()
-        for label, value in END_MODES:
-            self.end_mode.addItem(label.replace("&&", "&"), value)
-        self.end_mode.setCurrentIndex(max(0, self.end_mode.findData(_end_mode(c))))
-        self.end_mode.setToolTip("What plays when a video ends. Your queue (right-click a saved link) always plays first.\n"
-                                 "Creator's picks: the videos the creator shows at the end of theirs (they keep the mood),\n"
-                                 "else YouTube's Up next, which follows your whole watch history.\n"
-                                 "To loop or shuffle, use the repeat button in the mini player.")
-        self.end_mode.currentIndexChanged.connect(lambda _i: (save(end_mode=self.end_mode.currentData()), refresh()))
+
+        self.show_mini_bar = QCheckBox("Show mini scrubber bar")
+        self.show_mini_bar.setToolTip("Show the compact bottom-corner scrubber bar and queue popup while studying.")
+        self.mini_position = QComboBox()
+        self.mini_position.addItem("Bottom right", "right")
+        self.mini_position.addItem("Bottom left", "left")
+        self.mini_position.setToolTip("Corner for the mini scrubber bar.")
+        self.mini_position.currentIndexChanged.connect(lambda _i: self.live(mini_position=self.mini_position.currentData()))
+        self.show_mini_bar.toggled.connect(lambda v: (self.mini_position.setEnabled(bool(v)), self.live(show_mini_bar=bool(v))))
+        mini_row = QHBoxLayout()
+        mini_row.addWidget(self.show_mini_bar)
+        mini_row.addStretch()
+        mini_row.addWidget(self.mini_position)
+
+        self.show_spotify_button = QCheckBox("Show Spotify button in sidebar")
+        self.show_spotify_button.setToolTip("Show the Spotify quick button in the study sidebar.")
+        self.show_spotify_button.toggled.connect(lambda v: self.live(show_spotify_button=bool(v)))
+        self.spotify_queue_btn = QPushButton()
+        self.spotify_queue_btn.setAutoDefault(False)
+        self.spotify_queue_btn.setToolTip("Sync your live Spotify Desktop App & phone Up Next queue into Backdrop Video.")
+        self.spotify_queue_btn.clicked.connect(open_spotify_queue_setup)
+        sp_box = QWidget()
+        sp_col = QVBoxLayout(sp_box)
+        sp_col.setContentsMargins(0, 0, 0, 0)
+        sp_col.setSpacing(6)
+        sp_col.addWidget(self.show_spotify_button)
+        sp_col.addWidget(self.spotify_queue_btn)
 
         has_helper = os.path.exists(live.helper_path(ADDON_DIR))
         self.helper_btn = QPushButton("yt-dlp Installed ✓ (Update)" if has_helper else "Download yt-dlp Helper (~3 MB)")
         self.helper_btn.setAutoDefault(False)
         self.helper_btn.setToolTip("Free helper for Twitch, Kick, YouTube Live, and videos that only play on their own site")
         self.helper_btn.clicked.connect(self.download_helper)
-        helper_note = QLabel("Plays Twitch, Kick, Bilibili, YouTube Live, and videos that won't show inside Anki, and keeps "
-                             "YouTube videos playing past their first minute.")
+        helper_note = QLabel("Enables Twitch, Kick, Bilibili, YouTube Live, and keeps YouTube playing smoothly.")
         helper_note.setWordWrap(True)
         helper_note.setStyleSheet("color: gray; font-size: 11px;")
+        helper_box = QWidget()
+        helper_col = QVBoxLayout(helper_box)
+        helper_col.setContentsMargins(0, 0, 0, 0)
+        helper_col.setSpacing(6)
+        helper_col.addWidget(self.helper_btn)
+        helper_col.addWidget(helper_note)
 
-        form = QFormLayout()
-        form.addRow("Backdrop", self.labelled(self.strength, "Faint", "Clear"))
-        form.addRow("Study card", self.labelled(self.plate_opacity, "Clear", "Solid"))
-        form.addRow("", self.true_transparency)
-        form.addRow("", self.fill_screen)
-        form.addRow("", self.side_by_side)
-        form.addRow("Side position", self.side_position)
-        form.addRow("", self.auto_scale)
-        form.addRow("", self.card_scale_box)
-        form.addRow("", self.resize_cards)
-        form.addRow("", self.show_spotify_button)
-        form.addRow("", self.show_mini_bar)
-        form.addRow("Scrubber position", self.mini_position)
-        form.addRow("Spotify queue", self.spotify_queue_btn)
-        form.addRow("Volume", self.volume)
-        form.addRow("Stream quality", self.quality)
-        form.addRow("Frame rate", self.fps)
-        form.addRow("When a video ends", self.end_mode)
-        form.addRow("Peek key", self.peek_key)
-        form.addRow("Settings shortcut", sc_row)
-        form.addRow("Live helper", self.helper_btn)
-        form.addRow("", helper_note)
-        set_lay.addLayout(form)
+        play_form.addRow("When a video ends", self.end_mode)
+        play_form.addRow("Peek key", self.peek_key)
+        play_form.addRow("Mini player", mini_row)
+        play_form.addRow("Spotify", sp_box)
+        play_form.addRow("Live stream helper", helper_box)
+        play_lay.addLayout(play_form)
+        play_lay.addStretch()
+        play_tip = QLabel("Tip: adjust blur, card opacity, volume, card size, and quality live in the study sidebar.")
+        play_tip.setWordWrap(True)
+        play_tip.setStyleSheet("color: gray; font-size: 11px;")
+        play_lay.addWidget(play_tip)
+
+        # ---- Tab 2: Side Browser ----
+        side_tab = QWidget()
+        side_lay = QVBoxLayout(side_tab)
+        side_form = QFormLayout()
+        side_form.setSpacing(10)
+
+        self.side_home_preset = QComboBox()
+        for label, url in SIDE_BROWSER_HOMES:
+            self.side_home_preset.addItem(label, url)
+        self.side_home_preset.addItem("Custom URL…", "__custom__")
+        self.side_home_preset.setToolTip("Page opened when you start a fresh Side Browser.")
+        self.side_home_preset.currentIndexChanged.connect(self._on_side_home_preset)
+
+        self.side_home_custom = QLineEdit()
+        self.side_home_custom.setPlaceholderText("https://example.com")
+        self.side_home_custom.editingFinished.connect(self._on_side_home_custom)
+        self.side_home_custom.returnPressed.connect(self._on_side_home_custom)
+        home_col = QVBoxLayout()
+        home_col.setSpacing(6)
+        home_col.addWidget(self.side_home_preset)
+        home_col.addWidget(self.side_home_custom)
+
+        self.side_position = QComboBox()
+        self.side_position.addItem("Right side (default)", "right")
+        self.side_position.addItem("Left side", "left")
+        self.side_position.setToolTip("Which side of your cards the Side Browser opens on.")
+        self.side_position.currentIndexChanged.connect(lambda _i: self.live(side_position=self.side_position.currentData()))
+
+        self.stay_signed_in = QCheckBox("Stay signed in across Anki restarts")
+        self.stay_signed_in.setToolTip(
+            "Keep your Google, ChatGPT, and Browse logins locally on this computer (never synced or uploaded)."
+        )
+        self.stay_signed_in.toggled.connect(self._on_stay_signed_in)
+
+        side_form.addRow("Home page", home_col)
+        side_form.addRow("Open on", self.side_position)
+        side_form.addRow("Session", self.stay_signed_in)
+        side_lay.addLayout(side_form)
+        side_lay.addStretch()
+        side_tip = QLabel(
+            "Click the globe icon on the screen edge (or press its shortcut) to hide or show instantly without "
+            "losing your page. Click × in its top bar to close and unload it."
+        )
+        side_tip.setWordWrap(True)
+        side_tip.setStyleSheet("color: gray; font-size: 11px;")
+        side_lay.addWidget(side_tip)
+
+        # ---- Tab 3: Shortcuts & About ----
+        about_tab = QWidget()
+        about_lay = QVBoxLayout(about_tab)
+        about_form = QFormLayout()
+        about_form.setSpacing(10)
+
+        try:
+            from aqt.qt import QKeySequence, QKeySequenceEdit
+        except Exception:
+            QKeySequence = QKeySequenceEdit = None
+
+        def _make_sc_row(cfg_key: str, default_val: str, tip: str):
+            if QKeySequenceEdit is not None:
+                ed = QKeySequenceEdit(QKeySequence(_norm_shortcut(c.get(cfg_key), default_val)))
+                if hasattr(ed, "setMaximumSequenceLength"):
+                    ed.setMaximumSequenceLength(1)
+                ed.keySequenceChanged.connect(
+                    lambda seq, k=cfg_key: None if self._syncing else apply({k: seq.toString()})
+                )
+            else:
+                ed = QLineEdit(_norm_shortcut(c.get(cfg_key), default_val))
+                ed.editingFinished.connect(
+                    lambda k=cfg_key, e=ed: None if self._syncing else apply({k: e.text()})
+                )
+            ed.setToolTip(tip)
+            rst = QPushButton("Reset")
+            rst.setAutoDefault(False)
+            rst.setToolTip(f"Reset to {default_val}")
+            rst.clicked.connect(lambda _c=False, k=cfg_key, d=default_val: (apply({k: d}), self.sync_from_config()))
+            row = QHBoxLayout()
+            row.addWidget(ed, 1)
+            row.addWidget(rst)
+            return ed, row
+
+        self.dialog_shortcut, sc_row = _make_sc_row(
+            "dialog_shortcut", "Ctrl+Shift+B", "Shortcut to open Backdrop Video settings."
+        )
+        self.side_browser_shortcut, side_sc_row = _make_sc_row(
+            "side_browser_shortcut", "Ctrl+Shift+S", "Shortcut to hide or show the Side Browser while studying."
+        )
+
+        about_form.addRow("Settings shortcut", sc_row)
+        about_form.addRow("Side Browser shortcut", side_sc_row)
+        about_lay.addLayout(about_form)
 
         self.status_hint = QLabel()
         self.status_hint.setWordWrap(True)
-        self.status_hint.setStyleSheet("color: gray")
-        set_lay.addWidget(self.status_hint)
-        set_lay.addStretch()
+        self.status_hint.setStyleSheet("color: gray; font-size: 11px; margin-top: 8px;")
+        about_lay.addWidget(self.status_hint)
+        about_lay.addStretch()
 
-        self.off = QPushButton("Turn Off Backdrop")
-        self.off.setAutoDefault(False)
-        self.off.clicked.connect(self.turn_off)
         self.more_btn = QPushButton("More Add-ons ▾")
         self.more_btn.setAutoDefault(False)
         self.more_btn.setToolTip("See my other Anki add-ons on AnkiWeb")
         self.more_btn.clicked.connect(self._open_more_addons)
-        off_row = QHBoxLayout()
-        off_row.addWidget(self.more_btn)
+        about_btns = QHBoxLayout()
+        about_btns.addWidget(self.more_btn)
         self.donate_btn = None
         if DONATE_URL:
             self.donate_btn = QPushButton("Support / Donate")
             self.donate_btn.setAutoDefault(False)
             self.donate_btn.setToolTip("Support development of this add-on")
             self.donate_btn.clicked.connect(lambda: _open_link(DONATE_URL))
-            off_row.addWidget(self.donate_btn)
-        off_row.addStretch()
-        off_row.addWidget(self.off)
-        set_lay.addLayout(off_row)
+            about_btns.addWidget(self.donate_btn)
+        about_btns.addStretch()
+        about_lay.addLayout(about_btns)
 
-        cols = QHBoxLayout(self)
-        cols.addWidget(lib_box, 11)
-        cols.addWidget(set_box, 10)
+        self.tabs.addTab(play_tab, "Playback")
+        self.tabs.addTab(side_tab, "Side Browser")
+        self.tabs.addTab(about_tab, "Shortcuts && About")
+
+        # ---- Shared footer ----
+        self.off = QPushButton("Turn Off Backdrop")
+        self.off.setAutoDefault(False)
+        self.off.clicked.connect(self.turn_off)
+        close_btn = QPushButton("Close")
+        close_btn.setAutoDefault(False)
+        close_btn.clicked.connect(self.accept)
+        foot = QHBoxLayout()
+        foot.addWidget(self.off)
+        foot.addStretch()
+        foot.addWidget(close_btn)
+
+        root_lay = QVBoxLayout(self)
+        root_lay.addWidget(self.tabs, 1)
+        root_lay.addLayout(foot)
         self.sync_from_config()
 
-    def _toggle_side_by_side(self, on: bool) -> None:
+    def _on_side_home_preset(self, _idx: int) -> None:
         if self._syncing:
             return
-        apply({"side_by_side": bool(on)})
+        val = self.side_home_preset.currentData()
+        is_custom = val == "__custom__"
+        self.side_home_custom.setVisible(is_custom)
+        if not is_custom and isinstance(val, str):
+            self.live(side_browser_home=val)
+        elif is_custom:
+            self.side_home_custom.setFocus()
+            self.side_home_custom.selectAll()
 
-    def _toggle_auto_scale(self, on: bool) -> None:
+    def _on_side_home_custom(self) -> None:
+        if self._syncing or self.side_home_preset.currentData() != "__custom__":
+            return
+        txt = self.side_home_custom.text().strip()
+        if txt:
+            norm = _norm_side_home(txt)
+            self.side_home_custom.setText(norm)
+            self.live(side_browser_home=norm)
+
+    def _on_stay_signed_in(self, on: bool) -> None:
         if self._syncing:
             return
-        self.live(auto_scale=bool(on))
-        self._sync_card_scale_ui(conf())
-
-    def _set_card_scale(self, v: int) -> None:
-        if self._syncing:
-            return
-        val = _norm_card_scale(v)
-        if self.card_scale.value() != val:
-            self.card_scale.blockSignals(True)
-            self.card_scale.setValue(val)
-            self.card_scale.blockSignals(False)
-        self.card_scale_lbl.setText(f"{val}%")
-        self.card_scale_reset.setEnabled(val != CARD_SCALE_DEFAULT)
-        self.live(card_scale=val)
-
-    def _sync_card_scale_ui(self, c: dict) -> None:
-        val = _norm_card_scale(c.get("card_scale", CARD_SCALE_DEFAULT))
-        auto = bool(c.get("auto_scale", True))
-        self.card_scale_box.setVisible(not auto)
-        if self.card_scale.value() != val:
-            self.card_scale.blockSignals(True)
-            self.card_scale.setValue(val)
-            self.card_scale.blockSignals(False)
-        self.card_scale_lbl.setText(f"{val}%")
-        self.card_scale_reset.setEnabled(val != CARD_SCALE_DEFAULT)
+        apply({"stay_signed_in": bool(on)})
+        if not on and askUser("Also sign out of all sites and delete the saved logins?", parent=self):
+            if _pane is not None and not _pane.closed and not _pane_open:
+                _close_pane()  # release hidden pane before wiping cookies
+            forget_logins()
+            refresh()
 
     def _open_more_addons(self) -> None:
         from aqt.qt import QMenu
@@ -4451,97 +4449,63 @@ class BackdropDialog(QDialog):
             act.triggered.connect(lambda _c=False, u=DONATE_URL: _open_link(u))
         menu.exec(self.more_btn.mapToGlobal(self.more_btn.rect().topLeft()))
 
-    def slider(self, value: int, on_change) -> QSlider:
-        s = QSlider(Qt.Orientation.Horizontal)
-        s.setRange(0, 100)
-        s.setValue(value)
-        s.valueChanged.connect(on_change)
-        return s
-
-    def labelled(self, slider, left: str, right: str) -> QHBoxLayout:
-        row = QHBoxLayout()
-        row.addWidget(QLabel(left))
-        row.addWidget(slider)
-        row.addWidget(QLabel(right))
-        return row
-
     def live(self, **change) -> None:
         if self._syncing:
             return
-        save(**change)
-        refresh()
-
-    def set_quality(self) -> None:
-        if self._syncing:
-            return
-        set_quality(self.quality.currentData())
+        apply(change)
 
     def _sync_spotify_queue_btn(self) -> None:
         conn = spotify.api_is_connected(ADDON_DIR)
         self.spotify_queue_btn.setText("Live Queue Connected ✓" if conn else "Connect Live Queue (optional)…")
 
-    def _current_folder_name(self) -> str:
-        return self.folder_combo.currentData() or ""
-
-    def _selected_urls(self) -> list:
-        out = []
-        for it in self.folder_list.selectedItems():
-            u = it.data(Qt.ItemDataRole.UserRole)
-            if u:
-                out.append(u)
-        return out
-
-    def sync_from_config(self, select_folder: str = None) -> None:
+    def sync_from_config(self) -> None:
         if self._syncing:
             return
         self._syncing = True
         try:
             c = conf()
-            for widget, val in (
-                (self.strength, c["strength"]),
-                (self.plate_opacity, c["plate_opacity"]),
-                (self.volume, c["volume"]),
-            ):
-                if widget.value() != val:
-                    widget.blockSignals(True)
-                    widget.setValue(val)
-                    widget.blockSignals(False)
-            for attr in ("true_transparency", "fill_screen", "side_by_side", "auto_scale", "show_spotify_button", "show_mini_bar",
-                         "resize_cards"):
+            for attr, default in (("show_spotify_button", True), ("show_mini_bar", True), ("stay_signed_in", False)):
                 cb = getattr(self, attr)
-                want = bool(c.get(attr, True if attr in ("show_spotify_button", "show_mini_bar") else False))
+                want = bool(c.get(attr, default))
                 if cb.isChecked() != want:
                     cb.blockSignals(True)
                     cb.setChecked(want)
                     cb.blockSignals(False)
             self._sync_spotify_queue_btn()
-            self._sync_card_scale_ui(c)
-            q_idx = self.quality.findData(c["quality"])
-            if q_idx >= 0 and self.quality.currentIndex() != q_idx:
-                self.quality.blockSignals(True)
-                self.quality.setCurrentIndex(q_idx)
-                self.quality.blockSignals(False)
+
             e_idx = self.end_mode.findData(_end_mode(c))
             if e_idx >= 0 and self.end_mode.currentIndex() != e_idx:
                 self.end_mode.blockSignals(True)
                 self.end_mode.setCurrentIndex(e_idx)
                 self.end_mode.blockSignals(False)
-            f_idx = self.fps.findData(_fps_choice(c))
-            if f_idx >= 0 and self.fps.currentIndex() != f_idx:
-                self.fps.blockSignals(True)
-                self.fps.setCurrentIndex(f_idx)
-                self.fps.blockSignals(False)
+
             sp_idx = self.side_position.findData(_norm_side_pos(c.get("side_position")))
             if sp_idx >= 0 and self.side_position.currentIndex() != sp_idx:
                 self.side_position.blockSignals(True)
                 self.side_position.setCurrentIndex(sp_idx)
                 self.side_position.blockSignals(False)
+
+            home = _norm_side_home(c.get("side_browser_home"))
+            h_idx = self.side_home_preset.findData(home)
+            self.side_home_preset.blockSignals(True)
+            if h_idx >= 0:
+                self.side_home_preset.setCurrentIndex(h_idx)
+                self.side_home_custom.setVisible(False)
+            else:
+                c_idx = self.side_home_preset.findData("__custom__")
+                self.side_home_preset.setCurrentIndex(max(0, c_idx))
+                self.side_home_custom.setVisible(True)
+            self.side_home_preset.blockSignals(False)
+            if not self.side_home_custom.hasFocus():
+                self.side_home_custom.setText(home)
+
             mp_idx = self.mini_position.findData(_norm_side_pos(c.get("mini_position")))
             if mp_idx >= 0 and self.mini_position.currentIndex() != mp_idx:
                 self.mini_position.blockSignals(True)
                 self.mini_position.setCurrentIndex(mp_idx)
                 self.mini_position.blockSignals(False)
             self.mini_position.setEnabled(self.show_mini_bar.isChecked())
+
             pk = _norm_peek_key(c.get("peek_key", "P"))
             pk_idx = self.peek_key.findData(pk)
             if pk_idx < 0:
@@ -4551,14 +4515,19 @@ class BackdropDialog(QDialog):
                 self.peek_key.blockSignals(True)
                 self.peek_key.setCurrentIndex(pk_idx)
                 self.peek_key.blockSignals(False)
-            sc = _norm_shortcut(c.get("dialog_shortcut"))
-            self.dialog_shortcut.blockSignals(True)
-            if hasattr(self.dialog_shortcut, "setKeySequence"):
-                from aqt.qt import QKeySequence
-                self.dialog_shortcut.setKeySequence(QKeySequence(sc))
-            else:
-                self.dialog_shortcut.setText(sc)
-            self.dialog_shortcut.blockSignals(False)
+
+            for widget, val in (
+                (self.dialog_shortcut, _norm_shortcut(c.get("dialog_shortcut"), "Ctrl+Shift+B")),
+                (self.side_browser_shortcut, _norm_shortcut(c.get("side_browser_shortcut"), "Ctrl+Shift+S")),
+            ):
+                widget.blockSignals(True)
+                if hasattr(widget, "setKeySequence"):
+                    from aqt.qt import QKeySequence
+                    widget.setKeySequence(QKeySequence(val))
+                else:
+                    widget.setText(val)
+                widget.blockSignals(False)
+
             self.off.setEnabled(bool(c["on"]))
             urls = active_urls(c)
             note = live.effective_note(
@@ -4567,163 +4536,10 @@ class BackdropDialog(QDialog):
             )
             peek_note = f" Hold or double-tap {pk} to peek." if pk else ""
             self.status_hint.setText(
-                f"Active settings: {note}. Use the right-edge tab while studying for quick controls.{peek_note}"
+                f"Active profile: {note}. Use the right-edge dock while studying for Backdrop & Side Browser.{peek_note}"
             )
-            folders = _sanitize_folders(c.get("folders"))
-            prev = select_folder if select_folder is not None else self._current_folder_name()
-            self.folder_combo.blockSignals(True)
-            self.folder_combo.clear()
-            for f in folders:
-                self.folder_combo.addItem(f"{f['name']} ({len(f['items'])})", f["name"])
-            idx = self.folder_combo.findData(prev)
-            if idx >= 0:
-                self.folder_combo.setCurrentIndex(idx)
-            self.folder_combo.blockSignals(False)
-            self._render_folder_items()
         finally:
             self._syncing = False
-
-    def _render_folder_items(self) -> None:
-        from aqt.qt import QListWidgetItem
-        self.folder_list.clear()
-        fname = self._current_folder_name()
-        folders = _sanitize_folders(conf().get("folders"))
-        folder = next((f for f in folders if f["name"] == fname), None)
-        if folder is None:
-            placeholder = QListWidgetItem("No folders yet — click + New or ★ in the sidebar / Browse")
-            placeholder.setFlags(Qt.ItemFlag.NoItemFlags)
-            self.folder_list.addItem(placeholder)
-        elif not folder["items"]:
-            placeholder = QListWidgetItem("This folder is empty — paste a link below or use Browse…")
-            placeholder.setFlags(Qt.ItemFlag.NoItemFlags)
-            self.folder_list.addItem(placeholder)
-        else:
-            for it in folder["items"]:
-                label = it["title"] or re.sub(r"^https?://(www\.)?", "", it["url"])
-                row = QListWidgetItem(label)
-                row.setData(Qt.ItemDataRole.UserRole, it["url"])
-                row.setToolTip(f"{it['title']}\n{it['url']}" if it["title"] else it["url"])
-                self.folder_list.addItem(row)
-        self._sync_folder_buttons()
-
-    def _sync_folder_buttons(self) -> None:
-        has_folder = bool(self._current_folder_name())
-        sel = self._selected_urls()
-        folders = _sanitize_folders(conf().get("folders"))
-        self.rename_folder_btn.setEnabled(has_folder)
-        self.del_folder_btn.setEnabled(has_folder)
-        self.save_link.setEnabled(True)
-        cap = max_streams(conf())
-        self.play_sel_btn.setEnabled(bool(sel))
-        self.play_sel_btn.setText(f"Play Selected ({min(len(sel), cap)})" if len(sel) > 1 else "Play Selected")
-        self.add_sel_btn.setEnabled(bool(sel))
-        self.move_btn.setEnabled(bool(sel) and len(folders) >= 2)
-        self.rem_btn.setEnabled(bool(sel))
-        self.ren_item_btn.setEnabled(len(sel) == 1)
-
-    def _create_folder_prompt(self) -> None:
-        from aqt.qt import QInputDialog
-        name, ok = QInputDialog.getText(self, "New Folder", "Folder name:")
-        if ok and name.strip():
-            if create_folder(name.strip()):
-                self.sync_from_config(select_folder=name.strip()[:40])
-                refresh()
-
-    def _rename_folder_prompt(self) -> None:
-        from aqt.qt import QInputDialog
-        old = self._current_folder_name()
-        if not old:
-            return
-        name, ok = QInputDialog.getText(self, "Rename Folder", "New folder name:", text=old)
-        if ok and name.strip() and rename_folder(old, name.strip()):
-            self.sync_from_config(select_folder=name.strip()[:40])
-            refresh()
-
-    def _delete_current_folder(self) -> None:
-        fname = self._current_folder_name()
-        if not fname:
-            return
-        folders = _sanitize_folders(conf().get("folders"))
-        target = next((f for f in folders if f["name"] == fname), None)
-        if target and target["items"] and not askUser(f"Delete folder \"{fname}\" and its {len(target['items'])} saved link(s)?", title="Backdrop Video"):
-            return
-        if delete_folder(fname):
-            self.sync_from_config()
-            refresh()
-
-    def _save_pasted_link(self) -> None:
-        url = self.save_link.text().strip()
-        if not url or len(url) > 2000:
-            return
-        fname = self._current_folder_name() or "Saved"
-        if save_to_folder(fname, url):
-            self.save_link.clear()
-            self.sync_from_config(select_folder=fname)
-            refresh()
-
-    def play_selected(self) -> None:
-        urls = self._selected_urls()[:max_streams(conf())]
-        if not urls:
-            return
-        if play_urls(urls):
-            self.off.setEnabled(True)
-            refresh(ask_live=True)
-
-    def add_selected(self) -> None:
-        urls = self._selected_urls()
-        if not urls:
-            return
-        cap = max_streams(conf())
-        added = []
-        for u in urls:
-            if add_url(u):
-                added.append(u)
-        if added:
-            self.off.setEnabled(True)
-            refresh(ask_live=True, only_url=added[0] if len(added) == 1 else None)
-            tooltip(f"Added {len(added)} stream(s) ({len(active_urls())}/{cap})", period=3000)
-        else:
-            tooltip(f"Already playing {cap} videos (or selected link is already active).", period=4000)
-
-    def _move_selected_menu(self) -> None:
-        from aqt.qt import QMenu
-        src = self._current_folder_name()
-        urls = self._selected_urls()
-        if not src or not urls:
-            return
-        menu = QMenu(self.move_btn)
-        for f in _sanitize_folders(conf().get("folders")):
-            if f["name"].lower() != src.lower():
-                act = menu.addAction(f["name"])
-                act.triggered.connect(lambda _c=False, dst=f["name"]: self._move_urls(src, dst, urls))
-        menu.exec(self.move_btn.mapToGlobal(self.move_btn.rect().bottomLeft()))
-
-    def _move_urls(self, src: str, dst: str, urls: list) -> None:
-        moved = any(move_folder_item(src, dst, u) for u in urls)
-        if moved:
-            self.sync_from_config(select_folder=src)
-            refresh()
-
-    def _rename_item_prompt(self) -> None:
-        from aqt.qt import QInputDialog
-        fname, urls = self._current_folder_name(), self._selected_urls()
-        if not fname or len(urls) != 1:
-            return
-        f = next((f for f in _sanitize_folders(conf().get("folders")) if f["name"] == fname), None)
-        old = next((it.get("title") or "" for it in (f or {}).get("items", []) if it["url"] == urls[0]), "")
-        name, ok = QInputDialog.getText(self, "Rename Saved Link", "Name:", text=old or urls[0])
-        if ok and rename_saved(fname, urls[0], name):
-            self.sync_from_config(select_folder=fname)
-            refresh()
-
-    def remove_selected(self) -> None:
-        fname = self._current_folder_name()
-        urls = self._selected_urls()
-        if not fname or not urls:
-            return
-        if any(remove_from_folder(fname, u) for u in urls):
-            self.sync_from_config(select_folder=fname)
-            refresh()
 
     def download_helper(self) -> None:
         self.helper_btn.setEnabled(False)
@@ -4748,6 +4564,14 @@ class BackdropDialog(QDialog):
             refresh(ask_live=True)
 
         mw.taskman.run_in_background(lambda: live.download_helper(ADDON_DIR), done)
+
+    def accept(self) -> None:
+        self._on_side_home_custom()
+        super().accept()
+
+    def reject(self) -> None:
+        self._on_side_home_custom()
+        super().reject()
 
     def turn_off(self) -> None:
         _restore_spotify_duck()
@@ -4774,12 +4598,13 @@ def open_dialog() -> None:
         _dialog = BackdropDialog()
         _dialog.finished.connect(lambda _: globals().update(_dialog=None))
     _dialog.show()
+    seethrough.allow_on_fullscreen_space(_dialog)
     _dialog.raise_()
     _dialog.activateWindow()
 
 
 def open_browse(url: str = None) -> None:
-    """Built-in tabbed browser pop-up with smart search, Save to folder, and safe + Add / Replace buttons."""
+    """Built-in tabbed browser pop-up with smart search, 1-click Favorite, and safe + Add / Replace buttons."""
     global _browse, _last_browse_url
     target = url.strip() if isinstance(url, str) and url.strip().lower().startswith(("http://", "https://")) and len(url.strip()) <= 2000 else ""
     if _browse is not None:
@@ -4799,6 +4624,7 @@ def open_browse(url: str = None) -> None:
         if hasattr(_browse, "_sync_buttons"):
             _browse._sync_buttons()
         _browse.show()
+        seethrough.allow_on_fullscreen_space(_browse)
         _browse.raise_()
         _browse.activateWindow()
         return
@@ -4948,6 +4774,8 @@ def open_browse(url: str = None) -> None:
             if ti >= 0 and not view_ref.title().strip():
                 tabs.setTabText(ti, _tab_label("", s))
                 tabs.setTabToolTip(ti, s)
+            if view_ref is current_view():
+                sync_buttons()
 
         def on_title(t, view_ref=v):
             ti = tabs.indexOf(view_ref)
@@ -5080,6 +4908,8 @@ def open_browse(url: str = None) -> None:
     def on_stay(on: bool) -> None:
         save(stay_signed_in=bool(on))
         if not on and askUser("Also sign out of all sites and delete the saved logins?", parent=dlg):
+            if _pane is not None and not _pane.closed and not _pane_open:
+                _close_pane()
             forget_logins()
         v = current_view()
         u = v.url().toString() if v else ""
@@ -5087,6 +4917,7 @@ def open_browse(url: str = None) -> None:
             old = tabs.currentIndex()
             open_tab(u, switch=True)
             close_tab(old)
+        refresh()
         tooltip("You'll stay signed in to sites you log in to here." if on else "Logins in this window are forgotten when Anki closes.", period=4000)
 
     stay_cb.toggled.connect(on_stay)
@@ -5117,9 +4948,9 @@ def open_browse(url: str = None) -> None:
     replace_b = QPushButton("Replace Current")
     replace_b.setAutoDefault(False)
     replace_b.setToolTip("Swap one playing stream for this page (or replace them all)")
-    save_b = QPushButton("★ Save…")
+    save_b = QPushButton("★ Favorite")
     save_b.setAutoDefault(False)
-    save_b.setToolTip("Save this page to a folder without changing what is playing")
+    save_b.setToolTip("Add or remove this page in Favorites")
     add_b = QPushButton()
     add_b.setAutoDefault(False)
     add_b.setStyleSheet("QPushButton { background: #3b82f6; color: #ffffff; font-weight: 600; padding: 5px 12px; border-radius: 6px; }"
@@ -5164,6 +4995,9 @@ def open_browse(url: str = None) -> None:
             else:
                 add_b.setEnabled(True)
                 add_b.setText(f"+ Add to Backdrop ({n}/{cap})")
+        cur_u, _ = _current_page_info()
+        faved = bool(cur_u and is_favorite(cur_u, c))
+        save_b.setText("★ Favorited" if faved else "☆ Favorite")
 
     lay = QVBoxLayout(dlg)
     lay.addLayout(sites_bar)
@@ -5208,38 +5042,16 @@ def open_browse(url: str = None) -> None:
             return "", ""
         return url, (v.title() or "").strip()
 
-    def save_current_to(folder_name: str) -> bool:
+    def toggle_current_favorite() -> bool:
         url, title = _current_page_info()
         if not url:
-            return False
-        if save_to_folder(folder_name, url, title):
-            refresh()
-            tooltip(f"Saved to {folder_name}", period=3000)
-            return True
-        return False
-
-    def open_save_menu() -> None:
-        url, _ = _current_page_info()
-        if not url:
             tooltip("Open a video or stream page first.", period=3000)
-            return
-        menu = QMenu(save_b)
-        folders = _sanitize_folders(conf().get("folders"))
-        for f in folders:
-            has = any(it["url"] == url for it in f["items"])
-            act = menu.addAction(f"✓ {f['name']}" if has else f["name"])
-            act.triggered.connect(lambda _c=False, fn=f["name"]: save_current_to(fn))
-        if folders:
-            menu.addSeparator()
-        new_act = menu.addAction("+ New folder…")
-
-        def prompt_new():
-            name, ok = QInputDialog.getText(dlg, "New Folder", "Folder name:")
-            if ok and name.strip():
-                save_current_to(name.strip())
-
-        new_act.triggered.connect(prompt_new)
-        menu.exec(save_b.mapToGlobal(save_b.rect().topLeft()))
+            return False
+        now_fav = toggle_favorite(url, title)
+        sync_buttons()
+        refresh()
+        tooltip("Added to Favorites ★" if now_fav else "Removed from Favorites", period=2500)
+        return now_fav
 
     def _with_spotify_scrape(v, url: str, finish) -> None:
         if spotify.is_spotify(url):
@@ -5282,6 +5094,7 @@ def open_browse(url: str = None) -> None:
     def on_tab_changed(_idx: int) -> None:
         v = current_view()
         addr.setText(v.url().toString() if v is not None else "")
+        sync_buttons()
 
     tabs.currentChanged.connect(on_tab_changed)
     back_b.clicked.connect(lambda: current_view() and current_view().back())
@@ -5335,7 +5148,7 @@ def open_browse(url: str = None) -> None:
 
     replace_b.clicked.connect(replace_menu)
     add_b.clicked.connect(lambda: pick(False))
-    save_b.clicked.connect(open_save_menu)
+    save_b.clicked.connect(toggle_current_favorite)
 
     def cleanup(_res):
         global _browse, _last_browse_url
@@ -5364,7 +5177,7 @@ def open_browse(url: str = None) -> None:
     dlg._replace_btn = replace_b
     dlg._pick_replace = pick_replace
     dlg._play_btn = play_b
-    dlg._save_current_to = save_current_to
+    dlg._toggle_favorite = toggle_current_favorite
     dlg._safety_bar = safety_bar
     dlg._allow_popup_btn = allow_popup_btn
     dlg._show_blocked = show_blocked
@@ -5372,6 +5185,7 @@ def open_browse(url: str = None) -> None:
     sync_buttons()
     _browse = dlg
     dlg.show()
+    seethrough.allow_on_fullscreen_space(dlg)
     dlg.raise_()
     dlg.activateWindow()
 
@@ -5647,8 +5461,18 @@ _install_peek_filter()
 _install_bridge()
 gui_hooks.main_window_did_init.append(_install_bridge)
 action = mw.form.menuTools.addAction("Backdrop Video…")
-action.setShortcut(_norm_shortcut(conf().get("dialog_shortcut")) or "")
+action.setShortcut(_norm_shortcut(conf().get("dialog_shortcut"), "Ctrl+Shift+B") or "")
 action.triggered.connect(open_dialog)
+side_action = None
+try:
+    from aqt.qt import QAction
+    side_action = QAction("Toggle Side Browser", mw)
+    side_action.setShortcut(_norm_shortcut(conf().get("side_browser_shortcut"), "Ctrl+Shift+S") or "")
+    side_action.triggered.connect(lambda _c=False: toggle_side_browser())
+    if hasattr(mw, "addAction"):
+        mw.addAction(side_action)
+except Exception:
+    side_action = None
 mw.addonManager.setConfigAction(__name__, open_dialog)
 gui_hooks.webview_will_set_content.append(on_set_content)
 gui_hooks.reviewer_did_show_question.append(lambda _card: allow_autoplay())

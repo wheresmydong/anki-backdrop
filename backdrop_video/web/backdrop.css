@@ -233,29 +233,47 @@
   pointer-events: none;
   transition: opacity 0.2s;
 }
-/* Behind Anki: the video's own settings (Backdrop strength, quality, fill) do nothing, so they step aside. */
+/* Behind Anki: Backdrop's own video settings (strength, quality, fill, dock) do nothing, so they step aside. */
 :root.bd-behind #bd-panel .bd-backdrop-only,
+:root.bd-behind #bd-panel .bd-dock-video-check,
+:root.bd-behind #bd-panel .bd-side-only,
 :root.bd-behind #bd-panel .bd-quality,
-:root.bd-behind #bd-panel .bd-adv-sep:has(+ .bd-quality),
-:root.bd-pside #bd-panel .bd-backdrop-only,
-:root.bd-pside #bd-panel .bd-quality,
-:root.bd-pside #bd-panel .bd-adv-sep:has(+ .bd-quality) {
+:root.bd-behind #bd-panel .bd-adv-sep:has(+ .bd-quality) {
   display: none !important;
 }
 
-/* Beside the card: the page is clear only over the browser; the card side keeps the card's own colour. */
-:root.bd-pside.bd-pside:not(#_),
-:root.bd-pside.bd-pside:not(#_) body:not(#_) {
-  background: transparent !important;
-  background-image: none !important;
+/* Independent Side Browser: works alone (keeps Anki's normal theme untouched) OR alongside Backdrop / Behind Anki
+   (fits Backdrop video and Behind Anki cleanly to the card half of the window). */
+:root.bd-browser-open:not(.bd-break) body {
+  width: calc(100vw - var(--bd-side-w, 38vw)) !important;
+  max-width: calc(100vw - var(--bd-side-w, 38vw)) !important;
+  min-width: 0 !important;
+  margin-left: 0 !important;
+  margin-right: var(--bd-side-w, 38vw) !important;
+  box-sizing: border-box !important;
+  overflow-x: hidden;
 }
-:root.bd-pside #bd-glass {
-  background: rgb(var(--bd-plate-rgb, 44, 44, 44)) !important;
+:root.bd-browser-open.bd-browser-left:not(.bd-break) body {
+  margin-left: var(--bd-side-w, 38vw) !important;
+  margin-right: 0 !important;
+}
+:root.bd-on.bd-browser-open:not(.bd-browser-left):not(.bd-break) #bd-layer {
+  left: 0;
+  right: var(--bd-side-w, 38vw);
+  width: auto;
+}
+:root.bd-on.bd-browser-open.bd-browser-left:not(.bd-break) #bd-layer {
+  left: var(--bd-side-w, 38vw);
+  right: 0;
+  width: auto;
+}
+:root.bd-behind.bd-browser-open:not(.bd-browser-left):not(.bd-break) #bd-glass {
+  left: 0;
   right: var(--bd-side-w, 38vw);
 }
-:root.bd-pside.bd-side-left #bd-glass {
-  right: 0;
+:root.bd-behind.bd-browser-open.bd-browser-left:not(.bd-break) #bd-glass {
   left: var(--bd-side-w, 38vw);
+  right: 0;
 }
 #bd-pane {
   position: fixed;
@@ -277,33 +295,45 @@
   --bd-pbar-fg: #e5e7eb;
   --bd-pbar-line: rgba(255, 255, 255, 0.14);
 }
-:root.bd-side-left #bd-pane {
+:root.bd-browser-left #bd-pane {
   right: auto;
   left: 0;
 }
-/* The page beside the card is drawn over this page, so Backdrop's tab (and a narrow window's panel) sit on the
-   card side of it, where they can be seen and clicked. */
-:root.bd-pside:not(.bd-side-left) #bd-panel {
+:root.bd-browser-left #bd-pane .bd-pbar {
+  border-left: 0;
+  border-right: 1px solid var(--bd-pbar-line);
+}
+:root.bd-break #bd-pane {
+  display: none;
+}
+/* Side Browser draws above mw.web, so the edge dock sits on the card side of the divider when the browser is on the right. */
+:root.bd-browser-open:not(.bd-browser-left):not(.bd-break) #bd-panel {
   right: var(--bd-side-w, 38vw);
 }
-@media (min-width: 621px) {
-  :root.bd-pside.bd-panel-open:not(.bd-side-left) #bd-panel {
+@media (min-width: 820px) {
+  :root.bd-browser-open.bd-panel-open:not(.bd-browser-left):not(.bd-break) {
+    --bd-eff-side-w: min(var(--bd-side-w, 38vw), calc(100vw - 490px));
+  }
+  :root.bd-browser-open.bd-panel-open:not(.bd-browser-left):not(.bd-break) #bd-panel {
     right: 0;
   }
-}
-/* The open panel sits at the right edge: the page beside it moves over (keeping its width) and the card side
-   gives up the room, so the page is never squeezed to a sliver. */
-@media (min-width: 621px) {
-  :root.bd-panel-open:not(.bd-side-left) #bd-pane {
+  :root.bd-browser-open.bd-panel-open:not(.bd-browser-left):not(.bd-break) #bd-pane {
     right: 290px;
+    width: var(--bd-eff-side-w, var(--bd-side-w, 38vw));
   }
-  :root.bd-on.bd-pside.bd-panel-open:not(.bd-side-left):not(.bd-break):not(.bd-peek) body {
-    width: calc(100vw - var(--bd-side-w, 38vw) - 290px) !important;
-    max-width: calc(100vw - var(--bd-side-w, 38vw) - 290px) !important;
-    margin-right: calc(var(--bd-side-w, 38vw) + 290px) !important;
+  :root.bd-browser-open.bd-panel-open:not(.bd-browser-left):not(.bd-break) body {
+    width: calc(100vw - var(--bd-eff-side-w, var(--bd-side-w, 38vw)) - 290px) !important;
+    max-width: calc(100vw - var(--bd-eff-side-w, var(--bd-side-w, 38vw)) - 290px) !important;
+    margin-right: calc(var(--bd-eff-side-w, var(--bd-side-w, 38vw)) + 290px) !important;
   }
-  :root.bd-pside.bd-panel-open:not(.bd-side-left) #bd-glass {
-    right: calc(var(--bd-side-w, 38vw) + 290px);
+  :root.bd-on.bd-browser-open.bd-panel-open:not(.bd-browser-left):not(.bd-break) #bd-layer,
+  :root.bd-behind.bd-browser-open.bd-panel-open:not(.bd-browser-left):not(.bd-break) #bd-glass {
+    right: calc(var(--bd-eff-side-w, var(--bd-side-w, 38vw)) + 290px);
+  }
+}
+@media (min-width: 621px) {
+  :root.bd-browser-open.bd-browser-left.bd-panel-open:not(.bd-break) body {
+    padding-right: 290px !important;
   }
 }
 #bd-pane .bd-pbar {
@@ -311,7 +341,7 @@
   height: 34px;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   padding: 0 6px;
   box-sizing: border-box;
   pointer-events: auto;
@@ -322,15 +352,18 @@
 }
 #bd-pane .bd-pbtn {
   flex: none;
-  width: 26px;
+  width: 24px;
   height: 24px;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: inherit;
-  font-size: 18px;
+  font-size: 17px;
   line-height: 1;
   cursor: pointer;
+}
+#bd-pane .bd-pbtn.bd-pbtn-sm {
+  font-size: 14px;
 }
 #bd-pane .bd-pbtn:hover {
   background: var(--bd-pbar-line);
@@ -393,11 +426,13 @@
 :root.bd-on.bd-plate.bd-scaled:not(.bd-nopic):not(.bd-break):not(.bd-peek) #popup-container {
   zoom: calc(1 / var(--bd-card-scale, 1));
 }
-:root.bd-on.bd-plate.bd-side:not(.bd-nopic):not(.bd-break):not(.bd-peek) #popup-container {
+:root.bd-on.bd-plate.bd-side:not(.bd-nopic):not(.bd-break):not(.bd-peek) #popup-container,
+:root.bd-browser-open:not(.bd-browser-left):not(.bd-break) #popup-container {
   right: calc(var(--bd-side-w, 38vw) + 10px) !important;
   max-width: calc(100vw - var(--bd-side-w, 38vw) - 20px) !important;
 }
-:root.bd-on.bd-plate.bd-side.bd-side-left:not(.bd-nopic):not(.bd-break):not(.bd-peek) #popup-container {
+:root.bd-on.bd-plate.bd-side.bd-side-left:not(.bd-nopic):not(.bd-break):not(.bd-peek) #popup-container,
+:root.bd-browser-open.bd-browser-left:not(.bd-break) #popup-container {
   right: 10px !important;
   max-width: calc(100vw - var(--bd-side-w, 38vw) - 20px) !important;
 }
@@ -647,22 +682,61 @@
   display: block;
 }
 
-#bd-panel .bd-tab {
-  display: block;
-  padding: 10px 6px 10px 8px;
+#bd-panel .bd-dock {
+  display: flex;
+  flex-direction: column;
   background: var(--bd-bg);
   border: 1px solid var(--bd-line);
   border-right: 0;
   border-radius: 10px 0 0 10px;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
-  color: var(--bd-dim);
-  opacity: 0.55;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
+  overflow: hidden;
+  opacity: 0.6;
   transition: opacity 0.2s;
 }
 
-#bd-panel .bd-tab:hover {
+#bd-panel .bd-dock:hover,
+:root.bd-browser-open #bd-panel .bd-dock {
+  opacity: 0.88;
+}
+:root.bd-browser-open #bd-panel .bd-dock:hover {
   opacity: 1;
+}
+
+#bd-panel .bd-tab {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 9px 7px 9px 9px;
+  background: transparent;
+  color: var(--bd-dim);
+  transition: background 0.15s, color 0.15s;
+}
+
+#bd-panel .bd-tab + .bd-tab {
+  border-top: 1px solid var(--bd-line);
+}
+
+#bd-panel .bd-tab:hover {
+  background: var(--bd-hover);
   color: var(--bd-fg);
+}
+
+#bd-panel .bd-tab.bd-active {
+  color: var(--bd-accent);
+  background: var(--bd-accent-soft);
+}
+
+#bd-panel .bd-head-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+#bd-panel .bd-head-browser.bd-active {
+  color: var(--bd-accent);
+  background: var(--bd-accent-soft);
 }
 
 #bd-panel .bd-box {
@@ -678,18 +752,18 @@
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.24);
 }
 
-:root.bd-panel-open #bd-panel .bd-tab { display: none; }
+:root.bd-panel-open #bd-panel .bd-dock { display: none; }
 :root.bd-panel-open #bd-panel .bd-box { display: block; }
 
-/* Make room so the open panel never covers the card (in Side-by-side the panel floats over the right video pane). */
-:root.bd-panel-open:not(.bd-side) body {
+/* Make room so the open panel never covers the card (in docked video Side-by-side the panel floats over the right video pane). */
+:root.bd-panel-open:not(.bd-side):not(.bd-browser-open) body {
   padding-right: 290px !important;
   box-sizing: border-box;
 }
 
 /* Too narrow to share: the panel floats over the page instead of squeezing the card. */
 @media (max-width: 620px) {
-  :root.bd-panel-open:not(.bd-side) body { padding-right: 0 !important; }
+  :root.bd-panel-open:not(.bd-side):not(.bd-browser-open) body { padding-right: 0 !important; }
 }
 
 #bd-panel .bd-head {
@@ -1209,56 +1283,6 @@
   color: var(--bd-accent);
 }
 
-#bd-panel .bd-save-pop {
-  margin-bottom: 8px;
-  padding: 8px 9px;
-  border: 1px solid var(--bd-accent);
-  border-radius: 10px;
-  background: var(--bd-accent-soft);
-}
-
-#bd-panel .bd-save-pop[hidden] {
-  display: none;
-}
-
-#bd-panel .bd-save-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--bd-dim);
-  margin-bottom: 5px;
-}
-
-#bd-panel .bd-save-form,
-#bd-panel .bd-new-folder-form {
-  display: flex;
-  gap: 4px;
-  margin-top: 6px;
-}
-
-#bd-panel .bd-save-form input,
-#bd-panel .bd-new-folder-form input {
-  flex: 1;
-  min-width: 0;
-  padding: 3px 6px;
-  font-size: 12px;
-  color: inherit;
-  background: var(--bd-bg);
-  border: 1px solid var(--bd-line);
-  border-radius: 6px;
-}
-
-#bd-panel .bd-save-form button,
-#bd-panel .bd-new-folder-form button {
-  padding: 3px 8px;
-  font-size: 11px;
-  border-radius: 6px;
-  background: var(--bd-accent);
-  color: #ffffff;
-}
-
 #bd-panel .bd-sec-head {
   display: flex;
   align-items: center;
@@ -1301,38 +1325,6 @@
   font-weight: 600;
 }
 
-#bd-panel .bd-folder-pills {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 2px;
-}
-
-#bd-panel .bd-folder-pill {
-  max-width: 100%;
-  padding: 3px 8px;
-  font-size: 11px;
-  background: var(--bd-bg);
-  border: 1px solid var(--bd-line);
-  border-radius: 999px;
-  color: var(--bd-dim);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-#bd-panel .bd-folder-pill:hover {
-  background: var(--bd-hover);
-  color: var(--bd-fg);
-}
-
-#bd-panel .bd-folder-pill.bd-active {
-  color: var(--bd-accent);
-  background: var(--bd-accent-soft);
-  border-color: var(--bd-accent);
-  font-weight: 600;
-}
-
 #bd-panel .bd-select-bar {
   display: flex;
   align-items: center;
@@ -1350,12 +1342,13 @@
   color: #ffffff;
 }
 
-#bd-panel .bd-folder-body {
-  margin-top: 7px;
-  padding: 5px;
-  background: var(--bd-bg);
-  border: 1px solid var(--bd-surface-line);
-  border-radius: 8px;
+#bd-panel .bd-fav-body {
+  margin-top: 6px;
+  max-height: 180px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 #bd-panel .bd-folder-empty {
@@ -1373,25 +1366,6 @@
 #bd-panel .bd-selectable.bd-selected {
   color: var(--bd-accent);
   background: var(--bd-accent-soft);
-  font-weight: 600;
-}
-
-#bd-panel .bd-del-folder {
-  display: block;
-  margin: 5px 0 0 auto;
-  padding: 2px 6px;
-  font-size: 10px;
-  border-radius: 4px;
-  color: var(--bd-dim);
-}
-
-#bd-panel .bd-del-folder:hover {
-  background: var(--bd-hover);
-  color: var(--bd-fg);
-}
-
-#bd-panel .bd-del-folder.bd-danger {
-  color: #ef4444;
   font-weight: 600;
 }
 
@@ -1592,13 +1566,20 @@
   background: transparent;
   transition: background-color 0.15s;
 }
-:root.bd-on.bd-side:not(.bd-nopic):not(.bd-break):not(.bd-peek) #bd-split-handle {
+:root.bd-on.bd-side:not(.bd-nopic):not(.bd-break):not(.bd-peek) #bd-split-handle,
+:root.bd-browser-open:not(.bd-break) #bd-split-handle {
   display: block;
 }
-:root.bd-on.bd-side.bd-side-left:not(.bd-nopic):not(.bd-break):not(.bd-peek) #bd-split-handle {
+:root.bd-on.bd-side.bd-side-left:not(.bd-nopic):not(.bd-break):not(.bd-peek) #bd-split-handle,
+:root.bd-browser-open.bd-browser-left:not(.bd-break) #bd-split-handle {
   right: auto;
   left: var(--bd-side-w, 38vw);
   transform: translateX(-3px);
+}
+@media (min-width: 820px) {
+  :root.bd-browser-open.bd-panel-open:not(.bd-browser-left):not(.bd-break) #bd-split-handle {
+    right: calc(var(--bd-eff-side-w, var(--bd-side-w, 38vw)) + 290px);
+  }
 }
 #bd-split-handle:hover,
 :root.bd-resizing #bd-split-handle {
@@ -1855,6 +1836,15 @@
 :root.bd-on.bd-side.bd-side-left:not(.bd-nopic):not(.bd-break):not(.bd-peek) #bd-mini-queue {
   left: 14px;
   right: auto;
+}
+/* Keep the mini scrubber bar clear of the Side Browser (which draws above mw.web). */
+:root.bd-browser-open:not(.bd-browser-left):not(.bd-break) #bd-mini:not(.bd-mini-left),
+:root.bd-browser-open:not(.bd-browser-left):not(.bd-break) #bd-mini-queue:not(.bd-mini-left) {
+  right: calc(var(--bd-side-w, 38vw) + 14px);
+}
+:root.bd-browser-open.bd-browser-left:not(.bd-break) #bd-mini.bd-mini-left,
+:root.bd-browser-open.bd-browser-left:not(.bd-break) #bd-mini-queue.bd-mini-left {
+  left: calc(var(--bd-side-w, 38vw) + 14px);
 }
 #bd-mini .bd-mini-head {
   display: flex;

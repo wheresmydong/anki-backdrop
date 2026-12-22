@@ -311,32 +311,36 @@ try:
 finally:
     sys.version_info = orig_ver
     ns["os"].path.exists = os_path_exists
-# Saved folders: create, save (case-insensitive dedupe), title sync, play_urls (cap at 4), unsave, delete, and Browse start URL.
+# Flat Favorites: toggle/add (dedupe), title sync, play_urls (cap at 4), remove, lossless migration from legacy folders, and Browse start URL.
 store.clear()
-ns["apply"]({"create_folder": "Lofi"})
-ns["apply"]({"save_item": {"folder": "lofi", "url": "https://example.com/a.webm", "title": "Track A"}})
-ns["apply"]({"save_item": {"folder": "Lofi", "url": "https://example.com/a.webm", "title": "Dup"}})  # no duplicate
-ns["apply"]({"save_item": {"folder": "Chill", "url": "https://example.com/b.webm", "title": ""}})
-flds = ns["state"](True)["folders"]
-assert len(flds) == 2 and flds[0]["name"] == "Lofi" and len(flds[0]["items"]) == 1 and flds[0]["items"][0]["title"] == "Track A", flds
+ns["apply"]({"toggle_favorite": {"url": "https://example.com/a.webm", "title": "Track A"}})
+ns["add_favorite"]("https://example.com/a.webm", "Dup")  # no duplicate
+ns["apply"]({"toggle_favorite": {"url": "https://example.com/b.webm", "title": ""}})
+favs = ns["state"](True)["favorites"]
+assert len(favs) == 2 and favs[0]["url"] == "https://example.com/b.webm" and favs[1]["title"] == "Track A", favs
 ns["set_title"]("Track B", "https://example.com/b.webm")
-assert ns["state"](True)["folders"][1]["items"][0]["title"] == "Track B"
+assert ns["state"](True)["favorites"][0]["title"] == "Track B"
 ns["apply"]({"play_urls": ["https://example.com/a.webm", "https://example.com/b.webm", "https://example.com/c.webm", "https://example.com/d.webm", "https://example.com/e.webm"]})
 st_multi = ns["state"](True)
 assert st_multi["on"] and len(st_multi["urls"]) == 4 and st_multi["urls"][0] == "https://example.com/a.webm", st_multi
-ns["apply"]({"unsave_item": {"folder": "Lofi", "url": "https://example.com/a.webm"}})
-assert ns["state"](True)["folders"][0]["items"] == []
-ns["apply"]({"delete_folder": "Lofi"})
-assert [f["name"] for f in ns["state"](True)["folders"]] == ["Chill"]
-# Regression: playing a video and closing it with X (remove_url) or turning off NEVER deletes saved folders.
+ns["apply"]({"remove_favorite": "https://example.com/a.webm"})
+assert [it["url"] for it in ns["state"](True)["favorites"]] == ["https://example.com/b.webm"]
+# Regression: playing a video and closing it with X (remove_url) or turning off NEVER deletes Favorites.
 ns["apply"]({"url": "https://example.com/play-then-close.webm"})
 ns["apply"]({"remove_url": "https://example.com/play-then-close.webm"})
-assert [f["name"] for f in ns["state"](True)["folders"]] == ["Chill"] and len(ns["state"](True)["folders"][0]["items"]) == 1
-assert ns["rename_folder"]("Chill", "Study Beats") is True
-assert ns["create_folder"]("Focus") is True
-assert ns["move_folder_item"]("Study Beats", "Focus", "https://example.com/b.webm") is True
-f_after = ns["state"](True)["folders"]
-assert [f["name"] for f in f_after] == ["Study Beats", "Focus"] and f_after[0]["items"] == [] and len(f_after[1]["items"]) == 1, f_after
+assert [it["url"] for it in ns["state"](True)["favorites"]] == ["https://example.com/b.webm"]
+# Lossless migration from legacy folders config into flat favorites (deduped by URL),
+# including Anki's real getConfig() merge where favorites defaults to [] alongside legacy folders!
+store.clear()
+store["favorites"] = []
+store["folders"] = [
+    {"name": "Lofi", "items": [{"url": "https://example.com/m1.webm", "title": "M1"}, {"url": "https://example.com/m2.webm", "title": "M2"}]},
+    {"name": "Chill", "items": [{"url": "https://example.com/m2.webm", "title": "Dup"}, {"url": "https://example.com/m3.webm", "title": "M3"}]},
+]
+migrated = ns["conf"]()["favorites"]
+assert [it["url"] for it in migrated] == ["https://example.com/m1.webm", "https://example.com/m2.webm", "https://example.com/m3.webm"], migrated
+assert migrated[1]["title"] == "M2"
+store.clear()
 # Browse start URL avoids reopening an already-playing video and falls back to that site's home page.
 ns["_last_browse_url"] = "https://www.twitch.tv/lofi_channel"
 store.update(on=True, url="https://www.twitch.tv/lofi_channel", urls=["https://www.twitch.tv/lofi_channel"])
@@ -641,12 +645,12 @@ store["volumes"] = ["not", "a", "dict"]  # hand-edited config
 assert ns["state"](True)["volumes"] == {}
 ns["apply"]({"volumes": {"youtu.be/aaaaaaaaaa3": 20}})
 assert store["volumes"] == {"youtu.be/aaaaaaaaaa3": 20}, store["volumes"]
-# Rename a saved link: the folder, Recent and Now Playing all show the new name.
-store.update(folders=[{"name": "Streams", "items": [{"url": "youtu.be/aaaaaaaaaa3", "title": "old"}]}],
+# Rename a favorite link: Favorites, Recent and Now Playing all show the new name.
+store.update(favorites=[{"url": "youtu.be/aaaaaaaaaa3", "title": "old"}],
              recent=[{"url": "youtu.be/aaaaaaaaaa3", "title": "old"}])
-ns["apply"]({"rename_item": {"folder": "streams", "url": "youtu.be/aaaaaaaaaa3", "title": "  My   stream "}})
-assert store["folders"][0]["items"][0]["title"] == "My stream" and store["recent"][0]["title"] == "My stream" and store["title"] == "My stream"
-assert ns["rename_saved"]("Streams", "youtu.be/missing", "x") is False and ns["rename_saved"]("Streams", "youtu.be/aaaaaaaaaa3", "  ") is False
+ns["apply"]({"rename_favorite": {"url": "youtu.be/aaaaaaaaaa3", "title": "  My   stream "}})
+assert store["favorites"][0]["title"] == "My stream" and store["recent"][0]["title"] == "My stream" and store["title"] == "My stream"
+assert ns["rename_favorite"]("youtu.be/missing", "x") is False and ns["rename_favorite"]("youtu.be/aaaaaaaaaa3", "  ") is False
 # Your own quick links: only web addresses with a name, at most 6.
 # A YouTube video whose owner allows it only on YouTube goes to the converter instead of giving up,
 # once per 10 minutes, and only for a link that is playing (card scripts can send this message too).
@@ -828,7 +832,7 @@ finally:
     live._status.clear()
 
 _saved30 = [f"https://streams.example/ch{i}" for i in range(30)]
-store.update(folders=[{"name": "Favs", "items": [{"url": u, "title": f"Ch {i}"} for i, u in enumerate(_saved30)]}], recent=[])
+store.update(favorites=[{"url": u, "title": f"Ch {i}"} for i, u in enumerate(_saved30)], recent=[])
 _submitted = []
 class _FakePool:
     def submit(self, fn, *args):
@@ -964,10 +968,10 @@ try:
     assert not _evals and ns["active_urls"]() == [cur]
     aqt.mw.state = "deckBrowser"
     store["repeat"] = "off"
-    # My queue & saved links: the next link in the folder it's saved in.
+    # My queue & favorites: the next link in Favorites.
     store["end_mode"] = "saved"
-    store["folders"] = [{"name": "Rain", "items": [{"url": "https://example.com/1.webm", "title": "One"},
-                                                   {"url": "https://example.com/2.webm", "title": "Two"}]}]
+    store["favorites"] = [{"url": "https://example.com/1.webm", "title": "One"},
+                          {"url": "https://example.com/2.webm", "title": "Two"}]
     ns["play_url"]("https://example.com/1.webm")
     ns["on_js_message"]((False, None), "backdrop:ended:https://example.com/1.webm", None)
     assert ns["active_urls"]() == ["https://example.com/2.webm"]
@@ -975,9 +979,9 @@ try:
     store["repeat"] = "one"
     ns["on_js_message"]((False, None), "backdrop:skip:https://example.com/2.webm", None)
     assert ns["active_urls"]() == ["https://example.com/1.webm"]
-    # Shuffle (single videos): a random other link of the same folder, never the one playing.
+    # Shuffle (single videos): a random other link from Favorites, never the one playing.
     store["repeat"] = "shuffle"
-    store["folders"][0]["items"].append({"url": "https://example.com/3.webm", "title": "Three"})
+    store["favorites"].append({"url": "https://example.com/3.webm", "title": "Three"})
     assert ns["state"](True)["up_next"]["title"].startswith("A random saved link")
     ns["on_js_message"]((False, None), "backdrop:ended:https://example.com/1.webm", None)
     assert ns["active_urls"]()[0] in ("https://example.com/2.webm", "https://example.com/3.webm"), ns["active_urls"]()
@@ -1788,65 +1792,108 @@ ns["tooltip"] = lambda msg, period=0: _tips.append(msg)
 ns["refresh"] = lambda *a, **k: _refreshes.append(1)
 try:
     assert "glass" not in ns["DEFAULTS"] and ns["DEFAULTS"]["glass_bg"] == 0 and ns["DEFAULTS"]["resize_cards"] is False
+    assert "folders" not in ns["DEFAULTS"] and ns["DEFAULTS"]["favorites"] == []
+    assert ns["DEFAULTS"]["side_browser_home"] == "https://www.google.com/"
+    assert ns["DEFAULTS"]["side_browser_shortcut"] == "Ctrl+Shift+S"
     assert ns["_glass_bg"]({"glass_bg": 250}) == 100 and ns["_glass_bg"]({"glass_bg": "x"}) == 0 and ns["_glass_bg"]({"glass_bg": True}) == 0
+    assert ns["_norm_side_home"]("chatgpt.com") == "https://chatgpt.com"
+    assert ns["_norm_side_home"]("not a url") == "https://www.google.com/"
     want = ns["_player_want"]
-    HOME = ns["layer"].HOME_URL
     base = dict(ns["DEFAULTS"])
-    # Side by side: Backdrop's own video beside the card when it plays the link (any site; Anki's page engine
-    # can't play most sites' video), a page for looking things up when nothing plays, and a link Backdrop
-    # can't play opens as its page.
-    assert want({**base, "side_by_side": True, "on": True, "url": "https://youtu.be/x"}) == (None, None)
-    assert want({**base, "side_by_side": True, "on": True, "url": "spotify:app"}) == (None, None)
-    assert want({**base, "side_by_side": True, "on": False, "url": "https://youtu.be/x"}) == ("side", HOME)
-    ns["_pl_offer"] = "https://site.example/v/1"
-    assert want({**base, "side_by_side": True, "on": True, "url": "https://site.example/v/1"}) == ("side", "https://site.example/v/1")
-    ns["_pl_offer"] = None
-    ns["_pl_behind"] = "https://site.example/v/2"  # switched to Side by side while it played behind Anki
-    assert want({**base, "side_by_side": True, "on": True, "url": "https://site.example/v/2"}) == ("side", "https://site.example/v/2")
-    ns["_pl_behind"] = None
-    # Behind Anki: only the link you chose to play behind, while it is the one playing.
+    # Behind Anki: only the link you chose to play behind, completely independent of Side Browser.
     ns["_pl_behind"] = "https://www.netflix.com/watch/1"
     assert want({**base, "on": True, "url": "https://www.netflix.com/watch/1"}) == ("behind", "https://www.netflix.com/watch/1")
     assert want({**base, "on": False, "url": "https://www.netflix.com/watch/1"}) == (None, None)
     assert want({**base, "on": True, "url": "https://other.example/v"}) == (None, None)
-    # No Chrome-family browser: the page beside the card still works (it's inside Anki); behind Anki doesn't.
+    # Side Browser is completely independent of Backdrop video and Behind Anki (can run alongside both!).
+    ns["_pane_open"] = True
+    assert ns["_pane_want"]() is True
+    assert want({**base, "on": True, "url": "https://www.netflix.com/watch/1"}) == ("behind", "https://www.netflix.com/watch/1")
+    # No Chrome-family browser: Side Browser still works (it's inside Anki); Behind Anki doesn't.
     ns["player_available"] = lambda: False
-    assert want({**base, "side_by_side": True, "on": False, "url": ""}) == ("side", HOME)
-    ns["_pl_behind"] = "https://www.netflix.com/watch/1"
+    assert ns["_pane_want"]() is True
     assert want({**base, "on": True, "url": "https://www.netflix.com/watch/1"}) == (None, None)
     ns["_pl_behind"] = None
+    ns["_pane_open"] = False
     ns["player_available"] = lambda: True
-    ns["_pl_behind"] = None
-    # The bar's box: links open, anything else is a Google search.
+
+    # Independent Side Browser lifecycle: toggle hides without destroying, close_side_browser destroys & unloads.
+    closed_calls, hide_calls, media_calls = [], [], []
+    fake_pane = types.SimpleNamespace(
+        navigate=lambda u: None, closed=False,
+        hide=lambda: hide_calls.append(1),
+        close_layer=lambda: closed_calls.append(1),
+        media=lambda **kw: media_calls.append(kw),
+        info={"url": "https://www.google.com/search?q=nephron", "title": "nephron - Google"},
+    )
+    aqt.mw.state = "review"
+    ns["_pane"] = fake_pane
+    ns["_pane_open"] = True
+    # Backdrop pause and volume NEVER touch the independent Side Browser!
+    ns["_player_pause"](True)
+    ns["_player_volume"]()
+    assert media_calls == [], media_calls
+    # Edge tab toggle hides without closing (keeps page alive in memory).
+    ns["toggle_side_browser"]()
+    assert ns["_pane_open"] is False and hide_calls == [1] and closed_calls == [] and ns["_pane"] is fake_pane
+    # Reopen via toggle: instant show, same pane object still alive.
+    ns["toggle_side_browser"]()
+    assert ns["_pane_open"] is True and ns["_pane"] is fake_pane
+    # Leaving study screens immediately hides the Side Browser without destroying it (zero flicker over Deck List).
+    ns["on_state_will_change"]("deckBrowser", "review")
+    assert len(hide_calls) == 2 and ns["_pane"] is fake_pane and ns["_pane_open"] is True
+    # Switching side_position clears _pane_rect so it never flashes on the old side.
+    ns["_pane_rect"] = (800.0, 34.0, 480.0, 766.0)
+    ns["apply"]({"side_position": "left"})
+    assert ns["_pane_rect"] is None
+    ns["apply"]({"side_position": "right"})
+    # × close_side_browser: unloads and destroys the pane cleanly.
+    ns["close_side_browser"]()
+    assert ns["_pane_open"] is False and closed_calls == [1] and ns["_pane"] is None
+    # Toggling on deckBrowser gives a helpful tooltip and stays closed.
+    aqt.mw.state = "deckBrowser"
+    _tips.clear()
+    ns["toggle_side_browser"]()
+    assert ns["_pane_open"] is False and "Open a deck" in _tips[-1], _tips
+    aqt.mw.state = "review"
+
+    # The Side Browser address bar: links open, search terms use Google (or DuckDuckGo if DDG home is chosen).
     went = []
-    ns["_pane"] = types.SimpleNamespace(navigate=went.append, closed=False)
-    ns["_pl_mode"] = "side"
-    for text, url in (("loop of henle", "https://duckduckgo.com/?q=loop+of+henle"),
+    ns["_pane"] = types.SimpleNamespace(navigate=went.append, closed=False, info={"url": "", "title": ""})
+    _store.update({**base, "side_browser_home": "https://www.google.com/"})
+    for text, url in (("loop of henle", "https://www.google.com/search?q=loop+of+henle"),
                       ("uptodate.com", "https://uptodate.com"), ("nih.gov/health/x?y=1", "https://nih.gov/health/x?y=1"),
-                      ("https://a.example/p q", "https://a.example/p q"), ("nephron", "https://duckduckgo.com/?q=nephron"),
+                      ("https://a.example/p q", "https://a.example/p q"), ("nephron", "https://www.google.com/search?q=nephron"),
                       ("  ", None)):
         went.clear()
-        ns["_player_go"](text)
+        ns["_pane_go"](text)
         assert went == ([url] if url else []), (text, went)
-    # Where the page wants the browser: nonsense sizes are ignored.
+    _store.update({"side_browser_home": "https://duckduckgo.com/"})
+    went.clear()
+    ns["_pane_go"]("nephron")
+    assert went == ["https://duckduckgo.com/?q=nephron"], went
+    _store.update({"side_browser_home": "https://www.google.com/"})
+
+    # Where the page wants Behind Anki & Side Browser: separate rects, nonsense sizes ignored.
     placed = []
     _orig_soon, _orig_reclear = ns["_place_soon"], ns["seethrough"].reclear
-    ns["_place_soon"] = lambda: placed.append(ns["_pl_rect"])
+    ns["_place_soon"] = lambda: placed.append((ns["_pl_rect"], ns["_pane_rect"]))
     ns["seethrough"].reclear = lambda: None
     try:
-        ns["_pl_rect"] = None
+        ns["_pl_rect"] = ns["_pane_rect"] = None
         ns["_player_cmd"]({"act": "rect", "x": 0, "y": 0, "w": float("nan"), "h": 400})
         ns["_player_cmd"]({"act": "rect", "x": 0, "y": 0, "w": 10, "h": 400})
-        ns["_player_cmd"]({"act": "rect", "x": "a", "y": 0, "w": 500, "h": 400})
-        assert placed == [] and ns["_pl_rect"] is None, placed
-        ns["_player_cmd"]({"act": "rect", "x": 900, "y": 34, "w": 540, "h": 800})
-        assert placed == [(900.0, 34.0, 540.0, 800.0)], placed
+        ns["_player_cmd"]({"act": "pane_rect", "x": "a", "y": 0, "w": 500, "h": 400})
+        assert placed == [] and ns["_pl_rect"] is None and ns["_pane_rect"] is None, placed
+        ns["_player_cmd"]({"act": "rect", "x": 0, "y": 0, "w": 800, "h": 800})
+        ns["_player_cmd"]({"act": "pane_rect", "x": 800, "y": 34, "w": 480, "h": 766})
+        assert ns["_pl_rect"] == (0.0, 0.0, 800.0, 800.0) and ns["_pane_rect"] == (800.0, 34.0, 480.0, 766.0), placed
     finally:
         ns["_place_soon"], ns["seethrough"].reclear = _orig_soon, _orig_reclear
         ns["_pane"] = None
         ns["_pl_mode"] = None
-        ns["_pl_rect"] = None
-    # A link that won't play inside Anki: the panel offers "Play behind Anki" (or says how to get a browser).
+        ns["_pl_rect"] = ns["_pane_rect"] = None
+    # A link that won't play inside Anki: offers "Play behind Anki" (never hijacks Side Browser).
     _store.update({**base, "on": True, "url": "https://www.netflix.com/watch/1"})
     ns["_offer_behind"]("https://www.netflix.com/watch/1", "Netflix doesn't allow being shown inside other apps.")
     assert ns["_pl_offer"] == "https://www.netflix.com/watch/1" and _refreshes and "Play behind Anki" in _tips[-1], _tips
@@ -1858,13 +1905,6 @@ try:
     ns["player"].IS_MAC = True
     ns["_offer_behind"]("https://www.netflix.com/watch/1", "Nope.")
     assert "install Chrome or Edge" in _tips[-1] and ns["_pl_offer"] is None, _tips
-    # In Side by side the link's page opens beside the card instead (no browser needed).
-    _store.update({**base, "on": True, "side_by_side": True, "url": "https://site.example/v/1"})
-    ns["_offer_behind"]("https://site.example/v/1", "Nope.")
-    assert ns["_pl_offer"] == "https://site.example/v/1" and "beside the card" in _tips[-1], _tips
-    assert ns["_player_want"](ns["conf"]()) == ("side", "https://site.example/v/1")
-    ns["_pl_offer"] = None
-    _store.update({"side_by_side": False})
     ns["player"].IS_MAC = _orig_mac
 finally:
     for k, v in _saved_fns.items():
