@@ -433,7 +433,7 @@ extra_res = run_html(
 )
 assert "4K, 60 fps" in extra_res["hint60"], extra_res
 assert "blur(14px)" in extra_res["frostFilter"] and extra_res["frostShadow"] != "none" and not extra_res["frostNoGlass"], extra_res
-assert extra_res["tt0Filter"] == "none" and extra_res["tt0Shadow"] == "none" and extra_res["tt0Border"] == "rgba(255, 255, 255, 0.300)" and extra_res["tt0NoGlass"], extra_res
+assert extra_res["tt0Filter"] == "none" and extra_res["tt0Shadow"] == "none" and extra_res["tt0Border"] == "rgba(255, 255, 255, 0.000)" and extra_res["tt0NoGlass"], extra_res
 assert "blur(7px)" in extra_res["tt50GlassVar"] and not extra_res["tt50NoGlass"], extra_res
 assert any(c == 'backdrop:set:{"true_transparency":true}' for c in extra_res["cmds"]), extra_res
 assert extra_res["recentCountBefore"] == 1 and extra_res["recentCountAfter"] == 0, extra_res
@@ -1343,7 +1343,7 @@ run_html(f"<!doctype html><html><head><style>{CSS}</style><script>{JS}</script><
 from PyQt6.QtWebEngineCore import QWebEngineSettings as _WS
 page.settings().setAttribute(_WS.WebAttribute.PlaybackRequiresUserGesture, False)  # as Anki's allow_autoplay()
 _js("""(() => { const p = HTMLAudioElement.prototype.play; window._auds = [];
-  HTMLAudioElement.prototype.play = function () { if (!window._auds.includes(this)) window._auds.push(this); return p.call(this); };
+  HTMLAudioElement.prototype.play = function () { if (this.getAttribute('src') && !window._auds.includes(this)) window._auds.push(this); return p.call(this); };
   return 1; })()""")
 _js("backdrop.start(%s)" % json.dumps({**base, "streams": [direct]}))
 _wait(2500)
@@ -2301,7 +2301,7 @@ assert r_gl["tintAfterSlide"] == "rgba(44, 44, 44, 0.8)" and 'backdrop:set:{"gla
 assert r_gl["peekClass"] is True and r_gl["peekTint"] == "0" and r_gl["peekSent"] == [True, False], r_gl
 assert r_gl["rowSent"] == ["pause", "close"], r_gl
 assert r_gl["layerWithBoth"] is False, r_gl
-assert r_gl["clearEdge"] == "rgba(255, 255, 255, 0.300)", r_gl
+assert r_gl["clearEdge"] == "rgba(255, 255, 255, 0.030)", r_gl
 sd = r_gl["side"]
 assert sd["classes"] == ["bd-browser-open"] and sd["layer"] is False and sd["addr"] == "https://www.google.com/", sd
 assert abs(sd["hole"][0] - W * 0.6) <= 2 and sd["hole"][1] == 34 and sd["hole"][2] == W, sd

@@ -88,6 +88,8 @@ window.backdrop = (() => {
   function start(next) {
     const wasOn = !!(cfg && cfg.on);
     const prevFavs = cfg && Array.isArray(cfg.favorites) ? cfg.favorites : [];
+    const stopped = (s) => !!(cfg.paused || s.held);
+    const before = new Map(cfg ? slots.map((s) => [s, stopped(s)]) : []);
     cfg = next;
     if (!Array.isArray(cfg.favorites)) cfg.favorites = prevFavs;
     root.classList.toggle("bd-plate", !!cfg.plate);
@@ -124,6 +126,12 @@ window.backdrop = (() => {
       root.classList.toggle("bd-side-left", !!(docked && cfg.side_position === "left"));
       root.style.setProperty("--bd-canvas", night() ? "#2c2c2c" : "#f5f5f5");
       syncSlots(list, !wasOn || !!cfg.rebuild);
+      // Videos that stay but were paused or resumed from Anki (the same one picked again, another added next to it).
+      for (const s of slots) {
+        if (!before.has(s) || !s.media || s.spApp || before.get(s) === stopped(s)) continue;
+        if (stopped(s)) pauseSlot(s);
+        else if (!zoomPaused.has(s.url)) resumeSlot(s);
+      }
       style(cfg.strength);
       setVolume(cfg.volume);
       for (const s of slots) applySlotSpeed(s, false);
@@ -158,7 +166,7 @@ window.backdrop = (() => {
   const night = () => document.body.classList.contains("nightMode") || root.classList.contains("night-mode") || root.dataset.rfTheme === "dark";
 
   function sameSlot(slot, spec) {
-    if (!slot || slot.url !== spec.url || slot.kind !== spec.kind) return false;
+    if (!slot || slot.stale || slot.url !== spec.url || slot.kind !== spec.kind) return false;
     const base = (src) => (src || "").split("?")[0];
     if (slot.kind === "spotify") return !!slot.spApp === !!spec.app && (slot.spApp || (slot.audioSrc || "") === (spec.audio || ""));
     if (slot.yt || spec.yt) return slot.src === spec.src;
@@ -474,7 +482,34 @@ window.backdrop = (() => {
     slot.media = media;
     el.appendChild(media);
     if (pageFresh) restoreStill(slot);
+    if (slot.audio || media.tagName === "VIDEO") unblockSound(slot);
     return slot;
+  }
+
+  // On decks with automatic audio off, Anki makes the page wait for a click before any sound. Backdrop lifts that, but it
+  // takes effect a moment later, and a player built before then stays blocked for good (a silent picture, or none).
+  // An empty player built now tells which it is; if blocked, the video is built again as soon as sound is allowed.
+  function soundBlocked(then) {
+    document.createElement("audio").play().catch((e) => { if (e.name === "NotAllowedError") then(); });
+  }
+  function unblockSound(slot, tries = 0) {
+    soundBlocked(() => {
+      slot.blocked = true;
+      if (tries < 100) setTimeout(() => { if (slots.includes(slot)) unblockSound(slot, tries + 1); }, 100);
+    });
+    if (slot.blocked) {
+      slot.blocked = false;
+      setTimeout(() => {  // the answer above comes first
+        if (slot.blocked || !slots.includes(slot) || !cfg || !cfg.on) return;
+        slot.stale = true;
+        syncSlots(normalizeStreams(cfg), false);
+        style(cfg.strength);
+        setVolume(cfg.volume);
+        for (const s of slots) applySlotSpeed(s, false);
+        layoutSlots();
+        update();
+      }, 0);
+    }
   }
 
   function layoutSlots() {
@@ -933,8 +968,8 @@ window.backdrop = (() => {
     if (trueTrans) {
       const glassBlur = Math.round(14 * alpha);
       const glassSat = (1 + 0.15 * alpha).toFixed(2);
-      // The blur and shadow fade with the card, but a thin edge always stays so you can see where the card ends.
-      const borderAlpha = (dark ? 0.3 : 0.2).toFixed(3);
+      // The blur, shadow and thin edge fade with the card: a fully clear card leaves no line behind.
+      const borderAlpha = ((dark ? 0.3 : 0.2) * alpha).toFixed(3);
       const shadowAlpha = (0.16 * alpha).toFixed(3);
       root.style.setProperty("--bd-glass-filter", glassBlur > 0 ? `blur(${glassBlur}px) saturate(${glassSat})` : "none");
       root.style.setProperty("--bd-plate-border", dark ? `rgba(255, 255, 255, ${borderAlpha})` : `rgba(0, 0, 0, ${borderAlpha})`);
