@@ -19,6 +19,7 @@ from aqt.utils import askUser, tooltip
 
 from . import layer, live, player, seethrough, spotify
 
+layer.blocked_host = lambda host: _is_ad_host(host)
 live.converter_home = lambda: getattr(getattr(mw, "pm", None), "base", None)
 urlparse = live.urlparse  # never raises on a malformed link (one saved in the queue broke every card page)
 
@@ -677,6 +678,17 @@ def _page_gone(mode) -> None:
     refresh()
 
 
+def _open_outside(url) -> None:
+    """Open a Side Browser page or link in the computer's own browser."""
+    at = layer.computer_link(str(url or "").strip())
+    if _web_link(at):
+        from aqt.qt import QDesktopServices, QUrl
+        if QDesktopServices.openUrl(QUrl(at)):
+            tooltip("Opened in your browser.", period=2000)
+        else:
+            tooltip("Couldn't open your browser.", period=3500)
+
+
 def _on_pane_event(kind: str, data) -> None:
     if _pane is None:
         return
@@ -686,6 +698,14 @@ def _on_pane_event(kind: str, data) -> None:
         _page_gone("side")
     elif kind == "info" and mw.state in ("review", "overview"):
         mw.web.eval("window.backdrop && backdrop.paneInfo(%s)" % json.dumps(data).replace("</", "<\\/"))
+    elif kind == "external":
+        _open_outside(data)
+    elif kind == "blocked" and isinstance(data, dict):
+        host = urlparse(str(data.get("url") or "")).hostname or "another app"
+        say = {"moved": f"Stopped this page from sending you to {host}.", "popup": f"Blocked a pop-up from {host}.",
+               "ad": f"Blocked an ad page ({host}).", "app": "Blocked a link that opens another app."}.get(data.get("why"))
+        if say:
+            tooltip(say, period=3500)
     elif kind == "key" and data == "down":
         mw.web.setFocus()  # Esc or P in the page: the keys go back to the card
 
@@ -990,10 +1010,7 @@ def _player_cmd(msg: dict) -> None:
         elif act == "pane_go":
             _pane_go(msg.get("text"))
         elif act == "pane_external":
-            from aqt.qt import QDesktopServices, QUrl
-            at = (_pane.info.get("url") or _norm_side_home(conf().get("side_browser_home"))).strip()
-            if _web_link(at):
-                QDesktopServices.openUrl(QUrl(at))
+            _open_outside(_pane.info.get("url") or _norm_side_home(conf().get("side_browser_home")))
         return
 
     # ---- Behind Anki actions ----
@@ -1045,6 +1062,9 @@ AD_DOMAINS = frozenset({
     "2mdn.net", "zedo.com", "bidswitch.net", "sharethrough.com", "lijit.com", "tapad.com",
     "yieldmo.com", "smartadserver.com", "adform.net", "mediavine.com", "adthrive.com", "ezoic.net",
     "infolinks.com", "chitika.com", "buysellads.com", "carbonads.net",
+    # trackers that only watch what you do
+    "google-analytics.com", "clarity.ms", "fullstory.com", "mouseflow.com", "luckyorange.com", "crazyegg.com",
+    "chartbeat.com", "demdex.net", "krxd.net", "bluekai.com", "bat.bing.com", "analytics.tiktok.com",
 })
 ALLOWED_AUTH_POPUP_HOSTS = frozenset({
     "accounts.google.com", "login.live.com", "appleid.apple.com", "passport.bilibili.com",
@@ -1156,13 +1176,15 @@ def _harden_profile(prof) -> None:
                 try:
                     qurl = info.requestUrl()
                     scheme = qurl.scheme().lower()
-                    if scheme not in ("http", "https", "data", "blob", "about", "ws", "wss"):
+                    if scheme not in ("http", "https", "data", "blob", "about", "ws", "wss", "chrome-extension"):
                         info.block(True)
                         return
                     host = (qurl.host() or "").lower()
                     if scheme in ("http", "https") and _is_ad_host(host):
                         info.block(True)
                         return
+                    if scheme in ("http", "https"):
+                        info.setHttpHeader(b"Sec-GPC", b"1")  # "do not sell or share my data"
                     url_s = qurl.toString()
                     first = info.firstPartyUrl().toString()
                     if scheme in ("http", "https") and first.startswith(("http://", "https://")) and _looks_like_media_url(url_s):
@@ -1183,6 +1205,8 @@ def _harden_profile(prof) -> None:
                 item.cancel()
             except Exception:
                 pass
+            if _pane is not None and not _pane.closed and _pane.isVisible() and _browse is None:
+                tooltip(f"Downloads are off here: {fname}. Use ↗ to open the page in your browser.", period=4500)
             if _browse is not None and hasattr(_browse, "_show_blocked"):
                 try:
                     _browse._show_blocked(f"Blocked automatic download: {fname}")
