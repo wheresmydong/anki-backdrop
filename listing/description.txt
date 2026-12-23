@@ -36,6 +36,10 @@
 
 Press **Ctrl+Shift+S** / **Cmd+Shift+S** (or the globe icon) to open Google, ChatGPT, Claude, OpenEvidence or any page you choose next to your card, inside Anki's own window. It works with or without a video, and in full screen. Hide it and it keeps your page.
 
+- **Pages fit the panel:** wide sites switch to their phone version or shrink a little.
+- **Fewer surprises:** known ad pages, common trackers, pop-ups and sudden jumps to other sites are blocked.
+- **Open in your browser:** press **↗** for the page, or right-click a link.
+
 <img src="https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/4-side-browser.webp" width="720" alt="An Anki card on the left and the Side Browser showing a web page on the right, in one window">
 
 ## Spotify
