@@ -709,10 +709,10 @@ window.backdrop = (() => {
     glassEl.style.background = `rgba(${night() ? "44, 44, 44" : "245, 245, 245"}, ${a.toFixed(2)})`;
   }
 
-  // Card window with nothing playing: a plain desk a shade apart from the card, so the card's edges show.
+  // Card window with nothing playing: Anki's own background colour, the same behind every card (the card has its own edge).
   function showDesk() {
     showGlass();
-    glassEl.style.background = night() ? "rgb(17, 17, 19)" : "rgb(226, 228, 233)";
+    glassEl.style.background = night() ? "#2c2c2c" : "#f5f5f5";
   }
 
   function hideGlass() {
@@ -1545,6 +1545,542 @@ window.backdrop = (() => {
   };
   const svg = (name) => `<svg viewBox="0 0 24 24" aria-hidden="true">${ICON[name]}</svg>`;
 
+  // The part of the window the player and the tabs can use: not under the Side Browser.
+  function cardRoom() {
+    const side = document.getElementById("bd-pane"), r = side && paneOpen() ? side.getBoundingClientRect() : null;
+    if (!r || r.width < 20) return [0, innerWidth];
+    return r.left > innerWidth - r.right ? [0, r.left] : [r.right, innerWidth];
+  }
+
+  // How hard an edge pulls on what's thrown between it and the middle, "half" pixels away: getting past the middle takes
+  // about 1700 pixels a second from the edge itself, less from nearer the middle.
+  const edgePull = (half) => Math.max(2200, 1700 * 1700 / 2 / Math.max(1, half));
+
+  // ---- the little player: throw it to a corner, or off the side to tuck it away ----
+  function makeMiniDrag(bar) {
+    const p = { x: 0, y: 0, vx: 0, vy: 0, s: 0, sv: 0 };  // how far it is from its corner, and its squash
+    const calm = window.matchMedia ? matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
+    let drag = null, frame = 0, last = 0, swallow = false, tip = null;
+    const pos = () => (cfg && cfg.mini_position) || "right";
+    // Left alone for a few seconds it naps in the edge, and comes out when the mouse gets near. Only a nap: it isn't
+    // saved, and tucking it away yourself is different (then it stays until you click its arrow).
+    const QUIET = 5000;
+    let nap = false, shown = false, had = false, timer = 0, mouse = null, at = "";
+    const onBreak = () => document.documentElement.classList.contains("bd-break");  // it fades by itself there
+    const isTucked = () => !!(cfg && (cfg.mini_tucked || (nap && !onBreak())));
+
+    function near() {
+      if (!mouse) return false;
+      const r = bar.getBoundingClientRect();
+      return mouse[0] > r.left - 40 && mouse[0] < r.right + 40 && mouse[1] > r.top - 30 && mouse[1] < r.bottom + 30;
+    }
+
+    function rouse() {  // out of its nap, and start counting again
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (bar.hidden) return;
+        if (drag || miniQueueOpen || onBreak() || bar.matches(":hover") || bar.querySelector(":focus-visible") || near()) return rouse();
+        if (!cfg.mini_tucked) glide(() => { nap = true; });
+      }, QUIET);
+      if (nap) glide(() => { nap = false; });
+    }
+
+    // Anki loads a fresh page now and then: only the first one shows it off, the later ones start with it napping.
+    function appear() {
+      let before = false;
+      try { before = !!sessionStorage.getItem("bd-mini-shown"); sessionStorage.setItem("bd-mini-shown", "1"); } catch (_) { /* no storage here */ }
+      if (before && !had) nap = true; else rouse();
+      shown = had = true;
+    }
+
+    function dress() {
+      const at = pos(), tucked = isTucked();
+      for (const el of [bar, miniQueuePop]) {
+        if (!el) continue;
+        el.classList.toggle("bd-mini-left", at.endsWith("left"));
+        el.classList.toggle("bd-mini-top", at.startsWith("top"));
+        el.style.setProperty("--bd-top-inset", ((cfg && cfg.top_inset) || 0) + "px");
+      }
+      bar.classList.toggle("bd-mini-tucked", tucked);
+      makeWay();
+      bar.querySelector(".bd-mini-grip").textContent = at.endsWith("left") ? "›" : "‹";
+      bar.querySelector(".bd-mini-tuck").textContent = at.endsWith("left") ? "‹" : "›";
+    }
+
+    // An edge tab moved to the same spot: step aside so it doesn't cover the buttons.
+    function makeWay() {
+      if (drag) return;
+      const h = home(), top = h.y - h.h / 2 - 4, bottom = h.y + h.h / 2 + 4;
+      const [L, R] = cardRoom(), onLeft = (x) => x < (L + R) / 2;
+      const hit = panel && [...panel.querySelectorAll(".bd-dock .bd-tab")].some((t) => {
+        const r = t.getBoundingClientRect();
+        return r.height && onLeft(r.left) === onLeft(h.x) && r.bottom > top && r.top < bottom;
+      });
+      const want = hit ? "34px" : "0px", was = bar.style.getPropertyValue("--bd-clear") || "0px";
+      if (want === was) return;
+      for (const el of [bar, miniQueuePop]) if (el) el.style.setProperty("--bd-clear", want);
+      p.x += h.x - home().x;  // glide there
+      wake();
+    }
+
+    function draw() {
+      const still = !p.x && !p.y && !p.s, sp = Math.hypot(p.vx, p.vy);
+      if (!still && sp > 40) tip = Math.atan2(p.vy, p.vx);
+      const a = tip || 0;
+      bar.style.transform = still ? "" : `translate(${p.x.toFixed(2)}px, ${p.y.toFixed(2)}px) rotate(${a.toFixed(3)}rad)`
+        + ` scale(${(1 + p.s).toFixed(4)}, ${(1 - p.s * 0.7).toFixed(4)}) rotate(${(-a).toFixed(3)}rad)`;
+    }
+
+    function step(now) {
+      frame = 0;
+      let left = Math.min(0.05, (now - last) / 1000 || 0.016);
+      last = now;
+      const k = drag ? 1500 : 300, c = drag ? 68 : 23, tx = drag ? drag.tx : 0, ty = drag ? drag.ty : 0;
+      for (; left > 0; left -= 0.004) {
+        const dt = Math.min(0.004, left);
+        p.vx += (k * (tx - p.x) - c * p.vx) * dt; p.x += p.vx * dt;
+        p.vy += (k * (ty - p.y) - c * p.vy) * dt; p.y += p.vy * dt;
+        const want = Math.min(0.13, Math.hypot(p.vx, p.vy) / 12000);
+        p.sv += (460 * (want - p.s) - 15 * p.sv) * dt;
+        p.s = Math.max(-0.12, Math.min(0.17, p.s + p.sv * dt));
+      }
+      const busy = drag || Math.abs(p.x) > 0.2 || Math.abs(p.y) > 0.2 || Math.hypot(p.vx, p.vy) > 4 || Math.abs(p.s) > 0.002 || Math.abs(p.sv) > 0.02;
+      if (!busy) rest(); else { draw(); frame = requestAnimationFrame(step); }
+    }
+    const rest = () => { p.x = p.y = p.vx = p.vy = p.s = p.sv = 0; draw(); };
+    function wake() {
+      if (calm.matches) { if (drag) { p.x = drag.tx; p.y = drag.ty; p.s = 0; draw(); } else rest(); return; }
+      if (!frame) { last = performance.now(); frame = requestAnimationFrame(step); }
+    }
+
+    // Where its corner is and how big it is there, leaving the animation out of it.
+    function home() {
+      const was = bar.style.transform;
+      bar.style.transform = "none";
+      const r = bar.getBoundingClientRect();
+      bar.style.transform = was;
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height };
+    }
+
+    function settle(changes) {  // you put it there
+      glide(() => { nap = false; Object.assign(cfg, changes); });
+      rouse();
+      set(changes);
+    }
+
+    function glide(change) {  // to a new corner, in or out of the edge: it goes there from where it is now
+      const h0 = home(), cx = h0.x + p.x, cy = h0.y + p.y;
+      change();
+      dress();
+      const h1 = home();
+      p.x = cx - h1.x; p.y = cy - h1.y;
+      wake();
+    }
+
+    function move(e) {
+      const now = performance.now();
+      if (!drag.on) {
+        if (Math.hypot(e.clientX - drag.fx, e.clientY - drag.fy) < 5) return;  // still a click
+        drag.on = true;
+        bar.classList.add("bd-dragging");
+        if (miniQueueOpen) { miniQueueOpen = false; renderMiniQueue(); updateMini(); }
+        if (isTucked()) {  // pulled out of the edge
+          cfg.mini_tucked = nap = false;
+          dress();
+          const h = home();
+          drag.ox = e.clientX - h.x; drag.oy = e.clientY - h.y; drag.fx = e.clientX; drag.fy = e.clientY;
+          p.x = drag.ox; p.y = drag.oy;
+        }
+      }
+      drag.tx = drag.ox + e.clientX - drag.fx; drag.ty = drag.oy + e.clientY - drag.fy;
+      drag.trail.push([now, e.clientX, e.clientY]);
+      while (drag.trail.length > 2 && now - drag.trail[0][0] > 90) drag.trail.shift();
+      wake();
+    }
+
+    function drop(e) {
+      bar.removeEventListener("pointermove", move);
+      bar.removeEventListener("pointerup", drop);
+      bar.removeEventListener("pointercancel", drop);
+      const d = drag;
+      drag = null;
+      if (!d.on) return;
+      bar.classList.remove("bd-dragging");
+      swallow = e.type === "pointerup";
+      setTimeout(() => { swallow = false; }, 0);
+      const h = home(), [L, R] = cardRoom(), a = d.trail[0], z = d.trail[d.trail.length - 1];
+      const dt = Math.max(0.016, (z[0] - a[0]) / 1000), idle = performance.now() - z[0] > 80;
+      const vx = idle ? 0 : (z[1] - a[1]) / dt, vy = idle ? 0 : (z[2] - a[2]) / dt;
+      const cx = h.x + d.tx, cy = h.y + d.ty, px = cx + vx * 0.14;
+      const over = (x) => Math.max(x + h.w / 2 - R, L - (x - h.w / 2));
+      const atEdge = z[1] < L + 14 || z[1] > R - 14;  // the mouse can't go further than the screen
+      const tuck = atEdge || over(cx) > h.w * 0.35 || (over(cx) > -40 && Math.abs(vx) > 700 && over(px) > h.w * 0.35);
+      // Every side pulls on it: a light throw comes back, a hard one gets past the middle and goes to the other side.
+      const far = (c, v, a, b) => {
+        const mid = (a + b) / 2, half = Math.max(1, (b - a) / 2), low = c < mid;
+        return (low ? v > 0 : v < 0) && v * v > 2 * edgePull(half) * Math.abs(mid - c) ? !low : low;  // true: left or top
+      };
+      const at = (far(cy, vy, 0, innerHeight) ? "top-" : "") + (far(cx, vx, L, R) ? "left" : "right");
+      settle({ mini_position: at, mini_tucked: tuck });
+    }
+
+    bar.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || drag || e.target.closest("input")) return;
+      drag = { fx: e.clientX, fy: e.clientY, ox: p.x, oy: p.y, tx: p.x, ty: p.y, on: false, trail: [[performance.now(), e.clientX, e.clientY]] };
+      bar.addEventListener("pointermove", move);
+      bar.addEventListener("pointerup", drop);
+      bar.addEventListener("pointercancel", drop);
+      try { e.target.setPointerCapture(e.pointerId); } catch (_) { /* a made-up pointer */ }
+    });
+    bar.addEventListener("click", (e) => {
+      if (swallow) { swallow = false; e.stopPropagation(); e.preventDefault(); return; }
+      if (e.target.closest(".bd-mini-grip")) { e.stopPropagation(); if (cfg.mini_tucked) settle({ mini_tucked: false }); else rouse(); }
+      if (e.target.closest(".bd-mini-tuck")) {
+        e.stopPropagation();
+        if (miniQueueOpen) { miniQueueOpen = false; renderMiniQueue(); updateMini(); }
+        settle({ mini_tucked: true });
+      }
+    }, true);
+    document.addEventListener("mousemove", (e) => {
+      mouse = [e.clientX, e.clientY];
+      if (nap && !drag && !e.buttons && !bar.hidden && !cfg.mini_tucked && near()) rouse();
+    }, { passive: true });
+    document.documentElement.addEventListener("mouseleave", () => { mouse = null; });
+    return { dress: () => {
+      if (drag) return;
+      if (!shown) appear(); else if (nap && at !== pos()) rouse();  // a new corner picked in Settings: show it there
+      at = pos();
+      dress();
+    }, gone: () => { shown = false; nap = false; clearTimeout(timer); }, makeWay: () => { if (!bar.hidden) makeWay(); } };
+  }
+
+  // ---- the two edge tabs: drag them up and down, pull them apart, push them together ----
+  // One outline is drawn behind both, so the join between them can stretch like gum and snap. Each tab follows its
+  // place on a damped spring; a second spring squashes and stretches it. Nothing runs while they're at rest.
+  let dockTabs = null;
+  let miniDrag = null;
+  function makeDock(dock) {
+    const SNAP = 48, STICK = 12, EDGE = 8, ROUND = 10, LIFT = 30, TICK = 0.004;
+    const NS = "http://www.w3.org/2000/svg";
+    const tabs = [...dock.querySelectorAll(".bd-tab")];
+    const goo = document.createElementNS(NS, "svg");
+    goo.setAttribute("class", "bd-goo"); goo.setAttribute("aria-hidden", "true");
+    const shape = goo.appendChild(document.createElementNS(NS, "path"));
+    const edge = document.createElementNS(NS, "path");
+    edge.setAttribute("class", "bd-goo-edge");
+    goo.insertBefore(edge, shape);
+    const line = goo.appendChild(document.createElementNS(NS, "path"));
+    line.setAttribute("class", "bd-goo-line");
+    dock.prepend(goo);
+    const calm = window.matchMedia ? matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
+    // y: centre, in window pixels. x: 0 at the right edge, lx at the left one. n: how flat it ducks against its edge.
+    // c: how much of a circle it is. air: off its edge. free: the gum has snapped, it's a loose ball.
+    const t = tabs.map(() => ({ y: 0, v: 0, rest: 0, aim: 0, s: 0, sv: 0, x: 0, vx: 0, ax: 0, n: 0, nv: 0, c: 0, cv: 0, left: false, air: false, free: false, fly: false, to: null }));
+    let joined = true, flip = false;  // flip: the globe is the upper one
+    let h = 0, w = 0, lx = 0, drag = null, frame = 0, last = 0, behind = 0, laid = "", swallow = false;
+
+    const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+    const low = () => EDGE + h / 2, high = () => Math.max(EDGE + h / 2, innerHeight - EDGE - h / 2);
+    const up = () => (flip ? 1 : 0), sideOf = (i) => (i === up() ? -1 : 1), flipFor = (i, above) => (above ? i === 1 : i === 0);
+    const edgeX = (p) => (p.left ? lx : 0), away = (p) => Math.abs(p.x - edgeX(p)), mates = () => t[0].left === t[1].left;
+    const still = (p) => {
+      p.y = p.aim; p.x = p.ax; p.v = p.s = p.sv = p.vx = p.n = p.nv = p.cv = 0;
+      p.air = away(p) > 0.5; p.free = p.free && p.air; p.c = p.free ? 1 : 0;
+    };
+
+    // Everything below is drawn as if on the right edge (x = w is the edge); X mirrors it for a tab on the left one.
+    function draw() {
+      if (!h) return;
+      const top = innerHeight / 2 - h;  // the dock is centred in the window, two tabs tall
+      const box = t.map((p, i) => {
+        const sy = 1 + p.s, sx = (1 - p.s * 0.55) * (1 - p.n);
+        const off = p.y - top - h * (i + 0.5);
+        const squash = p.s || p.n ? ` scale(${sx.toFixed(4)}, ${sy.toFixed(4)})` : "";
+        tabs[i].style.transform = Math.abs(off) < 0.01 && !p.x && !squash ? "" : `translate(${p.x.toFixed(2)}px, ${off.toFixed(2)}px)${squash}`;
+        tabs[i].style.transformOrigin = p.free ? "50% 50%" : p.left ? "0% 50%" : "100% 50%";
+        tabs[i].classList.toggle("bd-out", p.air);
+        return { x: w - w * sx, a: p.y - top - h * sy / 2, b: p.y - top + h * sy / 2, out: p.air ? away(p) : 0, free: p.free, c: p.c, sx, left: p.left };
+      });
+      const f = (n) => n.toFixed(2), A = box[up()], B = box[1 - up()];
+      const X = (q, x) => f(q.left ? lx + w - x : x);
+      const head = (q) => `M${X(q, w)} ${f(q.a)}H${X(q, q.x + ROUND)}Q${X(q, q.x)} ${f(q.a)} ${X(q, q.x)} ${f(q.a + ROUND)}`;
+      const foot = (q) => `V${f(q.b - ROUND)}Q${X(q, q.x)} ${f(q.b)} ${X(q, q.x + ROUND)} ${f(q.b)}H${X(q, w)}`;
+      // Being pulled: it bulges out of the edge on a neck of gum that thins as it goes.
+      const hanging = (q) => {
+        const g = q.out, k = Math.min(1, g / 20), half = (q.b - q.a) / 2, c = (q.a + q.b) / 2;
+        const base = half * (1 - 0.1 * k), neck = half * (1 - 0.5 * k), l = q.x - g, r = w - g - 8 * k, m = w - g * 0.45, x = (n) => X(q, n);
+        return `M${x(w)} ${f(c - base)}C${x(w)} ${f(c - neck)} ${x(m + g * 0.2)} ${f(c - neck)} ${x(m)} ${f(c - neck)}`
+          + `C${x(m - g * 0.2)} ${f(c - neck)} ${x(r + 10 * k)} ${f(q.a)} ${x(r)} ${f(q.a)}`
+          + `H${x(l + ROUND)}Q${x(l)} ${f(q.a)} ${x(l)} ${f(q.a + ROUND)}V${f(q.b - ROUND)}Q${x(l)} ${f(q.b)} ${x(l + ROUND)} ${f(q.b)}H${x(r)}`
+          + `C${x(r + 10 * k)} ${f(q.b)} ${x(m - g * 0.2)} ${f(c + neck)} ${x(m)} ${f(c + neck)}`
+          + `C${x(m + g * 0.2)} ${f(c + neck)} ${x(w)} ${f(c + neck)} ${x(w)} ${f(c + base)}`;
+      };
+      // Snapped off: a ball (or something between a tab and a ball, on the way).
+      const ball = (q) => {
+        const c = clamp(q.c, 0, 1), cx = w / 2 - q.out, y = (q.a + q.b) / 2, b = (q.b - q.a) / 2, a = (w + (h - w) * c) / 2 * q.sx;
+        const ix = ROUND + (a - ROUND) * c, iy = ROUND + (b - ROUND) * c, ex = a * c, ey = b * c, x = (n) => X(q, n);  // corners: inner, edge
+        const E = `${f(ex)} ${f(ey)} 0 0 ${q.left ? 0 : 1}`, I = `${f(ix)} ${f(iy)} 0 0 ${q.left ? 0 : 1}`;
+        return `M${x(cx - a + ix)} ${f(y - b)}H${x(cx + a - ex)}A${E} ${x(cx + a)} ${f(y - b + ey)}V${f(y + b - ey)}A${E} ${x(cx + a - ex)} ${f(y + b)}`
+          + `H${x(cx - a + ix)}A${I} ${x(cx - a)} ${f(y + b - iy)}V${f(y - b + iy)}A${I} ${x(cx - a + ix)} ${f(y - b)}Z`;
+      };
+      const gap = Math.max(0, B.a - A.b), pair = joined && mates() && !A.out && !B.out;
+      if (pair) {
+        const pull = Math.min(1, gap / SNAP), mid = (A.b + B.a) / 2, r = Math.min(ROUND, gap / 2), x = (n) => X(A, n);
+        const neck = Math.min(w - 3, Math.max(A.x, B.x) + w * 0.92 * Math.sqrt(pull));
+        const bend = gap ? r + gap * 0.32 : 0;
+        shape.setAttribute("d", gap < 0.5 ? `${head(A)}V${f(mid)}H${x(B.x)}${foot(B)}`
+          : `${head(A)}V${f(A.b - r)}C${x(A.x)} ${f(A.b - r + bend)} ${x(neck)} ${f(mid - gap * 0.25)} ${x(neck)} ${f(mid)}`
+            + `C${x(neck)} ${f(mid + gap * 0.25)} ${x(B.x)} ${f(B.a + r - bend)} ${x(B.x)} ${f(B.a + r)}${foot(B)}`);
+        line.setAttribute("d", `M${x(Math.max(A.x, B.x))} ${f(mid)}H${x(w)}`);
+        line.style.opacity = Math.max(0, 1 - gap / 6);
+      } else {  // a loose one on top
+        shape.setAttribute("d", [...box].sort((a, b) => a.out - b.out).map((q) => (q.free ? ball(q) : q.out ? hanging(q) : head(q) + foot(q))).join(""));
+        line.style.opacity = 0;
+      }
+      edge.setAttribute("d", shape.getAttribute("d"));
+      const apart = !pair || gap > 2;
+      tabs.forEach((tab, i) => {  // the highlight behind an icon has the outline's corners
+        const T = apart || i === up() ? ROUND : 0, Z = apart || i !== up() ? ROUND : 0;
+        tab.style.borderRadius = t[i].left ? `0 ${T}px ${Z}px 0` : `${T}px 0 0 ${Z}px`;
+      });
+    }
+
+    function step(now) {
+      frame = 0;
+      let busy = !!drag;
+      behind += Math.min(0.05, (now - last) / 1000 || 0.016);
+      last = now;
+      for (; behind >= TICK; behind -= TICK) {  // small, equal steps: the same at any frame rate
+        const dt = TICK;
+        t.forEach((p, i) => {
+          const held = drag && drag.i === i;
+          if (p.fly) {
+            if (fall(p, dt)) touchDown(i);
+          } else {
+            p.v += ((held ? 1500 : 420) * (p.aim - p.y) - (held ? 62 : 25) * p.v) * dt;
+            p.y += p.v * dt;
+            p.vx += ((held ? 1300 : 480) * (p.ax - p.x) - (held ? 52 : 34) * p.vx) * dt;
+            p.x = clamp(p.x + p.vx * dt, lx, 0);
+          }
+          const off = away(p);
+          if (off > 1) p.air = true;
+          else if (p.air && !p.free && p.ax === edgeX(p)) {  // a tug that sprang back
+            p.air = false; p.x = p.ax; p.vx = 0;
+            p.sv -= 4; if (mates()) t[1 - i].sv += 3;
+          }
+          p.nv += (-260 * p.n - 17 * p.nv) * dt;
+          p.n = clamp(p.n + p.nv * dt, -0.12, 0.6);
+          p.cv += (620 * ((p.free ? (held ? 1 : clamp(off / 26, 0, 1)) : 0) - p.c) - 26 * p.cv) * dt;
+          p.c += p.cv * dt;
+          const want = p.free ? clamp((Math.abs(p.v) - Math.abs(p.vx)) / 3600, -0.24, 0.26) : clamp(Math.abs(p.v) / 3600, 0, 0.26);
+          p.sv += (520 * (want - p.s) - 15 * p.sv) * dt;
+          p.s = clamp(p.s + p.sv * dt, -0.24, 0.34);
+        });
+      }
+      for (const p of t) {
+        if (p.fly || Math.abs(p.aim - p.y) > 0.1 || Math.abs(p.v) > 2 || Math.abs(p.s) > 0.002 || Math.abs(p.sv) > 0.02
+          || Math.abs(p.ax - p.x) > 0.1 || Math.abs(p.vx) > 2 || Math.abs(p.n) > 0.002 || Math.abs(p.cv) > 0.02 || Math.abs(p.nv) > 0.02) busy = true;
+      }
+      if (!busy) t.forEach(still);
+      draw();
+      if (!busy && miniDrag) miniDrag.makeWay();
+      if (busy) frame = requestAnimationFrame(step);
+    }
+
+    function wake() {
+      if (calm.matches) {
+        t.forEach((p, i) => { if (p.fly) touchDown(i); });
+        t.forEach(still);
+        draw();
+        if (!drag && miniDrag) miniDrag.makeWay();
+        return;
+      }
+      if (!frame) { last = performance.now(); frame = requestAnimationFrame(step); }
+    }
+
+    // Put both where they were left (or in the middle), without moving anything that's being dragged.
+    // Saved as [video %, globe %, 1 if joined, 1 if the video one is on the left, 1 if the globe is].
+    const keyOf = (saved) => JSON.stringify([saved, h, w, innerHeight, Math.round(lx)]);
+    function place() {
+      if (drag) return;
+      const nh = tabs[0].offsetHeight, nw = dock.offsetWidth;
+      if (!nh || !nw) return;  // hidden while the panel is open
+      const old = cfg && Array.isArray(cfg.tabs) && cfg.tabs.length >= 3 ? cfg.tabs : [50, 50, 1];
+      const saved = [old[0], old[1], old[2] ? 1 : 0, old[3] ? 1 : 0, old[4] ? 1 : 0];
+      h = nh; w = nw; lx = Math.min(-1, cardRoom()[0] - dock.getBoundingClientRect().left);
+      const key = keyOf(saved);
+      if (key === laid) return;
+      laid = key;
+      goo.setAttribute("width", w); goo.setAttribute("height", h * 2);
+      t.forEach((p, i) => { p.left = !!saved[3 + i]; });
+      flip = saved[1] < saved[0]; joined = !!saved[2] && mates();
+      let a = saved[up()] / 100 * innerHeight, b = saved[1 - up()] / 100 * innerHeight;
+      if (joined) { const m = clamp((a + b) / 2, low() + h / 2, Math.max(low() + h / 2, high() - h / 2)); a = m - h / 2; b = m + h / 2; }
+      else if (mates()) { b = clamp(b, low() + h, high()); a = clamp(a, low(), Math.max(low(), b - h - STICK)); }
+      else { a = clamp(a, low(), high()); b = clamp(b, low(), high()); }
+      cancelAnimationFrame(frame); frame = 0;
+      [a, b].forEach((y, k) => { const p = t[k ? 1 - up() : up()]; p.rest = p.aim = y; p.ax = edgeX(p); p.free = p.fly = false; still(p); });
+      draw();
+      if (miniDrag) miniDrag.makeWay();
+    }
+
+    // Where a loose one lands if you let go here: straight across to the nearer edge. In the other one's way, it goes
+    // right above it or below it, whichever side of its middle you were on (and that one only moves if there's no room).
+    function landing(want, i, above = want < t[1 - i].rest) {
+      const p = t[1 - i].rest, y = clamp(want, low(), high());
+      if (!mates() || ((above ? p - want : want - p) - h > STICK && Math.abs(y - p) >= h)) return { joined: false, d: y, p, above };
+      const u = clamp(above ? p - h : p, low(), high() - h);
+      return { joined: true, d: above ? u : u + h, p: above ? u + h : u, above };
+    }
+
+    function move(e) {
+      const i = drag.i, d = t[i], p = t[1 - i], dy = e.clientY - drag.from, y0 = drag.y + dy;
+      const now = performance.now();
+      drag.trail.push([now, e.clientX, e.clientY]);
+      while (drag.trail.length > 2 && now - drag.trail[0][0] > 90) drag.trail.shift();
+      const pull = d.left ? e.clientX - drag.fromX : drag.fromX - e.clientX;
+      if (!drag.on) {
+        if (Math.abs(dy) < 5 && pull < 10) return;  // still a click
+        drag.on = true;
+        dock.classList.add("bd-dragging");
+      }
+      if (!d.free && pull > LIFT) {  // the gum snaps: it's loose
+        d.free = d.air = true; d.sv -= 6; d.cv = 9; if (mates()) p.sv += 5;
+        drag.x0 = edgeX(d); joined = false; p.aim = p.rest;
+      }
+      if (d.free) {
+        const x = clamp(drag.x0 + e.clientX - drag.fromX, lx, 0);
+        d.left = x < lx / 2;
+        const order = flipFor(i, y0 < p.rest), off = Math.abs(x - edgeX(d));
+        if (order !== flip) {  // passing the other one's middle: it ducks out of the way
+          flip = order;
+          if (mates() && off < 110) { p.n = Math.max(p.n, 0.12); p.nv = 9; }
+        }
+        if (off >= 6) {
+          d.ax = x; d.aim = clamp(y0, low(), high());
+          return wake();
+        }
+        d.free = false; drag.fromX = e.clientX;  // against an edge again: an ordinary drag, from here
+      }
+      const bulge = pull > 10 && pull <= LIFT && Math.abs(dy) < pull ? (pull - 10) * 0.6 : 0;
+      d.ax = edgeX(d) + (d.left ? bulge : -bulge);
+      if (!mates()) { d.aim = clamp(y0, low(), high()); return wake(); }
+      const side = sideOf(i);
+      const y = side > 0 ? clamp(y0, low() + h, high()) : clamp(y0, low(), high() - h);
+      let gap = (y - p.rest) * side - h;
+      if (!joined && gap <= STICK) { joined = true; d.sv -= 3; p.sv -= 3; }  // they touch: stick
+      if (joined && gap > SNAP) { joined = false; d.sv += 5; p.sv += 6; p.v -= side * 240; }  // the gum snaps
+      if (gap < 0) { p.rest = y - side * h; gap = 0; }  // pushed along
+      d.aim = y;
+      p.aim = p.rest + (joined ? side * Math.min(9, gap * 0.2) : 0);
+      wake();
+    }
+
+    // How fast it was going when you let go, in pixels a second; nothing if you held still first or barely moved.
+    function throwOf(trail) {
+      const a = trail[0], z = trail[trail.length - 1];
+      if (performance.now() - z[0] > 60 || z[0] - a[0] < 8) return [0, 0];
+      const dt = (z[0] - a[0]) / 1000, vx = (z[1] - a[1]) / dt, vy = (z[2] - a[2]) / dt, sp = Math.hypot(vx, vy);
+      return sp < 120 ? [0, 0] : [vx, vy].map((n) => n * Math.min(1, 5000 / sp));
+    }
+
+    // Let go in the open, a ball is in the pull of the nearer edge, like gravity: a light throw makes an arc and falls
+    // back, a hard one gets past the middle, where the other edge takes over. It bounces off the top and the bottom.
+    // One step of that; true once it has come down on an edge.
+    function fall(p, dt) {
+      p.left = p.x < lx / 2;
+      p.vx += (p.left ? -1 : 1) * edgePull(-lx / 2) * dt;
+      p.x += p.vx * dt;
+      p.v *= 1 - 1.1 * dt;
+      p.y += p.v * dt;
+      if (p.y < low() || p.y > high()) {
+        p.y = clamp(p.y, low(), high());
+        p.sv -= Math.min(9, Math.abs(p.v) / 160);
+        p.v *= -0.55;
+      }
+      if (p.x > lx && p.x < 0) return false;
+      p.x = clamp(p.x, lx, 0);
+      if (Math.abs(p.vx) < 900) return true;
+      p.vx *= -0.25;  // too fast to stick at once: a small hop
+      return false;
+    }
+
+    function release(i, vx, vy, want) {
+      const d = t[i];
+      Object.assign(d, { fly: true, vx, v: vy });
+      const q = { ...d };  // where this will end: the steps are always the same size, so the real flight ends there too
+      for (let n = 0; n < 5000 && !fall(q, TICK); n++);
+      d.left = q.left;
+      d.to = { ...landing(vx || vy ? q.y + q.v * 0.08 : want, i), left: q.left };
+    }
+
+    function touchDown(i) {
+      const d = t[i], p = t[1 - i], to = d.to, hit = Math.min(1, Math.abs(d.vx) / 1800);
+      Object.assign(d, { fly: false, free: false, air: false, left: to.left, vx: 0, c: 0, cv: 0, rest: to.d, aim: to.d });
+      d.x = d.ax = edgeX(d);
+      d.sv -= 5 + 5 * hit; d.nv += 9 * hit;
+      flip = flipFor(i, to.above); joined = to.joined;
+      p.rest = p.aim = to.p;
+      if (mates()) p.sv += joined ? 5 + 5 * hit : 3 * hit;
+    }
+
+    function drop(e) {
+      const { i, on, y, from, trail } = drag;
+      tabs[i].removeEventListener("pointermove", move);
+      tabs[i].removeEventListener("pointerup", drop);
+      tabs[i].removeEventListener("pointercancel", drop);
+      drag = null;
+      if (!on) return;
+      dock.classList.remove("bd-dragging");
+      swallow = e.type === "pointerup";
+      setTimeout(() => { swallow = false; }, 0);
+      const d = t[i], p = t[1 - i], [vx, vy] = e.type === "pointerup" ? throwOf(trail) : [0, 0];
+      let end = null;
+      if (d.free) {
+        release(i, vx, vy, y + e.clientY - from);
+        end = d.to;
+      } else {
+        if (joined) {  // flicked along the edge, a pair slides on together
+          const s = sideOf(i), m = clamp(p.rest + vy * 0.12, s > 0 ? low() : low() + h, s > 0 ? high() - h : high());
+          p.rest = m; d.rest = m + s * h;
+        } else if (vy) {  // and a single one slides until it bumps into the other
+          const to = landing(d.aim + vy * 0.12, i, mates() ? sideOf(i) < 0 : undefined);
+          if (to.joined) { joined = true; d.sv -= 4; p.sv += 5; }
+          d.rest = to.d; p.rest = to.p;
+        } else d.rest = d.aim;
+        d.aim = d.rest; d.ax = edgeX(d);
+        end = { d: d.rest, p: p.rest, joined, left: d.left };
+      }
+      p.aim = p.rest;
+      // Saved right away, also when it's still in the air: the next card may come first.
+      const pct = (n) => Math.round(n / innerHeight * 10000) / 100, both = (a, b) => (i ? [b, a] : [a, b]);
+      const tabsNow = [...both(pct(end.d), pct(end.p)), end.joined ? 1 : 0, ...both(end.left ? 1 : 0, p.left ? 1 : 0)];
+      if (cfg) cfg.tabs = tabsNow;
+      laid = keyOf(tabsNow);
+      set({ tabs: tabsNow });
+      wake();
+    }
+
+    tabs.forEach((tab, i) => {
+      tab.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0 || drag) return;
+        place();
+        const p = t[i], caught = p.fly;  // caught in the air: hold it where it is
+        if (caught) { p.fly = false; p.ax = p.x; p.aim = p.y; p.vx = p.v = 0; joined = false; dock.classList.add("bd-dragging"); }
+        drag = { i, from: e.clientY, fromX: e.clientX, x0: p.x, y: caught ? p.y : p.rest, on: caught, trail: [[performance.now(), e.clientX, e.clientY]] };
+        try { tab.setPointerCapture(e.pointerId); } catch (_) { /* a made-up pointer */ }
+        tab.addEventListener("pointermove", move);
+        tab.addEventListener("pointerup", drop);
+        tab.addEventListener("pointercancel", drop);
+        if (!calm.matches) { t[i].sv -= 1.6; wake(); }  // a little press
+      });
+      tab.addEventListener("dragstart", (e) => e.preventDefault());
+    });
+    dock.addEventListener("click", (e) => { if (swallow) { swallow = false; e.stopPropagation(); e.preventDefault(); } }, true);
+    window.addEventListener("resize", place);
+    return { place };
+  }
+
   function buildPanel() {
     if (!breakPill) {
       breakPill = document.createElement("div");
@@ -1596,6 +2132,7 @@ window.backdrop = (() => {
           curW = Math.max(18, Math.min(65, Math.round((dist / vw) * 100)));
           if (cfg) cfg.side_width = curW;
           root.style.setProperty("--bd-side-w", curW + "vw");
+          if (dockTabs) dockTabs.place();
           layoutSlots();
           updateCardScale();
           reportRect();
@@ -1618,9 +2155,11 @@ window.backdrop = (() => {
       miniBar = document.createElement("div");
       miniBar.id = "bd-mini";
       miniBar.hidden = true;
-      miniBar.innerHTML = `<div class="bd-mini-head">`
+      miniBar.innerHTML = `<button type="button" class="bd-mini-grip" data-act="mini-untuck" aria-label="Show the player" title="Show the player">‹</button>`
+        + `<div class="bd-mini-head" title="Drag to any corner, or off the side to tuck it away">`
         + `<span class="bd-mini-title"></span>`
         + `<button type="button" class="bd-mini-qbtn" data-act="mini-queue" aria-label="Show queue" title="Show queue">▲</button>`
+        + `<button type="button" class="bd-mini-tuck" data-act="mini-tuck" aria-label="Tuck away" title="Tuck away to the side">›</button>`
         + `</div>`
         + `<div class="bd-mini-ctrl">`
         + `<button type="button" class="bd-mini-mode bd-mini-shuffle" data-act="mini-shuffle" aria-label="Shuffle" title="Shuffle" hidden>${svg("shuffle")}</button>`
@@ -1641,6 +2180,7 @@ window.backdrop = (() => {
       miniBar.addEventListener("mousedown", (e) => {
         if (!e.target.closest("input[type=range]")) e.preventDefault();
       });
+      miniDrag = makeMiniDrag(miniBar);
       miniBar.addEventListener("click", (e) => {
         const b = e.target.closest("[data-act]");
         if (!b || !slots.length) return;
@@ -1825,8 +2365,8 @@ window.backdrop = (() => {
     panel.id = "bd-panel";
     panel.innerHTML = `
       <div class="bd-dock" role="group" aria-label="Backdrop and Side Browser">
-        <button type="button" class="bd-tab bd-tab-backdrop" data-act="toggle" aria-label="Show backdrop video controls" title="Backdrop Video controls">${svg("film")}</button>
-        <button type="button" class="bd-tab bd-tab-browser" data-act="toggle-browser" aria-label="Toggle Side Browser" title="Side Browser">${svg("globe")}</button>
+        <button type="button" class="bd-tab bd-tab-backdrop" data-act="toggle" aria-label="Show backdrop video controls" title="Backdrop Video controls (drag to move; pull it out and drop it anywhere on either side)">${svg("film")}</button>
+        <button type="button" class="bd-tab bd-tab-browser" data-act="toggle-browser" aria-label="Toggle Side Browser" title="Side Browser (drag to move; pull it out and drop it anywhere on either side)">${svg("globe")}</button>
       </div>
       <div class="bd-box" role="region" aria-label="Backdrop video">
         <div class="bd-head">
@@ -2775,6 +3315,8 @@ window.backdrop = (() => {
     syncPause();
     if (cfg && cfg.panel) setTimeout(() => askLive(false), 0);  // after the lists below are drawn
     panel.classList.toggle("bd-dark", night());
+    if (!dockTabs || dockTabs.panel !== panel) dockTabs = Object.assign(makeDock(panel.querySelector(".bd-dock")), { panel });
+    setTimeout(() => dockTabs.place(), 0);  // once the classes below decide whether the tabs show
     const isBrowser = paneOpen();
     const sc = (cfg && cfg.pane && cfg.pane.shortcut) || "";
     const brTip = (isBrowser ? "Hide Side Browser" : "Open Side Browser") + (sc ? ` (${sc})` : "");
@@ -3301,7 +3843,7 @@ window.backdrop = (() => {
     if (hide) return;
     miniQueuePop.classList.toggle("bd-dark", night());
     miniQueuePop.classList.toggle("bd-mini-sp", slots[0].kind === "spotify");
-    miniQueuePop.classList.toggle("bd-mini-left", cfg.mini_position === "left");
+    miniDrag.dress();
     miniQueuePop.textContent = "";
 
     const head = document.createElement("div");
@@ -3454,6 +3996,7 @@ window.backdrop = (() => {
     const show = !!(cfg && cfg.on && slots.length >= 1 && cfg.show_mini_bar !== false);
     miniBar.hidden = !show;
     if (!show) {
+      miniDrag.gone();
       miniQueueOpen = false;
       renderMiniQueue();
       return;
@@ -3461,7 +4004,7 @@ window.backdrop = (() => {
     const s = slots[0];
     miniBar.classList.toggle("bd-dark", night());
     miniBar.classList.toggle("bd-mini-sp", s.kind === "spotify");
-    miniBar.classList.toggle("bd-mini-left", cfg.mini_position === "left");
+    miniDrag.dress();
     miniBar.classList.toggle("bd-q-open", miniQueueOpen);
     const baseTitle = s.title || shortLink(s.url);
     const titleEl = miniBar.querySelector(".bd-mini-title");

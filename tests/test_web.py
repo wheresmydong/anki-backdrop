@@ -5,6 +5,8 @@ import json
 import os
 import sys
 
+if os.environ.get("QT_QPA_PLATFORM") == "offscreen":  # no window, no graphics chip: with it the engine loses its drawing context and can crash
+    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu --mute-audio")
 import PyQt6.QtWebEngineWidgets  # must load before QApplication
 from PyQt6.QtCore import QEventLoop, QTimer
 from PyQt6.QtWebEngineWidgets import QWebEngineView
@@ -2104,7 +2106,7 @@ assert r_sp["spMiniAfter"]["sidebarSeekable"] is True and r_sp["spMiniAfter"]["p
 assert r_sp["vidBefore"] == {
     "visible": True, "hasSpClass": False, "rangeHidden": False, "rangeMax": "240",
     "titleText": "Demo Video",
-    "btnActs": ["mini-queue", "mini-shuffle", "mini-prev", "mini-back10", "mini-pause", "mini-fwd10", "mini-next", "mini-repeat"],
+    "btnActs": ["mini-untuck", "mini-queue", "mini-tuck", "mini-shuffle", "mini-prev", "mini-back10", "mini-pause", "mini-fwd10", "mini-next", "mini-repeat"],
 }, r_sp
 assert r_sp["qOpened"] == {
     "visible": True, "count": 2, "hasTripleLineSvg": True,
@@ -2318,7 +2320,7 @@ assert r_gl["sidePanelRight"] == 290, r_gl
 assert r_gl["offerPane"] is False and r_gl["offerBtn"] == "Play behind Anki", r_gl
 assert r_gl["offerSent"] == [{"act": "behind", "url": "https://www.netflix.com/watch/1"}], r_gl
 assert r_gl["alone"]["width"] <= 760 and {k: v for k, v in r_gl["alone"].items() if k != "width"} == {
-    "desk": "rgb(17, 17, 19)", "on": True, "solo": True, "behind": False, "resize": False, "scaled": True, "zoom": "1.5",
+    "desk": "rgb(44, 44, 44)", "on": True, "solo": True, "behind": False, "resize": False, "scaled": True, "zoom": "1.5",
     "plateAlpha": "1.00", "border": "solid"}, r_gl
 assert r_gl["nopic"] == {"solo": False, "desk": False, "resize": True, "zoom": "1.5"}, r_gl
 assert r_gl["off"] == {"scaled": False, "zoom": "1", "solo": False, "desk": False, "on": False, "pane": False, "row": False,

@@ -148,6 +148,30 @@ other.setUrl(QUrl(f"http://stubborn.localhost:{PORT}/stubborn")); wait(1000)
 assert asked == [("/stubborn", "GET", False)] and other.zoomFactor() == 1 and js(other, "innerWidth") == 800, (asked, other.zoomFactor(), js(other, "innerWidth"))
 other.close()
 
+# ---- beside AnkiHub's (or AMBOSS's) own side panel ----
+# They put the card in a splitter; the panel must not become a column of it.
+from PyQt6.QtWidgets import QSplitter, QVBoxLayout
+outer = QWidget(); lay = QVBoxLayout(outer); lay.setContentsMargins(0, 0, 0, 0)
+split, inner = QSplitter(), QSplitter()
+card, hidden, hidden2 = QWidget(), QWidget(), QWidget()
+inner.addWidget(card); inner.addWidget(hidden); split.addWidget(inner); split.addWidget(hidden2); lay.addWidget(split)
+hidden.hide(); hidden2.hide(); outer.resize(1300, 700); outer.show(); wait(100)
+side = layer.new_layer(layer.home_for(card), prof, None); side.set_mode("side"); side.show()
+side.setGeometry(870, 0, 430, 680); wait(200)
+assert side.parentWidget() is outer and (split.count(), inner.count()) == (2, 2), (side.parentWidget(), split.count(), inner.count())
+assert card.width() == 1300 and side.width() == 430, (card.width(), side.width())
+hidden.show(); inner.setSizes([800, 500]); wait(100)
+assert layer.corner_in(card, outer).x() == 0 and card.width() < 900
+side.close()
+# The toolbar's buttons keep their size whatever style Anki or a theme gives buttons, down to a narrow panel.
+css = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "backdrop_video", "web", "backdrop.css")).read()
+bar = "".join(f"<button class='bd-pbtn'>{c}</button>" for c in "<>h") + "<input class=bd-paddr>" + "<button class='bd-pbtn'>o</button><button class='bd-pbtn' id=x>x</button>"
+tb = QWebEngineView(); tb.resize(230, 200); tb.show()
+tb.setHtml(f"<style>button{{padding:6px 12px;margin:4px;min-width:40px}}input{{margin:4px}}{css}</style><div id=bd-pane style='width:230px;left:0'><div class=bd-pbar>{bar}</div></div>"); wait(700)
+r = js(tb, "[document.getElementById('x').getBoundingClientRect().right, document.querySelector('.bd-paddr').getBoundingClientRect().width]")
+assert r[0] <= 230 and r[1] > 70, r
+tb.close()
+
 # ---- pages that move by themselves, pop-ups, PDFs, opening outside ----
 from PyQt6.QtCore import QEvent
 from PyQt6.QtGui import QMouseEvent

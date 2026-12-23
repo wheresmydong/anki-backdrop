@@ -352,8 +352,13 @@
 }
 #bd-pane .bd-pbtn {
   flex: none;
+  box-sizing: border-box;
   width: 24px;
+  min-width: 0;
   height: 24px;
+  /* Anki's and themes' own button style would double the width */
+  margin: 0;
+  padding: 0;
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -370,8 +375,10 @@
 }
 #bd-pane .bd-paddr {
   flex: 1;
+  box-sizing: border-box;
   min-width: 0;
   height: 24px;
+  margin: 0;
   border: 1px solid var(--bd-pbar-line);
   border-radius: 6px;
   padding: 0 8px;
@@ -685,14 +692,36 @@
 #bd-panel .bd-dock {
   display: flex;
   flex-direction: column;
-  background: var(--bd-bg);
-  border: 1px solid var(--bd-line);
-  border-right: 0;
-  border-radius: 10px 0 0 10px;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
-  overflow: hidden;
+  position: relative;
   opacity: 0.6;
   transition: opacity 0.2s;
+  pointer-events: none;  /* only the tabs themselves, not the gap between them */
+}
+
+/* The outline behind both tabs, drawn by makeDock(). */
+#bd-panel .bd-dock .bd-goo {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+  fill: var(--bd-bg);
+  stroke: var(--bd-line);
+  stroke-width: 1;
+}
+/* A soft edge drawn as a wide faint line: a real blur would be worked out again for every frame of the video. */
+#bd-panel .bd-dock .bd-goo-edge {
+  fill: none;
+  stroke: rgba(0, 0, 0, 0.07);
+  stroke-width: 5;
+}
+
+#bd-panel .bd-dock.bd-dragging,
+#bd-panel .bd-dock.bd-dragging .bd-tab {
+  opacity: 1;
+  cursor: grabbing;
 }
 
 #bd-panel .bd-dock:hover,
@@ -711,10 +740,22 @@
   background: transparent;
   color: var(--bd-dim);
   transition: background 0.15s, color 0.15s;
+  position: relative;
+  pointer-events: auto;
+  touch-action: none;
 }
 
-#bd-panel .bd-tab + .bd-tab {
-  border-top: 1px solid var(--bd-line);
+#bd-panel .bd-dock .bd-tab.bd-out {  /* the outline behind it changes shape: no highlight of its own */
+  z-index: 1;
+  background: transparent;
+  transition: none;
+}
+/* The tabs can be anywhere along the edge: the empty spot they left must not catch clicks. */
+:root:not(.bd-panel-open) #bd-panel {
+  pointer-events: none;
+}
+:root:not(.bd-panel-open) #bd-panel > :not(.bd-dock) {
+  pointer-events: auto;
 }
 
 #bd-panel .bd-tab:hover {
@@ -1785,7 +1826,7 @@
 /* Bottom-right interactive mini scrubber widget (general Backdrop + Spotify). */
 #bd-mini {
   position: fixed;
-  right: 14px;
+  right: calc(14px + var(--bd-clear, 0px));
   bottom: 12px;
   z-index: 2147482985;
   display: flex;
@@ -1801,7 +1842,50 @@
   backdrop-filter: blur(12px);
   font: 11px/1 -apple-system, "Segoe UI", system-ui, sans-serif;
   opacity: 0.45;
-  transition: opacity 0.2s ease, transform 0.2s ease;
+  transition: opacity 0.2s ease;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+#bd-mini.bd-mini-top {
+  top: calc(12px + var(--bd-top-inset, 0px));
+  bottom: auto;
+}
+#bd-mini.bd-dragging {
+  opacity: 1;
+  cursor: grabbing;
+}
+#bd-mini .bd-mini-tuck {
+  flex: none;
+  font-size: 14px;
+}
+#bd-mini:not(.bd-mini-left) .bd-mini-tuck {  /* always on the side facing the middle of the window */
+  order: -1;
+}
+/* Tucked away: only a small grip stays on the edge. */
+#bd-mini .bd-mini-grip {
+  display: none;
+}
+#bd-mini.bd-mini-tucked {
+  padding: 0;
+  opacity: 0.35;
+}
+#bd-mini.bd-mini-tucked:hover {
+  opacity: 0.9;
+}
+#bd-mini.bd-mini-tucked > :not(.bd-mini-grip) {
+  display: none;
+}
+#bd-mini.bd-mini-tucked .bd-mini-grip {
+  display: block;
+  box-sizing: border-box;
+  width: 18px;
+  min-width: 0;
+  height: 46px;
+  margin: 0;
+  padding: 0;
+  border-radius: 0;
+  font-size: 15px;
 }
 #bd-mini.bd-dark {
   background: rgba(24, 24, 28, 0.86);
@@ -1834,17 +1918,38 @@
 #bd-mini-queue.bd-mini-left,
 :root.bd-on.bd-side.bd-side-left:not(.bd-nopic):not(.bd-break):not(.bd-peek) #bd-mini,
 :root.bd-on.bd-side.bd-side-left:not(.bd-nopic):not(.bd-break):not(.bd-peek) #bd-mini-queue {
-  left: 14px;
+  left: calc(14px + var(--bd-clear, 0px));
   right: auto;
 }
 /* Keep the mini scrubber bar clear of the Side Browser (which draws above mw.web). */
 :root.bd-browser-open:not(.bd-browser-left):not(.bd-break) #bd-mini:not(.bd-mini-left),
 :root.bd-browser-open:not(.bd-browser-left):not(.bd-break) #bd-mini-queue:not(.bd-mini-left) {
-  right: calc(var(--bd-side-w, 38vw) + 14px);
+  right: calc(var(--bd-side-w, 38vw) + 14px + var(--bd-clear, 0px));
 }
 :root.bd-browser-open.bd-browser-left:not(.bd-break) #bd-mini.bd-mini-left,
 :root.bd-browser-open.bd-browser-left:not(.bd-break) #bd-mini-queue.bd-mini-left {
-  left: calc(var(--bd-side-w, 38vw) + 14px);
+  left: calc(var(--bd-side-w, 38vw) + 14px + var(--bd-clear, 0px));
+}
+#bd-mini-queue.bd-mini-top {
+  top: calc(76px + var(--bd-top-inset, 0px));
+  bottom: auto;
+}
+/* Tucked: flush with the edge (the window's, or the Side Browser's). */
+:root #bd-mini.bd-mini-tucked:not(.bd-mini-left) {
+  right: var(--bd-clear, 0px);
+  border-right: 0;
+  border-radius: 12px 0 0 12px;
+}
+:root #bd-mini.bd-mini-tucked.bd-mini-left {
+  left: var(--bd-clear, 0px);
+  border-left: 0;
+  border-radius: 0 12px 12px 0;
+}
+:root.bd-browser-open:not(.bd-browser-left):not(.bd-break) #bd-mini.bd-mini-tucked:not(.bd-mini-left) {
+  right: calc(var(--bd-side-w, 38vw) + var(--bd-clear, 0px));
+}
+:root.bd-browser-open.bd-browser-left:not(.bd-break) #bd-mini.bd-mini-tucked.bd-mini-left {
+  left: calc(var(--bd-side-w, 38vw) + var(--bd-clear, 0px));
 }
 #bd-mini .bd-mini-head {
   display: flex;
@@ -1977,7 +2082,7 @@
 /* Interactive Up Next queue popover anchored above #bd-mini */
 #bd-mini-queue {
   position: fixed;
-  right: 14px;
+  right: calc(14px + var(--bd-clear, 0px));
   bottom: 72px;
   z-index: 2147482986;
   width: 268px;

@@ -30,7 +30,8 @@
 - **Lowers itself for card audio:** the video gets quieter while a card, text-to-speech or Read Aloud speaks, then comes back.
 - **Break mode:** pauses the card timer so a break doesn't inflate your stats. Count up, or set 5–30 minutes.
 - **Peek:** hold **P** to clear the card away for a look at the video.
-- **Queue, shuffle, repeat, favorites and speed (0.5×–2×)** in a small bar in the corner. You can hide it.
+- **Queue, shuffle, repeat, favorites and speed (0.5×–2×)** in a small player. Drag it to any corner, or click its arrow to tuck it into the side. Left alone, it tucks itself away until your mouse comes near.
+- **Move the edge buttons:** drag them along the edge, pull them apart or push them back together, or pull one out and drop (or throw) it to either side.
 
 ## Side Browser
 

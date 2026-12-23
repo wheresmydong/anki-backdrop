@@ -153,6 +153,22 @@ def computer_link(url: str) -> str:
     return re.sub(r"^(https?://[\w-]+)\.m\.((?:wikipedia|wiktionary|wikibooks|wikimedia|wikiversity|wikisource)\.org)", r"\1.\2", url or "")
 
 
+def home_for(web):
+    """The widget the panel belongs in: around Anki's page, but never a splitter itself. AnkiHub and AMBOSS put the card
+    in one, and a splitter gives everything added to it a column of its own (an empty strip beside the panel)."""
+    from aqt.qt import QSplitter
+    home = web.parentWidget()
+    while isinstance(home, QSplitter) and home.parentWidget() is not None:
+        home = home.parentWidget()
+    return home
+
+
+def corner_in(web, home):
+    """Where Anki's page starts inside that widget."""
+    from aqt.qt import QPoint
+    return home.mapFromGlobal(web.mapToGlobal(QPoint(0, 0)))
+
+
 def phone_agent(agent: str) -> str:
     """The same browser, as an Android phone would name it."""
     agent = re.sub(r"\([^)]*\)", "(Linux; Android 10; K)", agent or "", count=1)

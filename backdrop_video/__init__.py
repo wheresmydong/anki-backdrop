@@ -52,15 +52,16 @@ OTHER_ADDONS = [
     ("Anki Atlas", "https://ankiweb.net/shared/info/1177080378", "Visual Mastery Grid & 3D Knowledge Map"),
 ]
 DONATE_URL = "https://ko-fi.com/wheresmydong"  # Support link shown in Settings
+MINI_CORNERS = ("right", "left", "top-right", "top-left")  # the first two are the bottom ones
 DEFAULTS = {"url": "", "urls": [], "muted": [], "on": False, "strength": 30, "plate_opacity": 70,
             "true_transparency": False, "auto_scale": True, "fill_screen": True, "card_scale": CARD_SCALE_DEFAULT,
             "side_by_side": False, "side_position": "right",
-            "side_width": 38, "side_browser_home": "https://www.google.com/",
+            "side_width": 38, "tabs": [50, 50, 1, 0, 0], "side_browser_home": "https://www.google.com/",
             "side_browser_shortcut": "Ctrl+Shift+S",
             "peek_key": "P", "dialog_shortcut": "Ctrl+Shift+B", "volume": 50, "time": 0,
             "paused": False, "picture": True, "panel": False, "quality": "auto", "multi_fps": "auto",
             "suppress_ytdlp_prompt": False, "suppress_converter_prompt": False, "spotify_connected": False, "spotify_client_id": "",
-            "show_spotify_button": True, "show_mini_bar": True, "mini_position": "right",
+            "show_spotify_button": True, "show_mini_bar": True, "mini_position": "right", "mini_tucked": False,
             "title": "", "recent": [], "favorites": [], "album_pos": {},
             "held": [], "volumes": {}, "speeds": {}, "quick_links": [], "break_minutes": 0, "stay_signed_in": False,
             "convert_links": [],  # YouTube links that play only on YouTube: next time they go straight to the converter
@@ -544,7 +545,7 @@ def _sync_pane(c: dict, can_show: bool) -> None:
         if _pane is None or _pane.closed:
             if not can_show:
                 return  # creates when you're on a study screen
-            _pane = layer.new_layer(mw.web.parentWidget(), _browse_profile(), None)
+            _pane = layer.new_layer(layer.home_for(mw.web), _browse_profile(), None)
             _pane_signed_in = signed_in
             me = _pane
             _pane.on_event = lambda kind, data, me=me: _on_pane_event(kind, data) if me is _pane else None
@@ -816,7 +817,7 @@ def _pane_geometry():
     if _pane_rect is None or getattr(mw, "web", None) is None:
         return None
     from aqt.qt import QRect
-    g = mw.web.geometry()
+    g = layer.corner_in(mw.web, _pane.parentWidget() or mw)
     x, y, w, h = _pane_rect
     zf = mw.web.zoomFactor() or 1.0
     return QRect(round(g.x() + x * zf), round(g.y() + y * zf), round(w * zf), round(h * zf))
@@ -1972,12 +1973,23 @@ def exit_break() -> None:
     refresh()
 
 
+def _norm_tabs(v) -> list:
+    """Where the two edge tabs sit: [video %, globe %, 1 if joined, 1 if the video one is on the left, 1 if the globe is],
+    measured down the window."""
+    if (isinstance(v, list) and len(v) in (3, 5)  # 3: before they could go to the left
+            and all(isinstance(n, (int, float)) and not isinstance(n, bool) and math.isfinite(n) for n in v)):
+        return [round(max(0.0, min(100.0, float(v[0]))), 2), round(max(0.0, min(100.0, float(v[1]))), 2), 1 if v[2] else 0,
+                *((1 if n else 0) for n in (v[3:] or (0, 0)))]
+    return list(DEFAULTS["tabs"])
+
+
 def state(plate: bool) -> dict:
     c = conf()
     urls = active_urls(c)
     s = {k: c[k] for k in ("url", "strength", "plate_opacity", "true_transparency", "auto_scale", "fill_screen",
                            "side_by_side", "side_width", "volume", "paused", "picture", "panel", "quality", "title", "recent")}
     s["card_scale"] = _norm_card_scale(c.get("card_scale", CARD_SCALE_DEFAULT))
+    s["tabs"] = _norm_tabs(c.get("tabs"))
     s["side_position"] = _norm_side_pos(c.get("side_position"))
     s["peek_key"] = _norm_peek_key(c.get("peek_key", "P"))
     s["favorites"] = _sanitize_favorites(c.get("favorites"))
@@ -2013,7 +2025,9 @@ def state(plate: bool) -> dict:
     s["spotify_connected"] = bool(c.get("spotify_connected")) and spotify.app_installed()
     s["show_spotify_button"] = bool(c.get("show_spotify_button", True))
     s["show_mini_bar"] = bool(c.get("show_mini_bar", True))
-    s["mini_position"] = _norm_side_pos(c.get("mini_position"))
+    s["mini_position"] = c.get("mini_position") if c.get("mini_position") in MINI_CORNERS else "right"
+    s["mini_tucked"] = c.get("mini_tucked") is True
+    s["top_inset"] = _top_inset()
     s["spotify_app_available"] = spotify.app_installed()
     if s["on"]:
         streams = [
@@ -4122,6 +4136,8 @@ def apply(changes: dict) -> None:
     sw = changes.get("side_width")
     if isinstance(sw, (int, float)) and not isinstance(sw, bool) and math.isfinite(sw):
         extra["side_width"] = max(SIDE_MIN_WIDTH, min(65, int(sw)))
+    if "tabs" in changes:
+        extra["tabs"] = _norm_tabs(changes["tabs"])
     if flags.get("side_by_side") is True:
         c0 = conf()
         raw_cur = active_urls({**c0, "side_by_side": False})
@@ -4161,8 +4177,11 @@ def apply(changes: dict) -> None:
         extra["side_position"] = changes["side_position"]
     if "side_browser_home" in changes and isinstance(changes["side_browser_home"], str):
         extra["side_browser_home"] = _norm_side_home(changes["side_browser_home"])
-    if "mini_position" in changes and isinstance(changes["mini_position"], str) and changes["mini_position"] in ("left", "right"):
+    if isinstance(changes.get("mini_position"), str) and changes["mini_position"] in MINI_CORNERS:
         extra["mini_position"] = changes["mini_position"]
+        extra["mini_tucked"] = False  # picked in Settings: show it there (a drag says so itself, below)
+    if isinstance(changes.get("mini_tucked"), bool):
+        extra["mini_tucked"] = changes["mini_tucked"]
     if "end_mode" in changes and isinstance(changes["end_mode"], str) and changes["end_mode"] in VALID_END_MODES:
         extra["end_mode"] = changes["end_mode"]
     if "peek_key" in changes and isinstance(changes["peek_key"], str):
@@ -4208,7 +4227,7 @@ def apply(changes: dict) -> None:
             or "on" in flags or "side_by_side" in flags or "show_spotify_button" in flags or "show_mini_bar" in flags
             or "resize_cards" in flags or "stay_signed_in" in flags or "glass_bg" in numbers
             or "urls" in extra or "side_position" in extra or "side_browser_home" in extra
-            or "side_browser_shortcut" in extra or "mini_position" in extra or "peek_key" in extra
+            or "side_browser_shortcut" in extra or ("mini_position" in extra and "mini_tucked" not in changes) or "peek_key" in extra
             or "end_mode" in extra):
         refresh(ask_live=bool(target_new or played_multi), only_url=None if played_multi else (target_new or None))
     quality = changes.get("quality")
@@ -4362,7 +4381,9 @@ class BackdropDialog(QDialog):
         self.mini_position = QComboBox()
         self.mini_position.addItem("Bottom right", "right")
         self.mini_position.addItem("Bottom left", "left")
-        self.mini_position.setToolTip("Corner for the mini scrubber bar.")
+        self.mini_position.addItem("Top right", "top-right")
+        self.mini_position.addItem("Top left", "top-left")
+        self.mini_position.setToolTip("Corner for the mini scrubber bar. You can also just drag it there, or off the side to tuck it away.")
         self.mini_position.currentIndexChanged.connect(lambda _i: self.live(mini_position=self.mini_position.currentData()))
         self.show_mini_bar.toggled.connect(lambda v: (self.mini_position.setEnabled(bool(v)), self.live(show_mini_bar=bool(v))))
         mini_row = QHBoxLayout()
@@ -4639,7 +4660,7 @@ class BackdropDialog(QDialog):
             if not self.side_home_custom.hasFocus():
                 self.side_home_custom.setText(home)
 
-            mp_idx = self.mini_position.findData(_norm_side_pos(c.get("mini_position")))
+            mp_idx = self.mini_position.findData(c.get("mini_position") if c.get("mini_position") in MINI_CORNERS else "right")
             if mp_idx >= 0 and self.mini_position.currentIndex() != mp_idx:
                 self.mini_position.blockSignals(True)
                 self.mini_position.setCurrentIndex(mp_idx)
