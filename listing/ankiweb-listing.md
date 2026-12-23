@@ -5,11 +5,11 @@
 
 ## Title
 
-Backdrop Video
+Backdrop Video: YouTube, Twitch & Spotify behind your cards
 
 ## Tags
 
-video background spotify youtube twitch lofi study focus ambiance music
+background video music youtube spotify twitch lofi theme focus browser
 
 ## Support Page
 
@@ -18,16 +18,13 @@ https://github.com/wheresmydong/anki-backdrop/issues
 ## Branches
 
 Min: `2.1.50`
-Max: `26.9.3`   (no `-` prefix, so newer Anki versions can still download it)
+Max: `26.11`   (no `-` prefix, so newer Anki versions can still download it)
 
 ## Description
 
-Paste everything from `description.txt`. (Images are hosted on imgur: https://imgur.com/a/fYA2YtV)
+Paste everything from `description.txt`. Its images load from `main` on GitHub, so push them first.
 
----
+## Images
 
-## Screenshots in this folder
-
-1. `1-card-backdrop.png` → `https://i.imgur.com/CY0QPhw.png`
-2. `2-quick-panel.png` → `https://i.imgur.com/9hLfxl1.png`
-3. `3-settings-dialog.png` → `https://i.imgur.com/NYsV5RX.png`
+`1-hero.webp` (animated), `2-northern-lights.webp`, `3-controls.webp`, `4-side-browser.webp`: real screenshots of a
+separate test Anki (2026-12-22). The scenes were drawn for this listing, so there are no copyright problems.

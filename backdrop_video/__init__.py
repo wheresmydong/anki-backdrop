@@ -8,7 +8,7 @@ import shutil
 import sys
 import threading
 import time
-from urllib.parse import parse_qs, quote, quote_plus, urlparse
+from urllib.parse import parse_qs, quote, quote_plus
 
 from aqt import gui_hooks, mw
 from aqt.overview import Overview
@@ -19,13 +19,16 @@ from aqt.utils import askUser, tooltip
 
 from . import layer, live, player, seethrough, spotify
 
+live.converter_home = lambda: getattr(getattr(mw, "pm", None), "base", None)
+urlparse = live.urlparse  # never raises on a malformed link (one saved in the queue broke every card page)
+
 PKG = mw.addonManager.addonFromModule(__name__)
 mw.addonManager.setWebExports(__name__, r"web/.*")
 VIDEO_FILE = re.compile(r"\.(mp4|webm|m4v|mov|ogv)(\?|$)", re.I)
 LIVE_MEDIA = re.compile(r"\.(m3u8|mpd)(\?|$)", re.I)
 STREAM_SITES = re.compile(r"(^|\.)(youtube\.com|twitch\.tv|kick\.com|bilibili\.com|b23\.tv)$")  # worth offering the helper for
 H264_ONLY = re.compile(r"(^|\.)(twitch\.tv|kick\.com|tiktok\.com)$")  # no AV1/VP9 files: straight to the converter
-YT_ID = re.compile(r"(?:youtu\.be/|/embed/|/shorts/|/live/|[?&]v=)([\w-]{11})")
+YT_ID = re.compile(r"(?i:youtu\.be/|/embed/|/shorts/|/live/|[?&]v=)([\w-]{11})")
 TIKTOK_ID = re.compile(r"tiktok\.com/@[^/]+/video/(\d+)", re.I)
 
 MAX_STREAMS = 4
@@ -55,7 +58,7 @@ DEFAULTS = {"url": "", "urls": [], "muted": [], "on": False, "strength": 30, "pl
             "side_browser_shortcut": "Ctrl+Shift+S",
             "peek_key": "P", "dialog_shortcut": "Ctrl+Shift+B", "volume": 50, "time": 0,
             "paused": False, "picture": True, "panel": False, "quality": "auto", "multi_fps": "auto",
-            "suppress_ytdlp_prompt": False, "spotify_connected": False, "spotify_client_id": "",
+            "suppress_ytdlp_prompt": False, "suppress_converter_prompt": False, "spotify_connected": False, "spotify_client_id": "",
             "show_spotify_button": True, "show_mini_bar": True, "mini_position": "right",
             "title": "", "recent": [], "favorites": [], "album_pos": {},
             "held": [], "volumes": {}, "speeds": {}, "quick_links": [], "break_minutes": 0, "stay_signed_in": False,
@@ -268,10 +271,22 @@ def _local_save(**kv) -> None:
             print(f"Backdrop: could not save {path}: {e!r}")
 
 
+def _fits(default, v) -> bool:
+    """Whether a saved setting is the same kind of thing as its default (a hand-edited or damaged one may not be)."""
+    if isinstance(default, bool):
+        return isinstance(v, bool)
+    if isinstance(default, (int, float)):
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    return isinstance(v, type(default))
+
+
 def conf() -> dict:
-    # Defaults fill keys missing from an older saved config; keys it no longer uses are dropped.
+    # Defaults fill keys missing from an older saved config; keys it no longer uses are dropped, and a value of the
+    # wrong kind falls back to its default (multi_fps may be text or a number: _fps_choice reads both).
     saved = mw.addonManager.getConfig(__name__) or {}
-    c = {**DEFAULTS, **{k: v for k, v in saved.items() if k in DEFAULTS}}
+    c = {**DEFAULTS, **{k: v for k, v in saved.items()
+                        if k in DEFAULTS and (k == "multi_fps" or _fits(DEFAULTS[k], v))}}
+    c["recent"] = [r for r in c["recent"] if isinstance(r, dict) and isinstance(r.get("url"), str) and r["url"]]
     if c.get("end_mode") == "repeat":  # the old Settings choice is now the repeat button's "one"
         c["end_mode"] = "upnext"
         if "repeat" not in saved:
@@ -298,6 +313,38 @@ def conf() -> dict:
                 break
         c["favorites"] = migrated
     return c
+
+
+_bg_flag = None  # whether this Anki's run_in_background knows uses_collection
+_spotify_pool = None  # Spotify app commands run one at a time, in order (turn down, then back up)
+
+
+def run_bg(task, done) -> None:
+    """Background work that never touches the collection. Anki runs tasks that may touch it one at a time, and
+    answering a card is one of them: without this flag a slow video lookup made every answer wait for it."""
+    global _bg_flag
+    if _bg_flag is None:
+        import inspect
+        try:
+            _bg_flag = "uses_collection" in inspect.signature(mw.taskman.run_in_background).parameters
+        except (TypeError, ValueError):
+            _bg_flag = False
+    if _bg_flag:
+        mw.taskman.run_in_background(task, done, uses_collection=False)
+    else:
+        mw.taskman.run_in_background(task, done)
+
+
+def run_spotify(task, done=None):
+    """run_bg for the Spotify app: in the order asked, so "turn it back up" can't overtake "turn it down"."""
+    global _spotify_pool
+    if _spotify_pool is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _spotify_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="backdrop-spotify")
+    fut = _spotify_pool.submit(task)
+    if done is not None:
+        fut.add_done_callback(lambda f: mw.taskman.run_on_main(lambda: done(f)))
+    return fut
 
 
 position = float(conf()["time"])  # seconds into the current video, so it resumes after a reload or restart
@@ -1293,9 +1340,9 @@ def source(url: str, start: int, paused: bool = False) -> dict:
         url = "https://" + url  # also defuses javascript: and file: links
     if spotify.is_spotify(url):
         return {"kind": "spotify", "src": ""}
-    query = parse_qs(urlparse(url).query)
-    playlist = query.get("list", [""])[0]
-    video = YT_ID.search(url)
+    yt = live.is_youtube(url)  # other sites use ?list= and ?v= too
+    playlist = parse_qs(urlparse(url).query).get("list", [""])[0] if yt else ""
+    video = YT_ID.search(url) if yt else None
     if video or playlist:
         vid = video.group(1) if video else "videoseries"
         params = f"autoplay={0 if paused else 1}&controls=0&disablekb=1&rel=0&iv_load_policy=3&playsinline=1&enablejsapi=1"
@@ -1752,10 +1799,10 @@ def _prefetch_up_next(url: str) -> None:
             refresh()
 
     if is_bili:
-        mw.taskman.run_in_background(lambda: live.bili_up_next(url), done)
+        run_bg(lambda: live.bili_up_next(url), done)
     else:
         creator = _end_mode() == "upnext"
-        mw.taskman.run_in_background(lambda: live.yt_up_next(url, creator), done)
+        run_bg(lambda: live.yt_up_next(url, creator), done)
 
 
 def _pomodoro_state() -> dict:
@@ -2246,9 +2293,9 @@ def _helper_reason(url: str) -> str:
     return "To play just the video or live stream from this page (instead of the whole website), Backdrop needs a helper."
 
 
-def _ask_download_helper(why: str) -> tuple:
-    """Prompt to download yt-dlp with a 'Don't show again' checkbox. Returns (accepted, dont_show_again)."""
-    msg = (
+def _ask_download_helper(why: str, msg: str = "") -> tuple:
+    """Prompt to download yt-dlp (or what `msg` says) with a 'Don't show again' checkbox. Returns (accepted, dont_show_again)."""
+    msg = msg or (
         f"{why}\n\nThe helper is yt-dlp: free, widely used, 3 MB, downloaded once from github.com/yt-dlp, and it "
         "keeps itself up to date. It also plays Twitch, Kick, YouTube Live and most video sites.\n\n"
         "Download it and play?"
@@ -2311,11 +2358,75 @@ def _ask_later(url: str, quiet: bool) -> None:
                             period=7000)
                     return
                 refresh()  # plays it directly now
-            mw.taskman.run_in_background(lambda: live.download_helper(ADDON_DIR, if_missing=True), got)
+            run_bg(lambda: live.download_helper(ADDON_DIR, if_missing=True), got)
             return
         go_live(url, quiet=False, asked=True)
 
     _later(ask)
+
+
+_conv_waiting = set()  # links to start once the converter is there
+_conv_loading = False
+NEED_CONVERTER = "Live streams need one more free download with this version of Anki."
+
+
+def _ask_converter(url: str, quiet: bool) -> None:
+    """Anki 26.11+ for Mac can't convert live streams by itself: offer the Anki team's earlier converter, once."""
+    _conv_waiting.add(url)
+    if _conv_loading or _asking:
+        return
+    if conf().get("suppress_converter_prompt") or url in _declined_urls:
+        if not quiet:
+            _offer_behind(url, NEED_CONVERTER + " Get it in Tools → Backdrop Video… (Live stream helper).")
+        return
+    _asking.add(url)
+
+    def ask():
+        _asking.discard(url)
+        if url not in active_urls() or live.ready(url):
+            return
+        accepted, dont_show = _ask_download_helper("", (
+            "To play this in Anki, Backdrop needs one more free download.\n\nAnki 26.11 for Mac can no longer convert live "
+            "streams by itself. The Anki team's own earlier audio/video tool can: 26–30 MB, downloaded once from pypi.org "
+            "(anki-audio 0.2.3). Videos that already play don't need it.\n\nDownload it and play?"))
+        if dont_show:
+            save(suppress_converter_prompt=True)
+        if accepted:
+            get_converter()
+            return
+        _declined_urls.update(_conv_waiting)
+        _conv_waiting.clear()
+        _offer_behind(url, "No problem. " + NEED_CONVERTER)
+
+    _later(ask)
+
+
+def get_converter() -> None:
+    """Download the converter, then start the links that were waiting for it."""
+    global _conv_loading
+    if _conv_loading:
+        return
+    _conv_loading = True
+    tooltip("Downloading the converter (26–30 MB). Your video starts when it's done…", period=8000)
+
+    def got(fut):
+        global _conv_loading
+        _conv_loading = False
+        waiting = list(_conv_waiting)
+        _conv_waiting.clear()
+        try:
+            fut.result()
+        except Exception as e:
+            print(f"Backdrop: converter download failed: {e!r}")
+            tooltip("Couldn't get the converter. Check your internet connection, then play the link again.", period=7000)
+            return
+        save(suppress_converter_prompt=False)
+        for u in waiting:
+            _not_live.discard(u)
+            if u in active_urls():
+                go_live(u, quiet=True)
+
+    run_bg(live.download_converter, got)
 
 
 def go_live(url: str, quiet: bool = False, direct: bool = False, asked: bool = False) -> None:
@@ -2418,6 +2529,9 @@ def go_live(url: str, quiet: bool = False, direct: bool = False, asked: bool = F
             if live.ready(url) or live.direct(url):
                 return  # it already plays another way: nothing to report
             _not_live.add(url)  # not looked up again until the link is played again (no repeat tooltips)
+            if str(e) == "no-encoder" and url in active_urls() and live.needs_converter():
+                _ask_converter(url, quiet)
+                return
             if direct:
                 tooltip("This video file couldn't be played. Try the page it's on, or a YouTube link.", period=6000)
                 return
@@ -2456,7 +2570,7 @@ def go_live(url: str, quiet: bool = False, direct: bool = False, asked: bool = F
             if live.is_bilibili(url) and live.bilibili_bvid(url) and _end_mode(c) in UP_NEXT_MODES:
                 _prefetch_up_next(url)
 
-    mw.taskman.run_in_background(task, done)
+    run_bg(task, done)
 
 
 def go_yt(url: str) -> None:
@@ -2497,7 +2611,7 @@ def go_yt(url: str) -> None:
             if _end_mode(c) in UP_NEXT_MODES:
                 _prefetch_up_next(url)
 
-    mw.taskman.run_in_background(
+    run_bg(
         lambda: live.yt_resolve(ADDON_DIR, url, quality, count, shuffle=shuffle, start_pos=start_pos), done)
 
 
@@ -2536,7 +2650,7 @@ def go_spotify(url: str, prompt_if_missing: bool = False) -> None:
                 set_title(cur["title"], url)
             refresh()
 
-    mw.taskman.run_in_background(
+    run_bg(
         lambda: spotify.web_resolve(ADDON_DIR, url, shuffle=shuffle, start_pos=start_pos), done)
 
 
@@ -2595,7 +2709,7 @@ def _fetch_spotify_api_queue(force: bool = False) -> None:
             _spotify_last_queue_sig = sig
             _push_spotify_state(spotify.app_cached_state())
 
-    mw.taskman.run_in_background(lambda f=force: spotify.api_fetch_queue(ADDON_DIR, force=f), done)
+    run_bg(lambda f=force: spotify.api_fetch_queue(ADDON_DIR, force=f), done)
 
 
 def _fetch_spotify_app_visual(track_id: str) -> None:
@@ -2621,7 +2735,7 @@ def _fetch_spotify_app_visual(track_id: str) -> None:
                 st["cover"] = vis["cover"]
             _push_spotify_state(st)
 
-    mw.taskman.run_in_background(lambda: spotify.fetch_track_visual(track_id), done)
+    run_bg(lambda: spotify.fetch_track_visual(track_id), done)
 
 
 def _poll_spotify_once() -> None:
@@ -2668,7 +2782,7 @@ def _poll_spotify_once() -> None:
             if sig_changed or (now - _spotify_queue_last_at) >= interval:
                 _fetch_spotify_api_queue(force=sig_changed)
 
-    mw.taskman.run_in_background(spotify.app_poll, done)
+    run_spotify(spotify.app_poll, done)
 
 
 _spotify_repeat_by_api = False  # Spotify itself repeats the song (Web API); else the poller does it
@@ -2709,10 +2823,13 @@ def _restore_spotify_duck(blocking: bool = False) -> None:
     vol = _spotify_pre_duck_vol
     _spotify_ducked = False
     _spotify_pre_duck_vol = None
-    if blocking:
-        spotify.app_cmd("volume", vol)
+    if blocking:  # Anki is closing: wait for it, after any "turn it down" still on its way
+        try:
+            run_spotify(lambda: spotify.app_cmd("volume", vol)).result(timeout=6)
+        except Exception:
+            pass
     else:
-        mw.taskman.run_in_background(lambda v=vol: spotify.app_cmd("volume", v), lambda _f: None)
+        run_spotify(lambda v=vol: spotify.app_cmd("volume", v))
 
 
 def _handle_spotify_cmd(cmd: str, val=None) -> None:
@@ -2736,7 +2853,7 @@ def _handle_spotify_cmd(cmd: str, val=None) -> None:
             except Exception:
                 _spotify_repeat_by_api = False
 
-        mw.taskman.run_in_background(work, done_rep)
+        run_spotify(work, done_rep)
         return
 
     def done(_fut):
@@ -2746,7 +2863,7 @@ def _handle_spotify_cmd(cmd: str, val=None) -> None:
         except Exception:
             pass
 
-    mw.taskman.run_in_background(lambda: spotify.app_cmd(cmd, val), done)
+    run_spotify(lambda: spotify.app_cmd(cmd, val), done)
 
 
 def _activate_spotify_app() -> None:
@@ -2824,7 +2941,7 @@ def handle_spotify_button() -> None:
             save(spotify_connected=True)
             _activate_spotify_app()
 
-        mw.taskman.run_in_background(spotify.app_connect_probe, done)
+        run_spotify(spotify.app_connect_probe, done)
         return
 
     spotify.app_open()
@@ -3082,7 +3199,7 @@ class SpotifyQueueSetupDialog(QDialog):
                 tooltip("Spotify live queue connected!")
                 self.accept()
 
-            mw.taskman.run_in_background(
+            run_bg(
                 lambda: spotify.api_exchange_code(ADDON_DIR, cid, code, redirect_uri, verifier),
                 done_ex,
             )
@@ -3178,6 +3295,8 @@ def _swap_to(old: str, new: str, title: str = "", remember: bool = True) -> None
         if title:
             set_title(title, new)
         refresh(ask_live=True, only_url=new)
+    else:  # the pick is already playing in another spot: play this one again rather than stop
+        _js_repeat(old)
 
 
 def go_prev(url: str) -> None:
@@ -3221,8 +3340,10 @@ def advance(url: str, natural: bool = True) -> None:
     if q:
         save(queue=q[1:])
         nxt = q[0]
+        if natural and nxt["url"] == url:
+            return _js_repeat(url)  # this same video was queued: play it again (Skip › moves on instead)
         if nxt["url"] in active_urls(c):
-            return advance(url, natural) if q[1:] else None
+            return advance(url, natural)  # it's already on screen in another spot: carry on with what's next
         return _swap_to(url, nxt["url"], nxt["title"])
     mode = _end_mode(c)
     if spotify.is_spotify_app(url):
@@ -3270,7 +3391,7 @@ def advance(url: str, natural: bool = True) -> None:
                 else:
                     tooltip("Couldn't find Bilibili's next video.", period=4000)
 
-        mw.taskman.run_in_background(lambda: live.bili_up_next(url), done_bili)
+        run_bg(lambda: live.bili_up_next(url), done_bili)
         return
     if mode in UP_NEXT_MODES and live.is_youtube(url):
         if url in _advancing:
@@ -3294,7 +3415,7 @@ def advance(url: str, natural: bool = True) -> None:
             else:
                 tooltip("Couldn't find YouTube's next video.", period=4000)
         creator = mode == "upnext"
-        mw.taskman.run_in_background(lambda: live.yt_up_next(url, creator), done)
+        run_bg(lambda: live.yt_up_next(url, creator), done)
         return
     nxt = _next_saved(c, url)
     if nxt:
@@ -3424,7 +3545,7 @@ def switch_album(url: str, step: int) -> None:
                 save(album_pos={**kept, url: lst.get("index", 0)})
             refresh()
 
-        mw.taskman.run_in_background(lambda: spotify.web_step(ADDON_DIR, url, step), done_sp)
+        run_bg(lambda: spotify.web_step(ADDON_DIR, url, step), done_sp)
         return
     if live.yt_list(url) and url in active_urls():
         _list_switched[url] = time.time()
@@ -3465,7 +3586,7 @@ def switch_album(url: str, step: int) -> None:
             save_position()  # the saved time now belongs to the new video
         refresh()
 
-    mw.taskman.run_in_background(lambda: live.album_step(url, step), done)
+    run_bg(lambda: live.album_step(url, step), done)
 
 
 def set_title(title: str, url: str = None) -> None:
@@ -3537,7 +3658,7 @@ def check_frame(url: str) -> None:
         else:
             go_live(url)  # without the helper: offers it (or says how to get it)
 
-    mw.taskman.run_in_background(lambda: live.frame_refused(source(url, 0)["src"]), done)
+    run_bg(lambda: live.frame_refused(source(url, 0)["src"]), done)
 
 
 def _saved_links(c: dict) -> set:
@@ -3907,7 +4028,7 @@ def apply(changes: dict) -> None:
                 except Exception:
                     pass
 
-            mw.taskman.run_in_background(lambda i=idx, u=uri: spotify.api_jump_queue(ADDON_DIR, i, u), done_sp_jump)
+            run_bg(lambda i=idx, u=uri: spotify.api_jump_queue(ADDON_DIR, i, u), done_sp_jump)
         elif u0 and src == "playlist":
             if spotify.is_spotify(u0) and spotify.web_list(u0):
                 _sp_failed.discard(u0)
@@ -3922,7 +4043,7 @@ def apply(changes: dict) -> None:
                             tooltip("Couldn't switch Spotify track.", period=4000)
                         refresh()
 
-                    mw.taskman.run_in_background(lambda u=u0, i=idx: spotify.web_jump(ADDON_DIR, u, i), done_jump)
+                    run_bg(lambda u=u0, i=idx: spotify.web_jump(ADDON_DIR, u, i), done_jump)
             elif live.yt_list(u0):
                 if live.yt_list_jump(u0, idx):
                     _positions[u0] = 0.0
@@ -4157,7 +4278,7 @@ def duck(on: bool) -> None:
                 _spotify_pre_duck_vol = max(0, min(100, vol))
                 _spotify_ducked = True
                 target = max(0, round(_spotify_pre_duck_vol / 4))
-                mw.taskman.run_in_background(lambda v=target: spotify.app_cmd("volume", v), lambda _f: None)
+                run_spotify(lambda v=target: spotify.app_cmd("volume", v))
         elif not on and _spotify_ducked:
             _restore_spotify_duck()
 
@@ -4555,10 +4676,17 @@ class BackdropDialog(QDialog):
             if _dialog is self:
                 self.helper_btn.setEnabled(True)
                 self.helper_btn.setText("yt-dlp Installed ✓ (Update)")
-            tooltip("yt-dlp downloaded! Ready for live streams.", period=4000)
+            if fut.result():  # Anki 26.11+ on a Mac: live streams need the converter too
+                get_converter()
+            else:
+                tooltip("yt-dlp downloaded! Ready for live streams.", period=4000)
             refresh(ask_live=True)
 
-        mw.taskman.run_in_background(lambda: live.download_helper(ADDON_DIR), done)
+        def work():
+            live.download_helper(ADDON_DIR)
+            return live.needs_converter()
+
+        run_bg(work, done)
 
     def accept(self) -> None:
         self._on_side_home_custom()

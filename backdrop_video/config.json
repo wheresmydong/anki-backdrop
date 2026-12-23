@@ -24,6 +24,7 @@
     "multi_fps": "auto",
     "end_mode": "upnext",
     "suppress_ytdlp_prompt": false,
+    "suppress_converter_prompt": false,
     "spotify_connected": false,
     "spotify_client_id": "",
     "show_spotify_button": true,

@@ -2,7 +2,7 @@
 
 Turn Anki into a calm, customizable study space — play ambient videos, lo-fi streams, or your live Spotify album backdrop softly behind your cards (or neatly side-by-side) without covering card text with floating picture-in-picture windows.
 
-![Frosted-glass Anki study card over an ambient blurred backdrop](https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/1-card-backdrop.png)
+![Frosted-glass Anki study card over an ambient blurred backdrop](https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/1-hero.webp)
 
 ## Features
 
@@ -19,8 +19,9 @@ Turn Anki into a calm, customizable study space — play ambient videos, lo-fi s
 - **Bilibili and AV1/VP9 sites:** Bilibili links (`/en/`, phone, `b23.tv`) play up to 1080p without an account. A site's AV1/VP9 file plays directly through a local relay (fetched in 2 MB slices); only AAC sound is converted, so CPU use stays low. Other sites fall back to the full converter.
 - **When a video ends:** by default the creator's end-screen video plays next (it keeps the mood), else YouTube's Up next; "YouTube's Up next", "My queue & saved links" and "Repeat" are the other choices. With Browse → Stay signed in, YouTube's own suggestions are picked for your account.
 - **Live streams:** Supports YouTube, YouTube Live, Twitch, Kick, Bilibili, direct `.mp4`/`.webm`/`.m3u8`/`.mpd` links, and other `yt-dlp`-supported streams (no live chat). Regular YouTube/WebM videos stream directly; live streams and H.264/HLS feeds convert in memory via Anki's bundled `mpv` using hardware decode (`--hwdec=auto-safe`) and adaptive `30–60 fps` (configurable via `multi_fps` in add-on config), stopping immediately when paused or closed.
+- **Anki 26.11 on Mac:** its own mpv can no longer write the video formats Backdrop needs for live streams, so Backdrop asks once to download the Anki team's earlier build (anki-audio 0.2.3 from PyPI, 26–30 MB, checked against its published SHA-256).
 
-![Right-edge Controls and Library sidebar](https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/2-quick-panel.png)
+![Right-edge Controls and Library sidebar](https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/3-controls.webp)
 
 ## Usage
 

@@ -2,21 +2,36 @@
 yt-dlp finds the stream, Anki's own mpv converts it to WebM, and a local server hands it to the backdrop."""
 
 import atexit
+import hashlib
 import os
+import platform
 import re
 import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 import zipimport
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs
+from urllib.parse import urlparse as _urlparse
 
 HELPER_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"  # official pure-Python build
+
+
+def urlparse(url):
+    """urllib's urlparse, but a malformed link ("http://[x") counts as an empty one instead of an error."""
+    try:
+        return _urlparse(url)
+    except ValueError:
+        return _urlparse("")
+
+
 _codec_help = None  # cached (video_help, audio_help) from mpv
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0  # no console window flashing on Windows
 QUALITY_HEIGHT = {"360": 360, "480": 480, "720": 720, "1080": 1080, "1440": 1440, "2160": 2160}
@@ -77,6 +92,9 @@ def download_helper(folder: str, if_missing: bool = False) -> None:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with urllib.request.urlopen(HELPER_URL, timeout=60) as r, open(path + ".part", "wb") as f:
             shutil.copyfileobj(r, f)
+        if not zipfile.is_zipfile(path + ".part"):  # the connection dropped partway: keep what was there before
+            os.remove(path + ".part")
+            raise RuntimeError("incomplete download")
         os.replace(path + ".part", path)
         # Clear all cached yt_dlp submodules and zipimport cache so a mid-session update reloads cleanly.
         for mod in [k for k in sys.modules if k == "yt_dlp" or k.startswith("yt_dlp.")]:
@@ -116,7 +134,7 @@ def frame_refused(url: str) -> bool:
 # YouTube's own player stops every video after ~43 s inside Anki's browser (it reports ump.spsrejectfailure,
 # measured 2026-12-09 on Qt 6.8 / Chrome 122). yt-dlp finds the same video as separate VP9 video and Opus audio
 # files, which Anki's browser plays natively (hardware decoding, ~30% of one core even at 4K): no converter.
-YT_VIDEO_ID = re.compile(r"(?:youtu\.be/|/embed/|/shorts/|/live/|[?&]v=)([\w-]{11})")
+YT_VIDEO_ID = re.compile(r"(?i:youtu\.be/|/embed/|/shorts/|/live/|[?&]v=)([\w-]{11})")
 YT_AUTO_HEIGHT = 1080  # one video on Auto (measured: 720p, 1080p and 4K cost the same; the blur hides the rest)
 YT_MULTI_HEIGHT = 720  # Auto with 2+ videos
 UP_NEXT_MEMORY = 15
@@ -153,7 +171,7 @@ def youtube_signed_in() -> bool:
 
 def is_youtube(link: str) -> bool:
     host = (urlparse(link if "://" in (link or "") else f"https://{link}").hostname or "").lower()
-    return host in ("youtu.be", "youtube.com") or host.endswith(".youtube.com")
+    return host in ("youtu.be", "youtube.com") or host.endswith((".youtube.com", ".youtube-nocookie.com"))
 
 
 def youtube_id(link: str) -> str:
@@ -173,7 +191,9 @@ def youtube_height(quality: str, stream_count: int = 1) -> int:
 
 def youtube_format(height: int) -> str:
     # VP9 only: Anki's browser has no H.264, and AV1 would be decoded without the GPU.
-    return f"bv*[vcodec^=vp9][height<={height}]+ba[acodec=opus]/bv*[vcodec^=vp09][height<={height}]+ba[acodec=opus]"
+    # The last "b*" is never played: without it yt-dlp stops at "format not available" before saying a link is live.
+    return (f"bv*[vcodec^=vp9][height<={height}]+ba[acodec=opus]/bv*[vcodec^=vp09][height<={height}]+ba[acodec=opus]"
+            "/b*")
 
 
 def _yt_resolve_id(folder: str, vid: str, height: int) -> dict:
@@ -1472,7 +1492,76 @@ def forget(link: str) -> None:
             _album_order[link] = _shuffled(_album_count(a))  # shuffle stays on, with every video back
 
 
+# Anki 26.11 for Mac comes with an mpv that can't write any video Anki's browser plays (anki-audio 0.2.4 dropped VP8,
+# VP9, AV1 and Opus). The Anki team's previous build still can: the exact files below, from their page on PyPI.
+CONVERTER_VERSION = "0.2.3"
+_PYPI = "https://files.pythonhosted.org/packages/"
+CONVERTER_FILES = {
+    "arm64": (_PYPI + "d6/e7/f4557da402db5bec81ed61b0867dd005630ddd263d20902e951f47d0647a/"
+              "anki_audio-0.2.3-cp310-abi3-macosx_12_0_arm64.whl",
+              "e821247de5a6e2d7b80a9b139e851dc827ed5596f6f3efbf64bd1e6582722f9d"),
+    "x86_64": (_PYPI + "57/23/2252aa30ab048d2e9efa4a6b5602b91f4f855c7e3428dbffa20c726d8bf2/"
+               "anki_audio-0.2.3-cp310-abi3-macosx_12_0_x86_64.whl",
+               "b2d3b46f4036b15ba3676f5641b0ca617fb9002e9d3ae5bed9a196ac4af3071d"),
+}
+converter_home = None  # function giving Anki's main folder (set by __init__.py): never copied between computers
+_use_converter = False  # Anki's own mpv can't write the video, so the downloaded one does
+_conv_lock = threading.Lock()
+
+
+def _converter_dir() -> str:
+    home = converter_home() if converter_home and sys.platform == "darwin" else ""
+    if not isinstance(home, str) or not home or platform.machine() not in CONVERTER_FILES:
+        return ""
+    return os.path.join(home, "backdrop_converter", f"{CONVERTER_VERSION}-{platform.machine()}")
+
+
+def converter_path() -> str:
+    """The downloaded converter, if it is there."""
+    path = os.path.join(_converter_dir(), "anki_audio", "mpv") if _converter_dir() else ""
+    return path if path and os.path.isfile(path) else ""
+
+
+def needs_converter() -> bool:
+    """This Mac's Anki can't convert video, and the download that can isn't there yet. (Runs mpv the first time.)"""
+    return bool(_converter_dir()) and not codecs() and not converter_path()
+
+
+def download_converter() -> None:
+    """Fetch the converter once, check it is exactly the known file, and put it in place whole or not at all."""
+    global _codec_help, _use_converter
+    with _conv_lock:
+        folder = _converter_dir()
+        if not folder:
+            raise RuntimeError("no-encoder")
+        if not converter_path():
+            url, sha = CONVERTER_FILES[platform.machine()]
+            os.makedirs(os.path.dirname(folder), exist_ok=True)
+            tmp = tempfile.mkdtemp(prefix="part-", dir=os.path.dirname(folder))
+            try:
+                whl, seen = os.path.join(tmp, "converter.whl"), hashlib.sha256()
+                with urllib.request.urlopen(url, timeout=60) as r, open(whl, "wb") as f:
+                    while chunk := r.read(1 << 18):
+                        seen.update(chunk)
+                        f.write(chunk)
+                if seen.hexdigest() != sha:
+                    raise RuntimeError("incomplete download")
+                out = os.path.join(tmp, "files")
+                with zipfile.ZipFile(whl) as z:
+                    z.extractall(out)
+                os.chmod(os.path.join(out, "anki_audio", "mpv"), 0o755)
+                shutil.rmtree(folder, ignore_errors=True)  # a half-removed older copy
+                os.replace(out, folder)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+        _codec_help, _use_converter = None, False  # look again at what can be converted
+    if not codecs():
+        raise RuntimeError("no-encoder")
+
+
 def _mpv_cmd_env() -> tuple:
+    if _use_converter and converter_path():
+        return [converter_path()], None
     try:
         from aqt.sound import _packagedCmd  # Anki's own lookup for its bundled mpv + clean env
         cmd, env = _packagedCmd(["mpv"])
@@ -1516,17 +1605,23 @@ def pick_codecs(video_help: str, audio_help: str, quality: str = "auto", max_fps
 
 
 def codecs(quality: str = "auto", max_fps: int = 0) -> list:
-    global _codec_help
+    global _codec_help, _use_converter
     if _codec_help is None:
-        cmd, env = _mpv_cmd_env()
-
-        def help_for(opt):
+        def help_for(opt, cmd, env):
             try:
                 return subprocess.run(cmd + ["--no-config", opt], capture_output=True, text=True, timeout=15,
                                       env=env, creationflags=NO_WINDOW).stdout
             except (OSError, subprocess.SubprocessError):
                 return ""
-        _codec_help = (help_for("--ovc=help"), help_for("--oac=help"))
+
+        def read(cmd, env):
+            return help_for("--ovc=help", cmd, env), help_for("--oac=help", cmd, env)
+        got = read(*_mpv_cmd_env())
+        if not pick_codecs(*got) and converter_path():
+            own = read([converter_path()], None)
+            if pick_codecs(*own):
+                got, _use_converter = own, True
+        _codec_help = got
     return pick_codecs(_codec_help[0], _codec_help[1], quality, max_fps=max_fps)
 
 

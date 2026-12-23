@@ -1,59 +1,61 @@
-**Turn Anki into a calm, customizable study space** — play ambient videos, lo-fi / study-with-me streams, or your live Spotify album backdrop softly behind your cards, AND open an independent **Side Browser** right inside Anki's window without covering text with floating picture-in-picture windows.
+**Play any video behind your cards while you study.** Lo-fi streams, rainy windows, study-with-me rooms, your Spotify album art: paste a link and it plays softly behind Anki, with your cards on a clear glass panel on top.
 
-<img src="https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/1-card-backdrop.png" width="640" alt="Frosted-glass Anki study card over an ambient blurred backdrop">
+<img src="https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/1-hero.webp" width="720" alt="Reviewing Anki cards on a glass panel over a rainy city window that moves in the background">
 
-## Study Your Way
+- **YouTube, Twitch, Kick, Spotify, Bilibili, direct video links** and many other sites
+- **A web browser inside Anki** for quick lookups, beside your card instead of on top of it
+- **Works with the cards you already have**, including AnKing note types, AMBOSS and Onigiri
+- **Free**, with no account and no API key
 
-- **Frosted-glass / Glass Backdrop or Docked Video:** Keep cards centered on an adjustable **Glass** / frosted plate (**Backdrop blur**, **Study card opacity**, and **True transparency** — compatible with stock Anki, Onigiri, Synapse, AMBOSS, and AnKing note types, including the `W` popup). Or dock up to **3** crisp videos beside your cards (**Dock video to side**, left or right, drag the divider to resize).
-- **Independent Side Browser (`Ctrl+Shift+S` / `Cmd+Shift+S`):** Click the globe button on the right-edge dock to open a built-in side browser **inside Anki's own window** (works in Full Screen and stays completely independent of your video or Spotify). Comes with presets for Google, DuckDuckGo, ChatGPT, Claude, OpenEvidence, or any custom start URL; toggling hides/shows instantly without reloading, and `×` closes and unloads it.
-- **Smart Framing & Card Scaling (even with no video):** **Fill screen** fills single-video Backdrop edge-to-edge without black bars while keeping vertical videos/Shorts, multi-view, and docked side video uncropped. Study cards scale up proportionally on larger screens (up to `1.45×`), or toggle **Auto-scale** off for a manual **Card size slider (`70%`–`180%`)** — works even when no video is playing.
-- **Multi-View (up to 4 in Backdrop, up to 3 Docked):** Stack relaxing scenes, study-with-me rooms, or streams in a centered layout with individual mute, favorite (`★`), swap (`⇄`), and per-stream volume sliders.
-- **Behind Anki for Protected Sites (macOS):** For streams that Anki's built-in engine can't decode directly, Backdrop can place a browser window smoothly behind a see-through Anki — and it works side-by-side with the Side Browser.
+## Start in 30 seconds
 
-## Spotify Integration
+1. Install, restart Anki, and open a deck.
+2. Click the **film icon** on the right edge (or press **Ctrl+Shift+B** / **Cmd+Shift+B**).
+3. Paste a link or press **Browse** to find one. That's it.
 
-- **Live Spotify Desktop App Mirror (macOS):** Click the Spotify button beside Browse to display your playing track's cover art centered over a matching album-color gradient behind your cards—automatically updating when you change songs on your Mac or phone, with Play/Pause, scrubbing, Prev/Next, Shuffle, and card-audio ducking (no API key needed; can be hidden in Settings).
-- **Spotify Web Links (`open.spotify.com`):** Open Spotify tracks or playlists inside Browse/Saved Folders to stream audio alongside visual album covers anywhere.
+<img src="https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/2-northern-lights.webp" width="720" alt="An answered Anki card on a glass panel over animated northern lights and a snowy cabin">
 
-## Built for Uninterrupted Flow
+## Make it as calm as you like
 
-- **Compact Corner Mini Scrubber & Queue Bar:** A sleek floating bar (`Bottom right` or `Bottom left` in Settings; toggleable anytime) shows the active title, Play/Pause, `-10s` / `+10s`, scrub slider with live **time labels & hover preview bubble**, **Repeat (`off / all / one`)**, **Shuffle**, smart **Prev** (restarts track after 3 s) / **Next**, and a **▲** Up Next queue drawer with triple-line (`≡`) drag-to-reorder handles (plus optional Spotify Web API PKCE live queue sync).
-- **Auto-Ducks for Study Audio:** Automatically lowers backdrop/Spotify volume while card audio, `{{tts}}`, or Read Aloud speaks, then smoothly restores it.
-- **Break Zone & Peek Anytime:** Click **Break** to pause card/Pomodoro timers and watch cleanly without inflating review stats (count up or set a 5–30 min timer; focus any grid video on click or drag to swap). Need a quick look while reviewing? Hold or double-tap **P** (customizable in Settings) to clear the card and peek anytime.
-- **Keyboard-Safe Controls:** The collapsible right-edge quick panel auto-minimizes when you return to cards and never steals focus from `Space` or `1`–`4`.
+- **Blur and card opacity:** from a crisp picture to a soft glow. Text stays easy to read.
+- **Behind or beside:** keep the video behind your cards, or dock up to 3 videos next to them.
+- **Several at once:** up to 4 videos behind your cards, each with its own volume.
+- **Card size:** cards grow with your window, or set 70%–180% yourself. This works with no video playing, too.
 
-<img src="https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/4-panel-time-and-fps.png" width="300" alt="Sidebar Controls: Now Playing stack, -10s/+10s timestamp controls, sliders, quality and frame rate"> <img src="https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/5-panel-live-dots.png" width="300" alt="Library tab: Saved folders with live-now status dots and Recent links">
+<img src="https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/3-controls.webp" width="720" alt="The Backdrop control panel open beside a card over a lake at sunset: pause, hide, break, now playing and volume">
 
-## Works Almost Everywhere + Built-in Organizer
+## Made for reviewing, not distracting
 
-- **Flat `★` Favorites & Smart Up Next:** Star any playing video, recent link, or page into one clean **Favorites** list (right-click for **Play next** / **Add to queue**; existing folders migrate automatically). Playlists and mixes support `‹ Track/Video X of N ›`, **⤨ Shuffle**, and a rolling 15-video anti-loop memory across restarts.
-- **Streams & Sites:** Plays YouTube, YouTube Live, Spotify, Twitch, Kick, Bilibili (including multi-part `?p=N` & `b23.tv`), `.mp4`/`.webm`/HLS feeds, embedded HTML web videos, and `yt-dlp`-supported sites (no distracting live chat). Includes live-now green/red status dots on saved streams and per-video `0.5×`–`2×` playback speed.
-- **Built-in Browse Window with Privacy Shield (`🔍`):** Tabbed browser with quick-links bar, pop-up/ad-domain shield, drive-by download blocking, isolated ephemeral sessions by default, or optional locked **Stay signed in** mode (`0700`/`0600` local-only storage) for personalized YouTube Up Next & web logins. Nothing is downloaded to disk during normal streaming.
+- **Your keys still work:** `Space` and `1`–`4` always go to your card.
+- **Lowers itself for card audio:** the video gets quieter while a card, text-to-speech or Read Aloud speaks, then comes back.
+- **Break mode:** pauses the card timer so a break doesn't inflate your stats. Count up, or set 5–30 minutes.
+- **Peek:** hold **P** to clear the card away for a look at the video.
+- **Queue, shuffle, repeat, favorites and speed (0.5×–2×)** in a small bar in the corner. You can hide it.
 
-## Getting started
+## Side Browser
 
-1. Open **Tools → Backdrop Video…** (**Ctrl+Shift+B** / **Cmd+Shift+B**) or click the two-button right-edge dock (film icon = Backdrop, globe icon = Side Browser / **Ctrl+Shift+S**).
-2. Paste any video/stream link, use **Browse (`🔍`)** to pick a scene, click **Spotify** to mirror your music, or pop open the **Side Browser** for quick lookups while reviewing.
-3. Tune **Backdrop blur**, **Study card opacity**, **Glass / True transparency**, **Volume**, and **Side Browser** defaults across the compact 3-tab Settings window.
+Press **Ctrl+Shift+S** / **Cmd+Shift+S** (or the globe icon) to open Google, ChatGPT, Claude, OpenEvidence or any page you choose next to your card, inside Anki's own window. It works with or without a video, and in full screen. Hide it and it keeps your page.
 
-<img src="https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/3-settings-dialog.png" width="640" alt="Tools → Backdrop Video… compact 3-tab Settings window (Playback, Side Browser, Shortcuts & About)">
+<img src="https://raw.githubusercontent.com/wheresmydong/anki-backdrop/main/listing/4-side-browser.webp" width="720" alt="An Anki card on the left and the Side Browser showing a web page on the right, in one window">
+
+## Spotify
+
+- **Mac:** click the Spotify button to show the album art of whatever the Spotify app is playing, over matching colors, with play, skip and shuffle controls.
+- **Any computer:** paste an `open.spotify.com` track or playlist link.
 
 ## Good to know
 
-- **Live & protected streams (`yt-dlp`):** Anki's built-in browser can't play H.264 live streams directly and some YouTube music/protected uploads require direct playback. Backdrop asks once to fetch the free `yt-dlp` helper (~3 MB, kept in `user_files` across updates) and streams smoothly in memory via Anki's bundled `mpv` (or system `mpv` on Linux).
-- **Performance friendly:** Software video rendering disables blur automatically, converted streams default to a light `Auto` frame rate (`30–60 fps`, adjustable down to `15 fps` for battery), and videos stop immediately when paused or closed.
-- **Requires internet:** Streams play live over your connection without saving video files to disk.
+- **Live streams and some sites need a small free helper.** Backdrop asks once before downloading it (yt-dlp, about 3 MB).
+- **Anki 26.11 on Mac** also needs a one-time converter for live streams (26–30 MB, the Anki team's own earlier build), because 26.11 no longer includes those parts. Backdrop asks first. Normal YouTube videos don't need it.
+- **Light on your battery:** pause or close a video and it stops completely. Quality and frame rate can be lowered.
+- **Private by default:** the built-in browser forgets logins unless you turn on **Stay signed in**. Videos are streamed, not saved.
+- **You need an internet connection** to stream.
+- **Beta:** tested mostly on Mac. Live streams on Windows are less tested.
+
+**Something not working?** [Tell me here](https://github.com/wheresmydong/anki-backdrop/issues) with the link you played and your Anki version, and I'll look into it. If Backdrop makes your reviews nicer, a thumbs-up helps other students find it.
 
 **COMPLETELY VIBED CODED WITH CLAUDE AI, THE GOAT.**
 
-**Beta notice:** Tested on Mac (stock Anki and themed card layouts); Windows live-stream encoding is still being verified on hardware. If anything breaks, please open an issue rather than leaving a low rating so I can fix it quickly.
-
----
-
-## Support & More Add-ons
-
-If Backdrop Video helps your study sessions, consider supporting development:
-
 <a href="https://ko-fi.com/wheresmydong"><img src="https://storage.ko-fi.com/cdn/kofi3.png?v=3" height="36" alt="Support me on Ko-fi"></a>
 
-**My other add-ons:** [Loadout](https://ankiweb.net/shared/info/566866599) (sync add-ons & settings across computers) · [Read Aloud](https://ankiweb.net/shared/info/1227298382) (highlight text & press V to hear it) · [Anki Atlas](https://ankiweb.net/shared/info/1177080378) (Mastery Grid & 3D Knowledge Map) · [GitHub](https://github.com/wheresmydong)
+**My other add-ons:** [Loadout](https://ankiweb.net/shared/info/566866599) (sync add-ons and settings between computers) · [Read Aloud](https://ankiweb.net/shared/info/1227298382) (highlight text, press V to hear it) · [Anki Atlas](https://ankiweb.net/shared/info/1177080378) (mastery grid and 3D knowledge map) · [GitHub](https://github.com/wheresmydong)

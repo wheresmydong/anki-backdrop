@@ -898,6 +898,7 @@ try:
     # Heights: Max asks for the video's own best (never above it), Auto 1080 (720 with 2+ videos).
     assert live.youtube_height("2160") == 4320 and live.youtube_height("auto") == 1080 and live.youtube_height("auto", 2) == 720
     assert live.youtube_height("720") == 720 and "[height<=720]" in live.youtube_format(720) and "vcodec^=vp9" in live.youtube_format(720)
+    assert live.youtube_format(720).endswith("/b*")  # a live stream has no VP9: yt-dlp must still answer, so it's seen as live
     assert live.youtube_id("https://www.youtube.com/watch?v=jfKfPfyJRdk&list=PLx") == "jfKfPfyJRdk" and live.youtube_id("https://vimeo.com/1") == ""
 
     # A YouTube link waits for its direct files (not YouTube's player, which stops after ~1 minute)...
@@ -1487,6 +1488,7 @@ try:
             spotify._app_state.clear()
             spotify._app_state.update({"running": True, "state": "playing", "playing": True, "volume": 80})
         aqt.mw.taskman = types.SimpleNamespace(run_in_background=lambda fn, done: done(_DoneFut(fn())))
+        _run_sp, ns["run_spotify"] = ns["run_spotify"], lambda fn, done=None: (lambda f: (done(f) if done else None, f)[1])(_DoneFut(fn()))
         ns["play_url"]("spotify:app")
         ns["duck"](True)
         assert ("volume", 20) in cmds and ns["_spotify_ducked"] is True, cmds
@@ -1977,4 +1979,125 @@ for _mod in ("__init__.py", "live.py", "layer.py", "player.py", "seethrough.py",
     _names = [n.name for n in _ast.parse(open(_path).read()).body if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef))]
     _dupes = sorted({n for n in _names if _names.count(n) > 1})
     assert not _dupes, (_mod, _dupes)
+ns["run_spotify"] = _run_sp
+
+# ---- Audit, 2026-12-22 -------------------------------------------------------------------------------------------
+# Only YouTube's own links are YouTube: other sites use ?list= and ?v= too.
+assert source("https://vimeo.com/1234?list=abc", 0)["kind"] == "page"
+assert source("https://example.com/rain.mp4?list=1", 0)["kind"] == "video"
+assert source("https://notyoutube.com/watch?v=jfKfPfyJRdk", 0)["kind"] == "page"
+assert source("HTTPS://YOUTU.BE/jfKfPfyJRdk", 0)["kind"] == "youtube"
+# A malformed link that got saved must not break the card page.
+_a, _b, _bad = "https://example.com/a.webm", "https://example.com/b.webm", "http://[bad"
+for _msg in ({"queue_add": {"url": _bad}}, {"play_urls": [_a, _bad]}, {"url": _bad}, {"toggle_favorite": {"url": _bad}}):
+    store.clear(); store.update(on=True, url=_a, urls=[_a])
+    ns["on_js_message"]((False, None), "backdrop:set:" + __import__("json").dumps(_msg), None)
+    ns["start_js"](ns["state"](True))
+# Saved settings of the wrong kind fall back to their defaults.
+for _k, _v in {"recent": None, "volume": "50", "muted": 5, "url": 5, "quick_links": 5, "title": None, "time": "x"}.items():
+    store.clear(); store.update(on=True, url=_a, urls=[_a]); store[_k] = _v
+    ns["state"](True), ns["_player_vol"](), ns["quick_links"](), ns["set_title"]("t", _a), ns["play_url"](_b)
+store.clear(); store.update(recent=["x", {"title": "t"}, {"url": _a, "title": "A"}])
+assert ns["conf"]()["recent"] == [{"url": _a, "title": "A"}]
+# The end of a video never leaves a stopped picture: queued itself, or the pick is already on screen.
+_keep = {k: ns[k] for k in ("_js_repeat", "_swap_to", "_note_played")}
+_did = []
+ns.update(_js_repeat=lambda u: _did.append(("again", u)), _swap_to=lambda o, n, *a, **k: _did.append(("play", n)), _note_played=lambda u: None)
+for _natural, _urls, _q, _want in ((True, [_a], [_a], ("again", _a)), (True, [_a, _b], [_b], ("again", _a)),
+                                   (True, [_a], [_b], ("play", _b)), (False, [_a], [_a, _b], ("play", _b))):
+    store.clear(); store.update(on=True, url=_a, urls=_urls, queue=[{"url": u, "title": ""} for u in _q]); _did.clear()
+    ns["advance"](_a, _natural)
+    assert _did == [_want], (_natural, _urls, _q, _did)
+ns.update(_keep)
+ns["_js_repeat"] = lambda u: _did.append(("again", u))
+store.clear(); store.update(on=True, url=_a, urls=[_a, _b]); _did.clear()
+ns["_swap_to"](_a, _b)
+assert _did == [("again", _a)]
+ns.update(_keep)
+# Background work never waits in the line that answering a card uses, and Spotify commands keep their order.
+_flags = []
+def _rib(task, on_done=None, args=None, uses_collection=True): _flags.append(uses_collection)
+_tm = aqt.mw.taskman
+aqt.mw.taskman = types.SimpleNamespace(run_in_background=_rib, run_on_main=lambda f: f())
+ns["_bg_flag"] = None
+ns["run_bg"](lambda: None, lambda f: None)
+assert _flags == [False]
+aqt.mw.taskman = types.SimpleNamespace(run_in_background=lambda task, on_done=None, args=None: _flags.append("old"))
+ns["_bg_flag"] = None
+ns["run_bg"](lambda: None, lambda f: None)  # Anki before 23.12 has no such flag
+assert _flags == [False, "old"]
+aqt.mw.taskman, ns["_bg_flag"] = _tm, None
+_src = open(os.path.join(pkg_dir, "__init__.py")).read()
+assert _src.count("taskman.run_in_background(") == 2, "use run_bg / run_spotify"  # both inside run_bg
+_order = []
+_futs = [ns["run_spotify"](lambda i=i: (__import__("time").sleep(0.02 if i == 0 else 0), _order.append(i))) for i in range(4)]
+[f.result(5) for f in _futs]
+assert _order == [0, 1, 2, 3]
+# A helper download cut off partway is refused and the old one kept.
+import io, tempfile, zipfile
+_z = io.BytesIO(); _zf = zipfile.ZipFile(_z, "w"); _zf.writestr("yt_dlp/__init__.py", "x=1\n" * 5000); _zf.close()
+_open = live.urllib.request.urlopen
+with tempfile.TemporaryDirectory() as _d:
+    live.urllib.request.urlopen = lambda *a, **k: io.BytesIO(_z.getvalue())
+    live.download_helper(_d)
+    live.urllib.request.urlopen = lambda *a, **k: io.BytesIO(_z.getvalue()[:300])
+    try:
+        live.download_helper(_d); raise SystemExit("a broken download was accepted")
+    except RuntimeError:
+        pass
+    assert open(live.helper_path(_d), "rb").read() == _z.getvalue() and len(os.listdir(os.path.join(_d, "user_files"))) == 1
+live.urllib.request.urlopen = _open
+
+# Anki 26.11 for Mac: its mpv writes no video Anki's browser plays, so the Anki team's earlier one is fetched once.
+import hashlib
+import importlib.util
+_spec = importlib.util.spec_from_file_location("live_fresh", os.path.join(pkg_dir, "live.py"))  # untouched by the stubs above
+lv = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(lv)
+_plat, _mach = sys.platform, lv.platform.machine
+_z = io.BytesIO(); _zf = zipfile.ZipFile(_z, "w"); _zf.writestr("anki_audio/mpv", "#!/bin/sh\n"); _zf.writestr("anki_audio/libs/x.dylib", "x"); _zf.close()
+def _fake_run(cmd, **k):
+    own = "backdrop_converter" in cmd[0]
+    return types.SimpleNamespace(stdout=("  --ovc=libvpx           x\n" if own else "  --ovc=mpeg4  x\n") if "--ovc=help" in cmd else ("  --oac=libopus x\n" if own else "  --oac=vorbis x\n"))
+with tempfile.TemporaryDirectory() as _d:
+    try:
+        sys.platform, lv.platform.machine = "darwin", lambda: "arm64"
+        lv.subprocess = types.SimpleNamespace(run=_fake_run, SubprocessError=Exception)
+        lv.converter_home, lv._codec_help, lv._use_converter = (lambda: _d), None, False
+        lv.CONVERTER_FILES = {"arm64": ("https://x.test/w.whl", hashlib.sha256(_z.getvalue()).hexdigest())}
+        assert lv.needs_converter() and not lv.codecs()
+        lv.urllib.request.urlopen = lambda *a, **k: io.BytesIO(_z.getvalue()[:-9])  # cut off, or not the known file
+        try:
+            lv.download_converter(); raise SystemExit("a wrong converter was accepted")
+        except RuntimeError:
+            assert lv.needs_converter() and os.listdir(os.path.join(_d, "backdrop_converter")) == []
+        lv.urllib.request.urlopen = lambda *a, **k: io.BytesIO(_z.getvalue())
+        lv.download_converter()
+        assert not lv.needs_converter() and lv.mpv() == [lv.converter_path()] and os.access(lv.converter_path(), os.X_OK)
+        assert "--ovc=libvpx" in lv.codecs() and "--oac=libopus" in lv.codecs()
+        os.remove(lv.converter_path())  # removed by hand: Anki's own again, no crash
+        assert "backdrop_converter" not in lv.mpv()[0]
+        lv._codec_help, lv._use_converter = None, False
+        lv.subprocess = types.SimpleNamespace(run=lambda *a, **k: types.SimpleNamespace(stdout="  --ovc=libvpx           x\n"), SubprocessError=Exception)
+        assert not lv.needs_converter()  # an Anki that can convert is never asked
+        sys.platform = "win32"; lv._codec_help = ("", "")
+        assert not lv.needs_converter()  # a Mac-only problem
+    finally:
+        sys.platform, lv.platform.machine, lv.urllib.request.urlopen = _plat, _mach, _open
+# The question comes once, a "no" is kept for that link, and a "yes" starts the waiting link.
+_u = "https://www.twitch.tv/lofi"
+_keep = {k: ns[k] for k in ("_later", "_ask_download_helper", "_offer_behind", "run_bg", "go_live")}
+_need, _dl = live.needs_converter, live.download_converter
+_asked, _went = [], []
+_answer = [(False, False)]
+ns.update(_later=lambda f: f(), _ask_download_helper=lambda *a: (_asked.append(1), _answer[0])[1], _offer_behind=lambda *a: None,
+          go_live=lambda u, **k: _went.append(u), run_bg=lambda t, d: (t(), d(types.SimpleNamespace(result=lambda: None))))
+live.needs_converter, live.download_converter = (lambda: True), (lambda: None)
+store.clear(); store.update(on=True, url=_u, urls=[_u]); ns["_declined_urls"].discard(_u)
+ns["_ask_converter"](_u, True); ns["_ask_converter"](_u, True)
+assert len(_asked) == 1 and _went == []
+ns["_declined_urls"].discard(_u); _answer[0] = (True, False)  # played again on purpose
+ns["_ask_converter"](_u, False)
+assert len(_asked) == 2 and _went == [_u] and not ns["_conv_waiting"] and not ns["_conv_loading"]
+ns.update(_keep); live.needs_converter, live.download_converter = _need, _dl
+
 print("player ok")

@@ -1244,8 +1244,13 @@ assert [json.loads(m[13:])["queue_add"]["front"] for m in q0] == [True, False] a
 import shutil as _sh, subprocess as _sp, tempfile as _tf, threading as _thr, time as _tm
 from http.server import SimpleHTTPRequestHandler as _SH, ThreadingHTTPServer as _TS
 
-_mpv = next((m for m in ("/Applications/Anki.app/Contents/Resources/app_packages/anki_audio/mpv", _sh.which("mpv") or "")
-             if m and os.path.exists(m)), "")
+def _writes_webm(m):  # Anki 26.11's own mpv for Mac can't; the converter Backdrop downloads can
+    return bool(m and os.path.exists(m)) and "--ovc=libvpx " in _sp.run([m, "--no-config", "--ovc=help"], capture_output=True, text=True).stdout
+
+
+_mpv = next((m for m in (os.environ.get("BACKDROP_TEST_MPV", ""), "/Applications/Anki.app/Contents/Resources/app_packages/anki_audio/mpv",
+                         *__import__("glob").glob(os.path.expanduser("~/Library/Application Support/Anki2/backdrop_converter/*/anki_audio/mpv")),
+                         _sh.which("mpv") or "") if _writes_webm(m)), "")
 if not _mpv:
     print("web ok (direct-video checks skipped: no mpv to make test media)")
     sys.exit(0)
