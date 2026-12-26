@@ -170,6 +170,8 @@ window.backdrop = (() => {
     const base = (src) => (src || "").split("?")[0];
     if (slot.kind === "spotify") return !!slot.spApp === !!spec.app && (slot.spApp || (slot.audioSrc || "") === (spec.audio || ""));
     if (slot.yt || spec.yt) return slot.src === spec.src;
+    // Waiting for a lookup (an empty frame) and YouTube's own player are different things to show.
+    if (slot.kind === "youtube" && (slot.src === "about:blank") !== (spec.src === "about:blank")) return false;
     return !(slot.live || spec.live) || base(slot.src) === base(spec.src);
   }
 
@@ -202,6 +204,7 @@ window.backdrop = (() => {
   }
 
   function unmountSlot(slot) {
+    if (slot.unfeed) slot.unfeed();
     if (slot.aTimer) clearInterval(slot.aTimer);
     if (slot.spTimer) clearInterval(slot.spTimer);
     if (slot.audio) {
@@ -215,6 +218,244 @@ window.backdrop = (() => {
       slot.media.load();
     }
     if (slot.el) slot.el.remove();
+  }
+
+  // ---- One player for YouTube's separate picture and sound files ----
+  // Both files are read piece by piece and handed to the same <video>. It has one clock: when either is late the video
+  // waits and then goes on, instead of playing on silently as two players did.
+  // The files are WebM: an index near the start ("cues") says where in the file each few seconds begin.
+  const READ_AHEAD_S = 25, READ_AHEAD_BYTES = 6e7;  // what the engine keeps per video is limited (150 MB)
+  const oneBroke = new Map();  // link -> when its player last stopped with an error
+  const nap = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // One WebM element after another between two places: each(id, where its content starts, its size, where it starts).
+  function webmItems(d, from, to, each) {
+    const number = (p, keepMark) => {
+      let mark = 0x80, n = 1;
+      while (n < 8 && !(d[p] & mark)) { mark >>= 1; n++; }
+      let v = keepMark ? d[p] : d[p] & (mark - 1);
+      for (let i = 1; i < n; i++) v = v * 256 + d[p + i];
+      return [v, n];
+    };
+    for (let p = from; p < to;) {
+      const [id, a] = number(p, true), [size, b] = number(p + a, false);
+      if (each(id, p + a + b, size, p) === false) return;
+      p += a + b + size;
+    }
+  }
+
+  // {head: bytes the player needs first, cues: [[seconds, place in the file]…], length, need: bytes missing to know}
+  function webmIndex(d) {
+    const uint = (p, n) => { let v = 0; for (let i = 0; i < n; i++) v = v * 256 + d[p + i]; return v; };
+    const out = { head: null, cues: [], length: 0, need: 0 };
+    let base = 0, unit = 1e6, ticks = 0, first = 0;
+    webmItems(d, 0, d.length, (id, p) => { if (id === 0x18538067) { base = p; return false; } });
+    if (!base) return out;
+    webmItems(d, base, d.length, (id, p, size, at) => {
+      if (id === 0x1f43b675) { first = first || at; return false; }  // the media itself begins
+      if (p + size > d.length) { out.need = p + size; return false; }
+      if (id === 0x1549a966) {
+        webmItems(d, p, p + size, (i, q, n) => {
+          if (i === 0x2ad7b1) unit = uint(q, n);
+          if (i === 0x4489) ticks = new DataView(d.buffer, d.byteOffset + q, n)[n === 4 ? "getFloat32" : "getFloat64"](0);
+        });
+      } else if (id === 0x1c53bb6b) {
+        webmItems(d, p, p + size, (i, q, n) => {
+          if (i !== 0xbb) return;
+          let t = 0, place = 0;
+          webmItems(d, q, q + n, (j, r, m) => {
+            if (j === 0xb3) t = uint(r, m);
+            else if (j === 0xb7) webmItems(d, r, r + m, (k, x, y) => { if (k === 0xf1) place = uint(x, y); });
+          });
+          out.cues.push([t * unit / 1e9, base + place]);
+        });
+      }
+    });
+    out.length = ticks * unit / 1e9;
+    if (out.cues.length) {
+      const head = out.head = d.slice(0, first || out.cues[0][1]);
+      // A 360-degree video carries a "projection" note the engine refuses in this mode: mark it as empty space
+      // (same length: its 2-byte name becomes a 1-byte one, and its size is written one byte longer).
+      const within = [0x1654ae6b, 0xae, 0xe0];  // tracks > track > picture
+      const look = (from, to, depth) => webmItems(head, from, to, (id, p, size, at) => {
+        if (id === within[depth]) look(p, p + size, depth + 1);
+        else if (depth === 3 && id === 0x7670) {
+          const n = p - at - 2;  // how many bytes its size takes
+          head.set([0xec, 0x80 >> n, ...Array.from({ length: n }, (_, i) => Math.floor(size / 256 ** (n - 1 - i)) % 256)], at);
+        }
+      });
+      look(base, head.length, 0);
+    }
+    return out;
+  }
+
+  function feedOne(slot, media, spec) {
+    // HDR is called "vp9.2" by YouTube; the engine wants the full name (profile 2, 10 bits).
+    const codec = /^vp0?9\.0?2/.test(spec.vcodec || "") ? "vp09.02.61.10" : "vp9";
+    const files = [[spec.src, `video/webm; codecs="${codec}"`], [spec.audio, 'audio/webm; codecs="opus"']];
+    let dead = false, asked = 0;
+    const tracks = [];
+    // Anything unexpected about the files or the engine: Python loads this link again with the two-player backup.
+    const giveUp = () => { if (!dead) { slot.unfeed(); send("backdrop:error:ytsplit:" + slot.url); } };
+    // The engine stopped on it part-way (its graphics side restarted, a damaged piece): load it again, and only if that
+    // happens twice in 2 minutes use the backup.
+    slot.broke = () => {
+      if (dead) return;
+      const again = Date.now() - (oneBroke.get(slot.url) || 0) < 120000;
+      oneBroke.set(slot.url, Date.now());
+      if (again) return giveUp();
+      slot.unfeed();
+      send("backdrop:error:ytdirect:" + slot.url);
+    };
+    if (typeof MediaSource !== "function" || !files.every(([, type]) => MediaSource.isTypeSupported(type))) {
+      slot.unfeed = () => { dead = true; };
+      setTimeout(giveUp, 0);
+      return;
+    }
+    const ms = new MediaSource(), address = URL.createObjectURL(ms);
+    slot.unfeed = () => {
+      dead = true;
+      for (const t of tracks) t.stop.abort();
+      URL.revokeObjectURL(address);
+    };
+    const read = async (t, from, to) => {
+      const r = await fetch(`${t.file}?bytes=${from}-${to}`, { signal: t.stop.signal });
+      if (r.ok) return r;
+      // YouTube refuses the rest of this file: Python puts new links behind the same address, then reading goes on.
+      if ([403, 404, 410].includes(r.status) && Date.now() - asked > 5000) {
+        asked = Date.now();
+        if (asked - (slot.renewing || 0) > 60000) slot.renewing = asked;  // when this round of asking began (see watch)
+        send("backdrop:error:ytrenew:" + slot.url);
+      }
+      throw new Error("status " + r.status);
+    };
+    const settled = (t) => new Promise((ok, bad) => {
+      t.buf.onupdateend = () => ok();
+      t.buf.onerror = () => bad(new Error("data"));
+    });
+    const add = async (t, data) => {
+      for (;;) {
+        try {
+          const done = settled(t);
+          t.buf.appendBuffer(data);
+          return await done;
+        } catch (e) {
+          if (e.name !== "QuotaExceededError" || dead || t.want !== null) throw e;
+          // Full: drop what was already watched, and wait for more to be watched.
+          if (media.currentTime > 3) {
+            const done = settled(t);
+            t.buf.remove(0, media.currentTime - 2);
+            await done;
+          }
+          await nap(1000);
+        }
+      }
+    };
+    // Where the part now playing (or about to) ends in this track.
+    const loadedTo = (t, at) => {
+      const b = t.buf.buffered;
+      for (let i = 0; i < b.length; i++) if (b.start(i) <= at + 0.3 && b.end(i) > at) return b.end(i);
+      return at;
+    };
+    const open = async (t) => {
+      let size = 65536, d, index;
+      for (let i = 0; i < 4; i++) {
+        d = new Uint8Array(await (await read(t, 0, size - 1)).arrayBuffer());
+        index = webmIndex(d);
+        if (!index.need) break;
+        size = index.need + 64;
+      }
+      if (!index.head) throw new Error("index");
+      Object.assign(t, { cues: index.cues, length: index.length });
+      t.rate = index.length ? index.cues[index.cues.length - 1][1] / index.length : 0;
+      await add(t, index.head);
+    };
+    const load = async (t) => {
+      const from = t.cues[t.next][1], to = t.next + 1 < t.cues.length ? t.cues[t.next + 1][1] - 1 : "";
+      const r = await read(t, from, to);
+      const reader = r.body.getReader();
+      let parts = [], n = 0, got = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (dead || t.want !== null) return void reader.cancel().catch(() => {});
+        if (value) { parts.push(value); n += value.length; got += value.length; }
+        if (n && (done || n > 5e5)) {
+          const data = new Uint8Array(n);
+          let p = 0;
+          for (const x of parts) { data.set(x, p); p += x.length; }
+          parts = [];
+          n = 0;
+          await add(t, data);
+          if (dead || t.want !== null) return void reader.cancel().catch(() => {});
+        }
+        if (done) break;
+      }
+      if (to !== "" && got < to - from + 1) throw new Error("cut short");
+      t.next++;
+    };
+    const run = async (t) => {
+      let bad = 0;
+      while (!dead) {
+        try {
+          const now = media.currentTime, end = loadedTo(t, now);
+          // A gap right where it plays (the engine dropped some, or a jump landed between two parts): start there again.
+          const due = t.next < t.cues.length ? t.cues[t.next][0] : t.length;
+          if (t.want === null && due > end + 1.5 && end < t.length - 1.5) t.want = now;
+          if (t.want !== null) {
+            const at = loadedTo(t, t.want);
+            t.want = null;
+            t.stop = new AbortController();
+            t.next = 0;
+            while (t.next + 1 < t.cues.length && t.cues[t.next + 1][0] <= at + 0.05) t.next++;
+            if (ms.readyState === "open") t.buf.abort();  // forget a half-read part
+            continue;
+          }
+          const ahead = Math.max(6, Math.min(READ_AHEAD_S, t.rate ? READ_AHEAD_BYTES / t.rate : READ_AHEAD_S));
+          t.done = t.next >= t.cues.length;
+          if (t.done && ms.readyState === "open" && tracks.every((x) => x.done && !x.buf.updating)) ms.endOfStream();
+          if (t.done || end - now > ahead) { await nap(200); continue; }
+          await load(t);
+          bad = 0;
+        } catch (e) {
+          if (dead) return;
+          if (e.name === "AbortError" || t.want !== null) continue;  // a jump: read from there
+          if (media.error || e.message === "data") return slot.broke();
+          await nap(Math.min(500 * 2 ** bad++, 4000));
+          if (t.want === null) t.want = loadedTo(t, media.currentTime);  // read the unfinished part again
+        }
+      }
+    };
+    ms.addEventListener("sourceopen", async () => {
+      if (tracks.length) return;  // reopens when a finished video is played again
+      try {
+        for (const [file, type] of files) {
+          tracks.push({ file, buf: ms.addSourceBuffer(type), stop: new AbortController(), next: 0, want: null, cues: [], length: 0 });
+        }
+        for (let i = 0; ; i++) {
+          try { await Promise.all(tracks.map((t) => (t.cues.length ? null : open(t)))); break; } catch (e) {
+            if (dead) return;
+            if (!/status|fetch|network|load/i.test(e.message)) throw e;  // offline or refused: keep trying (see watch)
+            await nap(1000);
+          }
+        }
+        if (dead) return;
+        ms.duration = Math.max(...tracks.map((t) => t.length)) || spec.duration;
+        for (const t of tracks) {
+          t.want = slot.time || 0;
+          run(t);
+        }
+      } catch (_) {
+        giveUp();
+      }
+    });
+    media.addEventListener("seeking", () => {
+      for (const t of tracks) {
+        if (!t.cues.length || loadedTo(t, media.currentTime) > media.currentTime) continue;
+        t.want = media.currentTime;
+        t.stop.abort();
+      }
+    });
+    media.src = address;
   }
 
   function mountSlot(spec) {
@@ -317,8 +558,13 @@ window.backdrop = (() => {
       const still = cfg.paused || slot.held;
       // Never loop by itself: when a video ends, endOf() decides (Repeat, the queue, a playlist, YouTube's Up next).
       Object.assign(media, { autoplay: !still, loop: false, playsInline: true });
-      if (spec.yt && spec.audio) {
-        // YouTube played directly: its picture and its sound are two files; the picture leads, the sound follows.
+      if (spec.one) {
+        // YouTube: its picture and sound files feed this one player (see feedOne), so they always play together.
+        slot.yt = true;
+        slot.height = spec.height || 0;
+        slot.mountedAt = Date.now();
+      } else if (spec.yt && spec.audio) {
+        // Backup when one player can't be used, YouTube played directly: its picture and its sound are two files; the picture leads, the sound follows.
         slot.yt = true;
         slot.height = spec.height || 0;
         media.muted = true;
@@ -383,7 +629,9 @@ window.backdrop = (() => {
       // A paused converted stream loads just long enough to show its frame, then lets the converter stop.
       slot.priming = !!(spec.live && still);
       slot.speed = slotSpeed(slot.url);
-      if (spec.src) {
+      if (spec.one) {
+        feedOne(slot, media, spec);
+      } else if (spec.src) {
         media.src = (slot.vod && slot.speed !== 1)
           ? spec.src + (spec.src.includes("?") ? "&" : "?") + "speed=" + slot.speed
           : spec.src;
@@ -439,7 +687,7 @@ window.backdrop = (() => {
           updateSeek();
         }
       });
-      media.addEventListener("error", () => send((slot.live ? "backdrop:error:stream:" : slot.yt ? "backdrop:error:ytdirect:" : "backdrop:error:video:") + slot.url));
+      media.addEventListener("error", () => slot.broke ? slot.broke() : send((slot.live ? "backdrop:error:stream:" : slot.yt ? "backdrop:error:ytdirect:" : "backdrop:error:video:") + slot.url));
       if (!spec.live) media.addEventListener("ended", () => endOf(slot));
       // A finished normal video starts over (like loop); a live stream that ends is looked up again.
       // (A normal video whose connection dropped part-way picks up where it was.)
@@ -2731,6 +2979,7 @@ window.backdrop = (() => {
       }
       if (el.dataset.quality) {
         cfg.quality = el.dataset.quality;
+        report();  // so the other file starts where this one is
         set({ quality: cfg.quality });
         update();
         return;
@@ -3088,7 +3337,7 @@ window.backdrop = (() => {
         continue;
       }
       if (!s.stuckSince) { s.stuckSince = now; continue; }
-      if (now - s.stuckSince < STALL_MS) continue;
+      if (now - s.stuckSince < STALL_MS || now - (s.renewing || 0) < 15000) continue;  // (new links are on their way)
       s.stuckSince = 0;
       s.started = false;
       s.lastT = undefined;

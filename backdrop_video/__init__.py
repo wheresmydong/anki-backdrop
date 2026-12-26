@@ -183,6 +183,8 @@ _blocked = {}  # link that won't show inside Anki (YouTube owner's choice, or a 
 _frame_checked = {}  # page link -> True/False once we know whether its site refuses to be shown inside other apps
 _yt_looking = set()  # YouTube links whose direct video files are being looked up
 _yt_embed = set()  # YouTube links played by YouTube's own player this session (direct files weren't available)
+_offline = False  # waiting for the internet (see check_offline)
+_yt_split = set()  # YouTube links the one player failed on: picture and sound in two players instead
 _yt_live = set()  # YouTube links that turned out to be live streams (the converter plays those)
 _yt_retried = {}  # link -> when its direct files were last looked up again after an error
 _list_switched = {}  # list link -> when the user last moved it to another video (the old one's error then is expected)
@@ -1614,6 +1616,8 @@ def _stream_spec(url: str, start: int, paused: bool, title: str = "") -> dict:
         d = live.yt_direct(url)
         spec.update(kind="video", src=d["video"], audio=d["audio"], yt=True, start=int(start), height=d["height"],
                     duration=d["duration"])
+        if d.get("one") and url not in _yt_split:  # picture and sound in one player, so they can't come apart
+            spec.update(one=True, vcodec=d["one"]["vcodec"], src=d["one"]["video"], audio=d["one"]["audio"])
         lst = live.yt_list(url)
         if lst and lst["count"] > 1:
             spec["album"] = {"index": lst["index"], "count": lst["count"]}
@@ -2088,6 +2092,8 @@ def on_js_message(handled, message, context):
         parts = message.split(":", 3)
         code = parts[2]
         slot_url = parts[3] if len(parts) > 3 and parts[3] else conf()["url"]
+        if slot_url in active_urls():
+            check_offline(slot_url)
         if code in ("101", "150", "152", "153"):
             # The owner turned off playing outside YouTube; the converter (as for Twitch) reads it from YouTube itself.
             # Once per 10 minutes, so a link the converter can't play doesn't retry on every card.
@@ -2125,12 +2131,20 @@ def on_js_message(handled, message, context):
                     _yt_embed.add(slot_url)
                 _yt_retried[slot_url] = time.time()
                 refresh()
+        elif code == "ytrenew":
+            # YouTube refuses the rest of a file (a cut or expired link): new links while the page plays what it has.
+            if slot_url in active_urls():
+                renew_yt(slot_url)
+        elif code == "ytsplit":
+            if slot_url in active_urls() and slot_url not in _yt_split:
+                _yt_split.add(slot_url)
+                refresh()
         elif code == "ytstall":
             # YouTube's own player stopped (it does after ~1 minute inside Anki): play the video directly instead.
             if slot_url in active_urls():
                 if os.path.exists(live.helper_path(ADDON_DIR)):
-                    if slot_url in _yt_embed and time.time() - _yt_retried.get(slot_url, 0) > 600:
-                        _yt_embed.discard(slot_url)  # direct files failed a while ago: try them again
+                    if slot_url in _yt_embed and time.time() - _yt_retried.get(slot_url, 0) > 20:
+                        _yt_embed.discard(slot_url)  # direct files failed before: try them again
                         _yt_retried[slot_url] = time.time()
                         refresh()
                 elif not conf().get("suppress_ytdlp_prompt") and slot_url not in _declined_urls:
@@ -2362,6 +2376,12 @@ def _later(fn) -> None:
     QTimer.singleShot(400, fn)
 
 
+def _plays_direct(url: str) -> bool:
+    """A YouTube video the helper alone can play, also one its owner lets nobody embed: only YouTube's player obeys
+    that. (Not once the direct files failed too: then the converter tries.)"""
+    return source(url, 0)["kind"] == "youtube" and url not in _yt_embed and url not in _yt_live
+
+
 def _ask_later(url: str, quiet: bool) -> None:
     """Ask about the helper once Anki has drawn the screen (this can come up while a page is being built, which a
     question would freeze half-drawn), and one question at a time."""
@@ -2374,7 +2394,7 @@ def _ask_later(url: str, quiet: bool) -> None:
         if url not in active_urls() or live.ready(url) or url in _looking:
             return
         if os.path.exists(live.helper_path(ADDON_DIR)):
-            if (source(url, 0)["kind"] == "youtube" and url not in _blocked) or spotify.is_spotify(url):
+            if _plays_direct(url) or spotify.is_spotify(url):
                 return refresh()  # downloaded meanwhile: plays directly
             return go_live(url, quiet)  # downloaded meanwhile (from the settings window)
         accepted, dont_show = _ask_download_helper(_helper_reason(url))
@@ -2385,7 +2405,7 @@ def _ask_later(url: str, quiet: bool) -> None:
             if not quiet:
                 tooltip("No problem. " + NEED_HELPER, period=7000)
             return
-        if (source(url, 0)["kind"] == "youtube" and url not in _blocked) or spotify.is_spotify(url):
+        if _plays_direct(url) or spotify.is_spotify(url):
             tooltip("Downloading the helper (3 MB), then starting…", period=6000)
 
             def got(fut):
@@ -2567,6 +2587,7 @@ def go_live(url: str, quiet: bool = False, direct: bool = False, asked: bool = F
             if live.ready(url) or live.direct(url):
                 return  # it already plays another way: nothing to report
             _not_live.add(url)  # not looked up again until the link is played again (no repeat tooltips)
+            check_offline(url)
             if str(e) == "no-encoder" and url in active_urls() and live.needs_converter():
                 _ask_converter(url, quiet)
                 return
@@ -2611,9 +2632,69 @@ def go_live(url: str, quiet: bool = False, direct: bool = False, asked: bool = F
     run_bg(task, done)
 
 
-def go_yt(url: str) -> None:
-    """Find a YouTube link's direct VP9 + Opus files in the background, then play them (see live.yt_resolve)."""
-    if url in _yt_looking or live.yt_direct(url) or not _yt_direct_ok(url):
+def check_offline(url: str, gone: bool = False) -> None:
+    """Something about this link failed. If that is because the internet is gone (gone: already known), wait for it and
+    load again by itself; otherwise a short drop would leave the backdrop blank until Reload is clicked."""
+    global _offline
+    if _offline or not url or not re.match(r"https?://", url):
+        return
+    _offline = True
+
+    def look(link, wait, gone):
+        def done(fut):
+            global _offline
+            try:
+                there = fut.result()
+            except Exception:
+                there = True
+            c = conf()
+            urls = active_urls(c) if c["on"] else []
+            if not urls:
+                _offline = False
+            elif not there:
+                if wait == 3:  # said once
+                    tooltip("No internet. The video comes back by itself when you're online again.", period=5000)
+                nxt = link if link in urls else urls[0]
+                from aqt.qt import QTimer
+                QTimer.singleShot(wait * 1000, lambda: look(nxt, min(wait + 2, 20), True))
+            else:
+                _offline = False
+                if gone:  # what failed meanwhile says nothing about the links
+                    for u in urls:
+                        for d in (_retried, _yt_retried, _sp_retried, _blocked):
+                            d.pop(u, None)
+                        for st in (_not_live, _yt_embed, _yt_split, _sp_failed):
+                            st.discard(u)
+                    refresh(ask_live=True)
+
+        run_bg(lambda: live.reachable(link), done)
+
+    look(url, 3, gone)
+
+
+def renew_yt(url: str) -> None:
+    if url in _yt_looking:
+        return
+    _yt_looking.add(url)
+
+    def done(fut):
+        _yt_looking.discard(url)
+        try:
+            same = fut.result()
+        except Exception:
+            same = True  # offline or refused: the page asks again, and its watchdog reloads a video that stands still
+        if not same:
+            live.yt_forget(url)  # YouTube changed the file: load the video again, where it was
+        if url in active_urls() and not live.yt_direct(url):  # (or its list moved on while this ran)
+            refresh()
+
+    run_bg(lambda: live.yt_renew(ADDON_DIR, url), done)
+
+
+def go_yt(url: str, again: bool = False) -> None:
+    """Find a YouTube link's direct VP9 + Opus files in the background, then play them (see live.yt_resolve).
+    again: it already plays, but should in another quality."""
+    if url in _yt_looking or (live.yt_direct(url) and not again) or not _yt_direct_ok(url):
         return
     _yt_looking.add(url)
     c = conf()
@@ -2627,6 +2708,10 @@ def go_yt(url: str) -> None:
         try:
             title = fut.result()
         except Exception as e:
+            if again and live.yt_direct(url):
+                return  # keep playing what works
+            if str(e) == "offline":
+                return check_offline(url, gone=True)
             lst = live.yt_list(url)
             if str(e) == "live":
                 _yt_live.add(url)  # YouTube Live: only H.264, so the converter plays it
@@ -2641,6 +2726,8 @@ def go_yt(url: str) -> None:
             return
         _list_bad.pop(url, None)
         c = conf()
+        if c["quality"] != quality and c["on"] and url in active_urls(c):
+            go_yt(url, again=True)  # picked yet another quality while this one was looked up
         if c["on"] and url in active_urls(c):
             if title and not live.yt_list(url):
                 set_title(title, url)
@@ -2649,8 +2736,15 @@ def go_yt(url: str) -> None:
             if _end_mode(c) in UP_NEXT_MODES:
                 _prefetch_up_next(url)
 
-    run_bg(
-        lambda: live.yt_resolve(ADDON_DIR, url, quality, count, shuffle=shuffle, start_pos=start_pos), done)
+    def look_up():
+        try:
+            return live.yt_resolve(ADDON_DIR, url, quality, count, shuffle=shuffle, start_pos=start_pos)
+        except Exception as e:
+            if str(e) != "live" and not live.reachable(url):
+                raise RuntimeError("offline")
+            raise
+
+    run_bg(look_up, done)
 
 
 def go_spotify(url: str, prompt_if_missing: bool = False) -> None:
@@ -2676,6 +2770,7 @@ def go_spotify(url: str, prompt_if_missing: bool = False) -> None:
             cur = fut.result()
         except Exception as e:
             _sp_failed.add(url)
+            check_offline(url)
             if str(e) == "empty-spotify":
                 tooltip("Couldn't read tracks from this Spotify link. For private playlists or Liked Songs, open them in Browse while signed in.", period=7000)
             else:
@@ -3543,7 +3638,7 @@ def reset_all() -> None:
             spotify.web_forget(u, keep_list=True)
         for d in (_retried, _yt_retried, _sp_retried, _blocked):
             d.pop(u, None)
-        for st in (_not_live, _yt_embed, _yt_live, _declined_urls, _looking, _yt_looking, _sp_looking, _sp_failed):
+        for st in (_not_live, _yt_embed, _yt_split, _yt_live, _declined_urls, _looking, _yt_looking, _sp_looking, _sp_failed):
             st.discard(u)
     live.stop_all()
     tooltip("Reloading…", period=2000)
@@ -3782,6 +3877,8 @@ def play_url(url: str) -> None:
     recent = _remember_recent(c, url)
     title = _recent_title(c, url) if spotify.is_spotify_app(url) else (recent[0]["title"] if recent else "")
     save(url=url, urls=[url], muted=[], held=[], on=True, paused=False, title=title, recent=recent)
+    if url in _blocked and not os.path.exists(live.helper_path(ADDON_DIR)) and not c.get("suppress_ytdlp_prompt"):
+        _ask_later(url, quiet=False)  # said "Not Now" before: its refusal is still on screen and won't be sent again
 
 
 def play_urls(urls: list) -> bool:
@@ -3930,14 +4027,23 @@ def set_fps(choice: str) -> None:
     _restart_converted(c)
 
 
-def _restart_converted(c: dict) -> None:
-    """Converted streams (live, or other sites' videos) restart with the new quality or frame rate."""
+def _restart_converted(c: dict, quality: bool = False) -> None:
+    """Converted streams (live, or other sites' videos) restart with the new quality or frame rate. Videos Anki plays
+    itself have their own frame rate, but another quality is another file."""
     if not c["on"]:
         refresh()
         return
     to_reload = [u for u in active_urls(c) if live.ready(u)]
     for u in to_reload:
         live.forget(u)
+    if quality:
+        for u in active_urls(c):
+            if live.yt_direct(u):
+                go_yt(u, again=True)  # plays on until the new file is found
+            elif live.direct(u):
+                live.direct_forget(u)
+                _not_live.discard(u)
+                to_reload.append(u)
     refresh()
     for u in to_reload:
         go_live(u, quiet=True)
@@ -3956,7 +4062,7 @@ def set_quality(quality: str) -> None:
             _dialog.quality.blockSignals(True)
             _dialog.quality.setCurrentIndex(idx)
             _dialog.quality.blockSignals(False)
-    _restart_converted(c)
+    _restart_converted(c, quality=True)
 
 
 def apply(changes: dict) -> None:

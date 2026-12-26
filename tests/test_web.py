@@ -516,6 +516,7 @@ class _AM:
     setConfigAction = staticmethod(lambda *a: None)
 _mw.addonManager, _mw.app, _mw.state = _AM, app, "review"
 _mw.form = _types.SimpleNamespace(menuTools=_QMenu())
+_mw.taskman = _types.SimpleNamespace(run_in_background=lambda *a, **k: None)  # background work: not run here
 _eval_queue = []
 _mw.web = _types.SimpleNamespace(eval=lambda js: _eval_queue.append(js), setPlaybackRequiresGesture=lambda v: None)
 _aqt.mw = _mw

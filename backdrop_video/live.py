@@ -1,5 +1,5 @@
 """Live streams: YouTube and Twitch send live video only as H.264, which Anki's browser can't play.
-yt-dlp finds the stream, Anki's own mpv converts it to WebM, and a local server hands it to the backdrop."""
+yt-dlp finds the stream, Anki's own mpv converts it (WebM, or MP4 on Windows), and a local server hands it to the backdrop."""
 
 import atexit
 import hashlib
@@ -8,6 +8,8 @@ import platform
 import re
 import secrets
 import shutil
+import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -17,6 +19,7 @@ import urllib.error
 import urllib.request
 import zipfile
 import zipimport
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 from urllib.parse import urlparse as _urlparse
@@ -138,7 +141,10 @@ YT_VIDEO_ID = re.compile(r"(?i:youtu\.be/|/embed/|/shorts/|/live/|[?&]v=)([\w-]{
 YT_AUTO_HEIGHT = 1080  # one video on Auto (measured: 720p, 1080p and 4K cost the same; the blur hides the rest)
 YT_MULTI_HEIGHT = 720  # Auto with 2+ videos
 UP_NEXT_MEMORY = 15
-_ytd = {}  # page link -> {"video", "audio", "height", "duration", "vid", "title", "at"}
+_ytd = {}  # page link -> {"video", "audio", "height", "duration", "vid", "title", "at", "one"?} ("one": see _yt_serve)
+YT_REPEATS = 15  # at most this many repeated lookups in 10 minutes, for all videos together
+_yt_repeats = []  # when they were
+YT_TRIES = 5  # about 1 YouTube answer in 4 has links cut off after a minute (see _yt_link_ok): ask again this often
 _yt_lists = {}  # page link -> {"ids", "titles", "order", "pos", "radio", "shuffle"} for YouTube playlists and Mixes
 _yt_history = {}  # page link -> recently played video ids, so Up next doesn't bounce between two videos
 _yt_recent = []  # rolling global memory of last UP_NEXT_MEMORY watched YouTube IDs (stops A -> B -> A loops)
@@ -196,7 +202,52 @@ def youtube_format(height: int) -> str:
             "/b*")
 
 
+def reachable(link: str) -> bool:
+    """Whether this link's site can be reached at all (False: offline). Slow: network."""
+    host = urlparse(link if "://" in (link or "") else f"https://{link}").hostname
+    if not host:
+        return True
+    try:
+        socket.create_connection((host, 443), timeout=5).close()
+        return True
+    except OSError:
+        return False
+
+
+def _yt_link_ok(url: str) -> bool:
+    """False when YouTube only serves the first minute of this link: it then refuses a request for the whole file at once
+    (measured 2026-12-23: 37 of 37 lookups told apart, ~0.05 s). Whether a link is cut is luck, drawn per lookup."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Range": "bytes=0-"}), timeout=8):
+            return True
+    except urllib.error.HTTPError as e:
+        return e.code != 403
+    except OSError:
+        return True  # offline or slow says nothing about the link
+
+
+def _yt_may_repeat() -> bool:
+    """One more repeated lookup? YouTube starts asking "are you a bot?" when there are too many, so they are limited
+    however bad its links get (a normal evening needs one now and then)."""
+    now = time.time()
+    with _lock:
+        _yt_repeats[:] = [t for t in _yt_repeats if now - t < 600]
+        if len(_yt_repeats) >= YT_REPEATS:
+            return False
+        _yt_repeats.append(now)
+    return True
+
+
 def _yt_resolve_id(folder: str, vid: str, height: int) -> dict:
+    """A video's direct files, asked for again while YouTube hands out links that stop after a minute."""
+    for _ in range(YT_TRIES):
+        got = _yt_lookup(folder, vid, height)
+        if _yt_link_ok(got["audio"]) or not _yt_may_repeat():
+            break
+    return got  # after YT_TRIES cut ones: its first minute still plays, then the page asks for new links
+
+
+def _yt_lookup(folder: str, vid: str, height: int) -> dict:
     yt_dlp = _import_yt_dlp(folder)
     log = _Silent()
     opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "format": youtube_format(height), "logger": log,
@@ -212,6 +263,8 @@ def _yt_resolve_id(folder: str, vid: str, height: int) -> dict:
         raise RuntimeError("no-vp9")
     video, audio = parts
     return {"video": video["url"], "audio": audio["url"], "height": int(video.get("height") or 0),
+            "vcodec": str(video.get("vcodec") or ""), "want": height, "files": [_yt_file(p) for p in parts],
+            "webm": all(p.get("ext") == "webm" for p in parts),
             "duration": float(info.get("duration") or 0), "vid": vid, "title": info.get("title") or "", "at": time.time()}
 
 
@@ -242,6 +295,52 @@ def _shuffled(n: int, first: int = None) -> list:
         order.remove(first)
         order.insert(0, first)
     return order
+
+
+def _yt_file(part: dict) -> tuple:
+    """What stays the same when YouTube hands out a new link to the same file (its format, size and version)."""
+    q = parse_qs(urlparse(part["url"]).query)
+    return (str(part.get("format_id")), q.get("clen", [""])[0], q.get("lmt", [""])[0])
+
+
+def _yt_serve(got: dict) -> None:
+    """Local addresses for the picture and sound files, so the page can read both and feed them to one player
+    (YouTube doesn't let other pages read its files). Call with _lock held."""
+    if not got.get("webm"):
+        return
+    base = f"http://127.0.0.1:{_server.server_port}/{_token}/relay"
+    one = {"vcodec": got["vcodec"]}
+    for part in ("video", "audio"):
+        rid = "yt" + secrets.token_hex(6)
+        _relays[rid] = (got[part], {})
+        one[part] = f"{base}/{rid}"
+    got["one"] = one
+
+
+def _yt_drop(link: str) -> None:
+    """Forget a link's files. Call with _lock held."""
+    _drop_files((_ytd.pop(link, None) or {}).get("one"))
+
+
+def yt_renew(folder: str, link: str) -> bool:
+    """New links to the same files behind the same local addresses, so a playing video never notices. Slow: network."""
+    old = yt_direct(link)
+    if not old.get("one"):
+        return False
+    if not _yt_may_repeat():
+        raise RuntimeError("too many lookups")  # the page's watchdog takes over (YouTube's own player)
+    got = _yt_resolve_id(folder, old["vid"], old["want"])
+    with _lock:
+        now = _ytd.get(link)
+        if not now or now.get("one") != old["one"]:
+            return True  # it moved on to another video meanwhile
+        if got["files"] != old["files"]:
+            return False
+        for part in ("video", "audio"):
+            _relays[old["one"][part].rsplit("/", 1)[-1]] = (got[part], {})
+            now[part] = got[part]
+        now["at"] = got["at"]
+    return True
 
 
 def yt_resolve(folder: str, link: str, quality: str = "auto", stream_count: int = 1, shuffle: bool = False,
@@ -289,7 +388,11 @@ def yt_resolve(folder: str, link: str, quality: str = "auto", stream_count: int 
             raise RuntimeError("no-stream")
         got = _yt_resolve_id(folder, vid, height)
         title = got["title"]
+    if got.get("webm"):
+        _server_port()  # started before taking the lock
     with _lock:
+        _yt_drop(link)
+        _yt_serve(got)
         _ytd[link] = got
         hist = _yt_history.setdefault(link, [])
         if not hist or hist[-1] != got["vid"]:
@@ -345,7 +448,7 @@ def yt_direct(link: str) -> dict:
 
 def yt_forget(link: str, keep_list: bool = True) -> None:
     with _lock:
-        _ytd.pop(link, None)
+        _yt_drop(link)
         if not keep_list:
             _yt_lists.pop(link, None)
 
@@ -370,7 +473,7 @@ def yt_list_step(link: str, step: int) -> bool:
         if not a:
             return False
         a["pos"] = (a["pos"] + int(step)) % len(a["order"])
-        _ytd.pop(link, None)
+        _yt_drop(link)
     return True
 
 
@@ -448,7 +551,7 @@ def yt_list_jump(link: str, rel: int) -> bool:
         if not (base <= pos < len(order)):
             return False
         a["pos"] = pos
-        _ytd.pop(link, None)
+        _yt_drop(link)
         return True
 
 
@@ -877,6 +980,7 @@ def _is_flat_playlist(info: dict) -> bool:
 PLAYABLE_VIDEO = r"^(av01|vp0?9|vp8)"  # what Anki's browser decodes itself (checked: AV1 in MP4, VP9/VP8 in WebM)
 PLAYABLE_AUDIO = ("opus", "vorbis")
 RELAY_SLICE = 2 * 1024 * 1024
+YT_SLICE = 10 * 1024 * 1024  # YouTube slows down larger requests; smaller ones hold 4K back
 
 
 def direct_find(folder: str, link: str, quality: str = "auto", stream_count: int = 1) -> str:
@@ -905,8 +1009,8 @@ def direct_find(folder: str, link: str, quality: str = "auto", stream_count: int
     vurl, aurl = vf.get("url"), af.get("url") if af else None
     if not isinstance(vurl, str) or not WEB_LINK.match(vurl) or (aurl is not None and not (isinstance(aurl, str) and WEB_LINK.match(aurl))):
         raise RuntimeError("no-direct")
-    vhead = dict(vf.get("http_headers") or info.get("http_headers") or {})
-    ahead = dict((af or {}).get("http_headers") or vhead)
+    vhead = _file_headers(vf, info)
+    ahead = _file_headers(af, info) if af else vhead
     aconv = bool(aurl) and not str(af.get("acodec") or "").lower().startswith(PLAYABLE_AUDIO)
     rid, aid = secrets.token_hex(6), secrets.token_hex(6)
     port = _server_port()
@@ -1213,13 +1317,29 @@ def _video_key(url: str) -> str:
     return host.lower() + "/" + path  # file names are case-sensitive (often random letters)
 
 
+def _file_headers(part: dict, entry: dict) -> dict:
+    """The headers a site wants with this file. Some (TikTok) also hand out a cookie with the video and refuse the file
+    without it; yt-dlp keeps those apart, each with the site it belongs to, and it is sent nowhere else."""
+    headers = dict(part.get("http_headers") or entry.get("http_headers") or {})
+    host = "." + (urlparse(part.get("url") or "").hostname or "").lower()
+    try:
+        jar = SimpleCookie(part.get("cookies") or entry.get("cookies") or "")
+    except (CookieError, TypeError):
+        return headers
+    mine = [f"{c.key}={c.value}" for c in jar.values()  # (yt-dlp adds quotes the site doesn't expect: not coded_value)
+            if not re.search(r"[;\x00-\x1f]", c.value) and c["domain"] and host.endswith("." + c["domain"].lower().lstrip("."))]
+    if mine and not any(k.lower() == "cookie" for k in headers):
+        headers["Cookie"] = "; ".join(mine)
+    return headers
+
+
 def _entry_parts(entry: dict) -> tuple:
     """(video, audio, headers, source fps, length) of one yt-dlp answer or album entry."""
     parts = entry.get("requested_formats") or [entry]
     first = parts[0] if isinstance(parts[0], dict) else {}
     video = first.get("url")
     audio = parts[1].get("url") if len(parts) > 1 and isinstance(parts[1], dict) else None
-    headers = dict(first.get("http_headers") or entry.get("http_headers") or {})
+    headers = _file_headers(first, entry)
     return video, audio, headers, first.get("fps") or entry.get("fps"), entry.get("duration")
 
 
@@ -1441,11 +1561,18 @@ def check_status(folder: str, link: str) -> str:
     return value
 
 
+class _Server(ThreadingHTTPServer):
+    def server_bind(self):
+        # The standard one also looks up this computer's network name, which takes ~30 s on some networks (nothing uses it).
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def _server_port() -> int:
     global _server
     with _lock:
         if _server is None:
-            _server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            _server = _Server(("127.0.0.1", 0), _Handler)
             _server.daemon_threads = True
             threading.Thread(target=_server.serve_forever, daemon=True).start()
         return _server.server_port
@@ -1584,7 +1711,7 @@ def _vf_scale(h: int, max_fps: int = 0) -> str:
 
 
 def pick_codecs(video_help: str, audio_help: str, quality: str = "auto", max_fps: int = 0) -> list:
-    """WebM formats Anki's browser plays that this mpv can write. Anki's Mac mpv has VP8; its Windows mpv only AV1.
+    """Formats Anki's browser plays that this mpv can write (see `container`). Anki's Mac mpv has VP8; its Windows mpv only AV1.
     In auto mode, the heavier AV1 encoder defaults to 360p and VP8 to 480p; explicit choices override both."""
     q = str(quality) if str(quality) in QUALITY_HEIGHT else "auto"
     if re.search(r"--ovc=libvpx\s", video_help):
@@ -1599,9 +1726,21 @@ def pick_codecs(video_help: str, audio_help: str, quality: str = "auto", max_fps
         out = [_vf_scale(h, max_fps), "--ovc=libsvtav1", f"--ovcopts=preset=12,b={BITRATE_AV1[h]}"]
     else:
         return []
+    if "--ovc=libvpx" not in out:  # goes in an MP4, where Anki's browser plays Opus but not Vorbis
+        return out + (["--oac=libopus"] if "--oac=libopus" in audio_help else ["--oac=opus", "--oacopts=strict=-2,b=128k", "--audio-channels=stereo"])
     # FFmpeg's own Vorbis encoder is marked experimental (strict=-2) and only takes stereo.
     vorbis = ["--oac=vorbis", "--oacopts=strict=-2", "--audio-channels=stereo"]
     return out + (["--oac=libopus", "--oacopts=frame_duration=20"] if "--oac=libopus" in audio_help else vorbis)
+
+
+def container(codec_args: list) -> list:
+    """The wrapper for the converter's output. AV1 can't go into a streamed WebM: mpv gives the muxer the AV1 header too
+    late and it stops after the first frame ("Writing packet failed", every Windows Anki, 2026-12-24). An MP4 in
+    half-second pieces waits for that header (delay_moov)."""
+    if not {"--ovc=libaom-av1", "--ovc=libsvtav1"} & set(codec_args):
+        return ["--of=webm", "--ofopts=live=1,cluster_time_limit=1000,fflags=+flush_packets,max_interleave_delta=500000"]
+    return ["--of=mp4", "--ofopts=movflags=+frag_keyframe+empty_moov+default_base_moof+delay_moov,frag_duration=500000,"
+                        "fflags=+flush_packets,max_interleave_delta=500000"]
 
 
 def codecs(quality: str = "auto", max_fps: int = 0) -> list:
@@ -1649,10 +1788,10 @@ def _hls_master(video: str, audio: str) -> bytes:
 
 def convert_cmd(video: str, audio, headers: dict = None, quality: str = "auto", max_fps: int = 0, start: float = 0,
                 speed: float = 1.0) -> list:
+    out = codecs(quality, max_fps=max_fps)
     cmd = mpv() + [
-        "--no-config", "--really-quiet", "--no-terminal", "--no-ocopy-metadata", "--hwdec=auto-safe",
-        video, "--o=-", "--of=webm", "--ofopts=live=1,cluster_time_limit=1000,fflags=+flush_packets,max_interleave_delta=500000",
-    ] + codecs(quality, max_fps=max_fps)
+        "--no-config", "--really-quiet", "--no-terminal", "--no-ocopy-metadata", "--hwdec=auto-safe", video, "--o=-",
+    ] + container(out) + out
     if start and start > 0:
         cmd.append(f"--start=+{float(start):.1f}")  # a normal video restarted at a time (seeking); live streams ignore it
         cmd.append("--hr-seek=no")  # from the nearest keyframe: ~1 s sooner on every screen change (measured)
@@ -1703,7 +1842,9 @@ class _Handler(BaseHTTPRequestHandler):
         speed = 1.0
         for pair in query.split("&"):
             key, _, value = pair.partition("=")
-            if key == "start":
+            if key == "bytes":  # like a Range header, without the permission request a browser may send first for one
+                self.headers["Range"] = f"bytes={value}"
+            elif key == "start":
                 try:
                     start = max(0.0, min(float(value), 864000.0))
                 except ValueError:
@@ -1746,7 +1887,15 @@ class _Handler(BaseHTTPRequestHandler):
         quality = stream[3] if len(stream) > 3 else "auto"
         raw_fps = stream[4] if len(stream) > 4 else 0
         max_fps = (30 if raw_fps is True else (0 if raw_fps is False else int(raw_fps)))
-        return self._pipe(convert_cmd(video, audio, headers, quality, max_fps=max_fps, start=start, speed=speed), "video/webm")
+        cmd = convert_cmd(video, audio, headers, quality, max_fps=max_fps, start=start, speed=speed)
+        return self._pipe(cmd, "video/mp4" if "--of=mp4" in cmd else "video/webm")
+
+    def _refuse(self, code: int):
+        """An error the page can read: without this header it only sees "failed", not that a link was refused."""
+        self.send_response(code)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def _relay(self, rid: str):
         """A website's video file, passed through (with the headers the site wants; seeking works). Fetched in 2 MB
@@ -1754,7 +1903,7 @@ class _Handler(BaseHTTPRequestHandler):
         with _lock:
             got = _relays.get(rid)
         if not got:
-            return self.send_error(404)
+            return self._refuse(404)
         url, headers = got
         h = {k: v for k, v in headers.items() if isinstance(k, str) and isinstance(v, str) and "\n" not in v
              and k.lower() in ("user-agent", "referer", "cookie", "origin", "accept-language")}
@@ -1762,21 +1911,22 @@ class _Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range") or "")
         ranged = bool(m and m.group(1))
         pos = int(m.group(1)) if ranged else 0
+        size = YT_SLICE if rid.startswith("yt") else RELAY_SLICE
         last = int(m.group(2)) if ranged and m.group(2) else None
         sent_head = False
         try:
             while True:
-                stop = pos + RELAY_SLICE - 1 if last is None else min(last, pos + RELAY_SLICE - 1)
+                stop = pos + size - 1 if last is None else min(last, pos + size - 1)
                 try:
                     up = urllib.request.urlopen(urllib.request.Request(url, headers={**h, "Range": f"bytes={pos}-{stop}"}),
                                                 timeout=20)
                 except urllib.error.HTTPError as e:
                     if not sent_head:
-                        self.send_error(e.code if e.code in (403, 404, 410, 416) else 502)
+                        self._refuse(e.code if e.code in (403, 404, 410, 416) else 502)
                     return
                 except OSError:  # no answer (offline, timeout): say so, so the page can retry or give up
                     if not sent_head:
-                        self.send_error(502)
+                        self._refuse(502)
                     return
                 with up:
                     cr = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", up.headers.get("Content-Range") or "")

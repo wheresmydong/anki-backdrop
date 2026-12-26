@@ -87,7 +87,10 @@ mac = live.pick_codecs("  --ovc=libvpx           libvpx VP8\n  --ovc=libvpx-vp9 
 assert "--ovc=libvpx" in mac and "--oac=libopus" in mac and "--oacopts=frame_duration=20" in mac, mac
 assert any("lag-in-frames=0" in c and "error-resilient=1" in c for c in mac), mac
 win = live.pick_codecs("  --ovc=libaom-av1  libaom AV1\n  --ovc=libx264 x\n", "  --oac=vorbis  Vorbis\n")
-assert "--ovc=libaom-av1" in win and "--oacopts=strict=-2" in win, win
+assert "--ovc=libaom-av1" in win and "--oac=opus" in win and "--oac=vorbis" not in win, win
+# AV1 (Windows) goes out as a streamed MP4: in a streamed WebM mpv stops after one frame. VP8 (Mac) stays WebM.
+assert "--of=mp4" in live.container(win) and "delay_moov" in live.container(win)[1], live.container(win)
+assert "--of=webm" in live.container(mac) and live.container([])[0] == "--of=webm"
 assert "min(ih,720)" in " ".join(live.pick_codecs("  --ovc=libvpx           x\n", "", "720")) and "min(iw,720)" in " ".join(live.pick_codecs("  --ovc=libvpx           x\n", "", "720"))
 assert "min(ih,720)" in " ".join(live.pick_codecs("  --ovc=libaom-av1  x\n", "", "720"))
 assert "min(ih,2160)" in " ".join(live.pick_codecs("  --ovc=libvpx           x\n", "", "2160"))
@@ -923,13 +926,117 @@ try:
     assert ns["state"](True)["streams"][0]["src"].startswith("https://www.youtube.com/embed/")
     ns["os"].path.exists = lambda p: True
 
+    # Offline is not a failure of the link: nothing is given up, and it loads again by itself once the site answers.
+    _find, _real_reach = live.yt_resolve, live.reachable
+    def gone(*a, **k): raise OSError("no internet")
+    live.yt_resolve, up, later = gone, [False], []
+    live.reachable = lambda link: up[0]
+    _qt = sys.modules["aqt.qt"]
+    _had = getattr(_qt, "QTimer", None)
+    _qt.QTimer = type("QTimer", (), {"singleShot": staticmethod(lambda ms, f: later.append(f))})
+    live._ytd.clear()
+    ns["_offline"] = False  # earlier tests don't run background work
+    ns["go_yt"](Y)
+    assert Y not in ns["_yt_embed"] and ns["_offline"] and len(later) == 1, (ns["_yt_embed"], later)
+    later.pop()()
+    assert ns["_offline"] and len(later) == 1  # still gone: looks again
+    up[0], live.yt_resolve = True, _find
+    later.pop()()
+    ns["try_live"](ns["state"](True))
+    assert not ns["_offline"] and ns["state"](True)["streams"][0]["kind"] == "video", ns["state"](True)["streams"][0]
+    _qt.QTimer = _had
+    live.reachable = lambda link: True
+
     # A failed direct video is looked up once more; failing again within 2 minutes, YouTube's player tries.
     ns["on_js_message"]((False, None), "backdrop:error:ytdirect:" + Y, None)
     assert Y not in ns["_yt_embed"]
     ns["on_js_message"]((False, None), "backdrop:error:ytdirect:" + Y, None)
     assert Y in ns["_yt_embed"] and ns["state"](True)["streams"][0]["src"].startswith("https://www.youtube.com/embed/")
+    # YouTube's player then stops after its minute: the direct files are tried again right away, not 10 minutes later.
+    ns["_yt_retried"][Y] = ns["time"].time() - 60
+    ns["on_js_message"]((False, None), "backdrop:error:ytstall:" + Y, None)
+    assert Y not in ns["_yt_embed"]
     ns["_yt_embed"].discard(Y)
     ns["_yt_retried"].clear()
+    # A cookie the site hands out with a video goes with its file, and only to that site.
+    ck = 'tok="a=b"; Domain=.tiktok.com; Path=/; Secure; Expires=1813633560; other=1; Domain=.evil.com; Path=/'
+    h = lambda host: live._file_headers({"url": f"https://{host}/v.mp4", "http_headers": {"Referer": "r"}, "cookies": ck}, {})
+    assert h("v19.us.tiktok.com") == {"Referer": "r", "Cookie": "tok=a=b"}, h("v19.us.tiktok.com")
+    assert h("nottiktok.com") == {"Referer": "r"} and live._file_headers({"url": "https://a.b/c"}, {}) == {}
+    # A new user's first video that can't be embedded needs only the helper, not the converter as well.
+    ns["_blocked"][Y] = ns["time"].time()
+    assert ns["_plays_direct"](Y)
+    ns["_yt_embed"].add(Y)
+    assert not ns["_plays_direct"](Y) and not ns["_plays_direct"]("https://www.twitch.tv/x")
+    ns["_yt_embed"].discard(Y)
+    # Playing it again after "Not Now" asks again (not when the question was switched off for good).
+    asked, real_ask, all_there = [], ns["_ask_later"], ns["os"].path.exists
+    ns["_ask_later"] = lambda url, quiet: asked.append(url)
+    ns["os"].path.exists = lambda p: False
+    keep = dict(ns["conf"]())
+    ns["play_url"](Y)
+    assert asked == [Y], asked
+    ns["save"](suppress_ytdlp_prompt=True)
+    ns["play_url"](Y)
+    assert asked == [Y], asked
+    ns["save"](**keep)
+    ns["_ask_later"], ns["os"].path.exists = real_ask, all_there
+    ns["_blocked"].clear()
+    # The local server starts without looking up this computer's network name (~30 s on some networks), and its
+    # refusals can be read by the page (only then does it ask for new links).
+    import socket, urllib.request, urllib.error
+    _fqdn, socket.getfqdn = socket.getfqdn, lambda *a: (_ for _ in ()).throw(AssertionError("slow name lookup"))
+    _srv, live._server = live._server, None
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{live._server_port()}/{live._token}/relay/ytnone?bytes=0-9", timeout=5)
+        assert False, "should be refused"
+    except urllib.error.HTTPError as e:
+        assert e.code == 404 and e.headers["Access-Control-Allow-Origin"] == "*", dict(e.headers)
+    socket.getfqdn = _fqdn
+    # Picture and sound go to one player; if that fails, this link gets the two-player backup.
+    live._server_port()
+    live._ytd[Y] = {"video": "https://v.googlevideo.com/v?itag=248", "audio": "https://v.googlevideo.com/a?itag=251", "webm": True,
+                    "vcodec": "vp9", "want": 1080, "files": [1, 2], "height": 1080, "duration": 600.0, "vid": "jfKfPfyJRdk", "title": "", "at": 0}
+    live._yt_serve(live._ytd[Y])
+    spec = ns["state"](True)["streams"][0]
+    assert spec["one"] and spec["vcodec"] == "vp9" and "/relay/yt" in spec["src"] and "/relay/yt" in spec["audio"], spec
+    # New links go behind the same addresses when the file is the same one; another file means loading again.
+    _look, _ok = live._yt_lookup, live._yt_link_ok
+    fresh = lambda files: {**live._ytd[Y], "one": None, "video": "https://v.googlevideo.com/v2", "audio": "https://v.googlevideo.com/a2", "files": files}
+    live._yt_link_ok = lambda u: True
+    live._yt_lookup = lambda f, v, h: fresh([1, 2])
+    assert live.yt_renew(None, Y) and ns["state"](True)["streams"][0] == spec
+    assert live._relays[spec["src"].rsplit("/", 1)[-1]][0].endswith("/v2")
+    live._yt_lookup = lambda f, v, h: fresh([1, 3])
+    assert not live.yt_renew(None, Y)
+    # Links cut off after a minute are asked for again, but not forever.
+    tries = []
+    live._yt_lookup = lambda f, v, h: tries.append(1) or {"audio": str(len(tries))}
+    live._yt_link_ok = lambda u: u == "3"
+    assert live._yt_resolve_id(None, "x", 1)["audio"] == "3" and len(tries) == 3
+    live._yt_link_ok = lambda u: False
+    tries.clear()
+    live._yt_resolve_id(None, "x", 1)
+    assert len(tries) == live.YT_TRIES
+    # However bad YouTube's links get, repeats stop (it would ask "are you a bot?"); a first lookup always happens.
+    for _ in range(10):
+        live._yt_resolve_id(None, "x", 1)
+    tries.clear()
+    live._yt_resolve_id(None, "x", 1)
+    assert len(tries) == 1 and len(live._yt_repeats) == live.YT_REPEATS, (tries, live._yt_repeats)
+    try:
+        live.yt_renew(None, Y)
+        assert False, "should be too many"
+    except RuntimeError:
+        pass
+    live._yt_repeats.clear()
+    live._yt_lookup, live._yt_link_ok = _look, _ok
+    ns["on_js_message"]((False, None), "backdrop:error:ytsplit:" + Y, None)
+    spec2 = ns["state"](True)["streams"][0]
+    assert not spec2.get("one") and spec2["yt"] and spec2["audio"].endswith("itag=251") or spec2["audio"].endswith("/a2"), spec2
+    ns["_yt_split"].clear()
+    live.yt_forget(Y)
+    assert spec["src"].rsplit("/", 1)[-1] not in live._relays  # nothing left behind
 
     # When a video ends: the queue first (Play next goes to the front), then YouTube's Up next.
     store["queue"] = []
